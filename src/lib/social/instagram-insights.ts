@@ -7,7 +7,31 @@ const GRAPH_VERSION = process.env.META_GRAPH_API_VERSION || process.env.INSTAGRA
 const graphBase = (host: ApiHost) => `https://graph.${host}.com/${GRAPH_VERSION}`
 
 type Api = { token: string; host: ApiHost }
-type MetaErrorResponse = { error?: { message?: string; code?: number }; error_message?: string }
+type MetaErrorResponse = { error?: { message?: string; code?: number; type?: string; error_subcode?: number }; error_message?: string }
+
+/** Shared media insights metrics (FEED + REELS). `impressions`/`plays` deprecated Apr 21 2025. */
+export const MEDIA_INSIGHTS_METRICS = [
+  'views',
+  'reach',
+  'likes',
+  'comments',
+  'saved',
+  'shares',
+  'total_interactions',
+] as const
+
+/** REELS-only metrics valid on Instagram Login + Facebook Login insights. */
+export const REEL_INSIGHTS_EXTRA_METRICS = [
+  'ig_reels_avg_watch_time',
+  'ig_reels_video_view_total_time',
+] as const
+
+export function insightsMetricsForMediaType(mediaType: string): string[] {
+  if (mediaType === 'reel') {
+    return [...MEDIA_INSIGHTS_METRICS, ...REEL_INSIGHTS_EXTRA_METRICS]
+  }
+  return [...MEDIA_INSIGHTS_METRICS]
+}
 
 async function metaRequest<T>(api: Api, path: string): Promise<T> {
   const response = await fetch(`${graphBase(api.host)}/${path}`, {
@@ -18,7 +42,7 @@ async function metaRequest<T>(api: Api, path: string): Promise<T> {
   if (!response.ok) {
     throw new MetaApiError(
       data.error?.code ?? response.status,
-      data.error?.message ?? data.error_message ?? 'Request failed'
+      data.error?.message ?? data.error_message ?? 'Request failed',
     )
   }
   return data
@@ -39,14 +63,14 @@ async function loadAccountWithToken(accountId: string): Promise<{ id: string; pl
     .select('id,platform,api_host,ig_user_id,access_token_encrypted,is_active')
     .eq('id', accountId)
     .maybeSingle<AccountRow>()
-  
+
   if (error || !data) throw new Error('Social account not found.')
   if (!data.is_active) throw new Error('Social account is disabled.')
   if (data.platform !== 'instagram' || !data.ig_user_id) {
     throw new Error(`Insights not supported for ${data.platform}.`)
   }
   if (data.api_host === 'tiktok') throw new Error('Invalid API host for Instagram account.')
-  
+
   return {
     id: data.id,
     platform: data.platform,
@@ -60,73 +84,76 @@ export type InstagramInsights = {
   media_id: string
   media_type: 'image' | 'reel'
   metrics: {
-    impressions?: number
+    views?: number
     reach?: number
     likes?: number
     comments?: number
     saved?: number
     shares?: number
-    // Reel-specific metrics
-    plays?: number
     total_interactions?: number
+    ig_reels_avg_watch_time?: number
+    ig_reels_video_view_total_time?: number
   }
-  error?: string
+}
+
+const INSIGHTS_PERMISSION = 'instagram_business_manage_insights'
+
+/**
+ * Map Meta / load errors to an HTTP response. Never leak raw Meta messages to the client.
+ * Detail stays in server logs.
+ */
+export function mapInsightsError(error: unknown): { status: number; error: string } {
+  if (error instanceof MetaApiError) {
+    console.error('[agent-social] Instagram insights Meta error:', error.code, error.message)
+    if (error.code === 190) {
+      return { status: 401, error: 'Instagram access token expired or invalid. Reconnect the account.' }
+    }
+    // (#10) permission / (#200) API access blocked / OAuth permission denied
+    if (error.code === 10 || error.code === 200 || /permission|oauth|access/i.test(error.message)) {
+      return {
+        status: 403,
+        error: `Missing or restricted Instagram insights access. Ensure the app has ${INSIGHTS_PERMISSION} and Advanced Access if needed.`,
+      }
+    }
+    return { status: 502, error: 'Instagram insights request failed.' }
+  }
+  console.error('[agent-social] Instagram insights error:', error instanceof Error ? error.message : error)
+  return { status: 502, error: 'Could not fetch insights.' }
 }
 
 /**
  * Fetch Instagram insights for a published media item.
- * 
- * Required permissions: instagram_manage_insights
- * 
- * Note: Meta API may return error 200 (API access blocked) if the app lacks permissions
- * or is restricted. This can happen even with valid tokens if the app is not approved
- * for instagram_manage_insights or if there are API access restrictions.
+ *
+ * Required permission (Instagram Login): instagram_business_manage_insights
  */
 export async function getInstagramInsights(
   accountId: string,
   mediaId: string,
-  mediaType: string
+  mediaType: string,
 ): Promise<InstagramInsights> {
   const account = await loadAccountWithToken(accountId)
   const api: Api = { token: account.token, host: account.api_host }
-  
+
   const isReel = mediaType === 'reel'
-  
-  // Define metrics based on media type
-  // Images/carousels: impressions, reach, likes, comments, saved, shares
-  // Reels: plays, reach, likes, comments, saved, shares, total_interactions
-  const imageMetrics = ['impressions', 'reach', 'likes', 'comments', 'saved', 'shares']
-  const reelMetrics = ['plays', 'reach', 'likes', 'comments', 'saved', 'shares', 'total_interactions']
-  const metrics = isReel ? reelMetrics : imageMetrics
-  
-  try {
-    // Request insights from Instagram Graph API
-    const path = `${encodeURIComponent(mediaId)}/insights?metric=${metrics.join(',')}`
-    const response = await metaRequest<{ data?: Array<{ name: string; values: Array<{ value: number }> }> }>(api, path)
-    
-    const result: InstagramInsights = {
-      media_id: mediaId,
-      media_type: isReel ? 'reel' : 'image',
-      metrics: {},
-    }
-    
-    // Parse the insights data
-    if (response.data) {
-      for (const metric of response.data) {
-        const value = metric.values?.[0]?.value
-        if (value !== undefined && value !== null) {
-          result.metrics[metric.name as keyof typeof result.metrics] = value
-        }
+  const metrics = insightsMetricsForMediaType(mediaType)
+
+  const path = `${encodeURIComponent(mediaId)}/insights?metric=${metrics.join(',')}`
+  const response = await metaRequest<{ data?: Array<{ name: string; values: Array<{ value: number }> }> }>(api, path)
+
+  const result: InstagramInsights = {
+    media_id: mediaId,
+    media_type: isReel ? 'reel' : 'image',
+    metrics: {},
+  }
+
+  if (response.data) {
+    for (const metric of response.data) {
+      const value = metric.values?.[0]?.value
+      if (value !== undefined && value !== null) {
+        result.metrics[metric.name as keyof typeof result.metrics] = value
       }
     }
-    
-    return result
-  } catch (error) {
-    // Re-throw MetaApiError to preserve error details
-    if (error instanceof MetaApiError) {
-      throw error
-    }
-    // Wrap other errors
-    throw new Error(error instanceof Error ? error.message : 'Failed to fetch insights')
   }
+
+  return result
 }
