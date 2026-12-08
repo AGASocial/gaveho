@@ -202,6 +202,142 @@ curl -s "$GAVEHO/api/agent/social/posts?status=published&account=gaveho_ai&limit
 
 `status` can be one of `draft, scheduled, publishing, published, failed`. `limit` defaults to 20 (max 100).
 
+## Edit a scheduled post
+
+`PATCH /api/agent/social/posts/{id}`
+
+Edit a draft or scheduled post. Posts that are `publishing`, `published`, or `failed` cannot be edited (returns `409`).
+
+| field | type | notes |
+| --- | --- | --- |
+| `caption` | string | ≤ 2200 chars |
+| `scheduled_at` | ISO 8601 or `null` | Must be at least 1 minute in the future. Set to `null` to move a scheduled post back to draft. |
+| `status` | `draft` \| `scheduled` | Change status to `draft` to pause a scheduled post (clears `scheduled_at`). Change to `scheduled` to schedule a draft (requires `scheduled_at`). |
+
+All fields are optional. At least one field must be provided.
+
+The update is race-safe: if the scheduler picks up the post between your GET and PATCH, the PATCH returns `409`.
+
+```bash
+# Update caption
+curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"caption":"Updated caption text"}'
+
+# Reschedule
+curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"scheduled_at":"2026-12-10T15:00:00Z"}'
+
+# Pause (move to draft)
+curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"status":"draft"}'
+```
+
+Responses:
+
+- `200`: `{ id, account_id, status, caption, scheduled_at, media_urls, media_type, ... }`. The updated post.
+- `409`: Post is no longer editable (may be `publishing`, `published`, `failed`, or picked up by the scheduler).
+- `422`: Validation error (e.g. caption too long, scheduled_at in the past).
+- `403`: The API key is not allowed to access that post.
+- `404`: Post not found.
+
+## Delete a scheduled post
+
+`DELETE /api/agent/social/posts/{id}`
+
+Delete a draft or scheduled post. Posts that are `publishing`, `published`, or `failed` cannot be deleted (returns `409`).
+
+Media files uploaded via the direct upload flow (`media_path`) are cleaned up only if they are not used by any other post. This prevents accidental deletion of shared media.
+
+```bash
+curl -s -X DELETE "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY"
+```
+
+Responses:
+
+- `200`: `{ deleted: true }`
+- `409`: Post is no longer deletable (may be `publishing`, `published`, or `failed`).
+- `403`: The API key is not allowed to access that post.
+- `404`: Post not found.
+
+## Get post insights
+
+`GET /api/agent/social/posts/{id}/insights`
+
+Fetch Instagram insights for a published post via the Instagram Graph API.
+
+**Requirements:**
+- Post must be `published`
+- Instagram account must have the `instagram_manage_insights` permission
+- Only works for Instagram posts (not TikTok)
+
+**Metrics returned:**
+
+Images/carousels:
+- `impressions` — Total number of times the media was seen
+- `reach` — Total number of unique accounts that saw the media
+- `likes` — Total number of likes
+- `comments` — Total number of comments
+- `saved` — Total number of saves
+- `shares` — Total number of shares
+
+Reels:
+- `plays` — Total number of times the reel started to play
+- `reach` — Total number of unique accounts that saw the reel
+- `likes` — Total number of likes
+- `comments` — Total number of comments
+- `saved` — Total number of saves
+- `shares` — Total number of shares
+- `total_interactions` — Total interactions (likes + comments + saves + shares)
+
+```bash
+curl -s "$GAVEHO/api/agent/social/posts/{id}/insights" \
+  -H "Authorization: Bearer $GAVEHO_KEY"
+```
+
+Response `200`:
+
+```json
+{
+  "media_id": "17895695668004550",
+  "media_type": "reel",
+  "metrics": {
+    "plays": 1234,
+    "reach": 890,
+    "likes": 45,
+    "comments": 12,
+    "saved": 8,
+    "shares": 3,
+    "total_interactions": 68
+  }
+}
+```
+
+Error responses:
+
+- `422`: Post is not published, or missing media ID.
+- `403`: Missing `instagram_manage_insights` permission, or Meta API access is blocked. This can happen if:
+  - Your Instagram app does not have the `instagram_manage_insights` permission
+  - Your app is pending App Review for insights access
+  - Meta has restricted API access (error 200: "API access blocked")
+- `404`: Post not found.
+- `403` (scope): The API key is not allowed to access that post.
+
+**Meta App Setup:**
+
+To use insights, your Instagram app must:
+1. Have `instagram_manage_insights` permission
+2. Be approved by Meta App Review if the permission requires review
+3. Have valid API access (not blocked/restricted)
+
+If you receive error 200 ("API access blocked"), check:
+- Meta App Dashboard → Permissions: ensure `instagram_manage_insights` is granted
+- App Review status: some permissions require Meta to approve your app
+- API access status: check for any restrictions or blocks on your app
+
 ## Caption voice
 
 Each account has an optional `caption_voice` you can edit in `/admin/social` (**set/edit voice**). The admin AI
