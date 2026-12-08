@@ -1,0 +1,203 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  agentPostAccessError,
+  canMutateAgentPostStatus,
+  interpretAtomicMutation,
+  isValidAgentPostId,
+  parseAgentPatchBody,
+} from './agent-post-edit'
+import { MetaApiError } from './instagram'
+import {
+  insightsMetricsForMediaType,
+  mapInsightsError,
+  MEDIA_INSIGHTS_METRICS,
+  REEL_INSIGHTS_EXTRA_METRICS,
+} from './instagram-insights'
+import { MAX_CAPTION } from './validation'
+
+const ACCOUNT_A = '11111111-1111-4111-8111-111111111111'
+const ACCOUNT_B = '22222222-2222-4222-8222-222222222222'
+const POST_ID = '550e8400-e29b-41d4-a716-446655440000'
+
+const draft = {
+  status: 'draft',
+  caption: 'Hello',
+  scheduled_at: null as string | null,
+}
+
+const scheduled = {
+  status: 'scheduled',
+  caption: 'Hello',
+  scheduled_at: new Date(Date.now() + 3_600_000).toISOString(),
+}
+
+test('isValidAgentPostId accepts UUIDs and rejects malformed ids (422 path)', () => {
+  assert.equal(isValidAgentPostId(POST_ID), true)
+  assert.equal(isValidAgentPostId('not-a-uuid'), false)
+  assert.equal(isValidAgentPostId(''), false)
+  assert.equal(isValidAgentPostId('550e8400-e29b-41d4-a716'), false)
+})
+
+test('agentPostAccessError: missing post → 404; cross-account → 403; allowed → null', () => {
+  const scoped = { keyId: 'k', accountIds: [ACCOUNT_A], permissions: [] }
+  const legacy = { keyId: null, accountIds: null, permissions: [] }
+
+  assert.deepEqual(agentPostAccessError(scoped, null), { status: 404, error: 'Post not found.' })
+
+  const foreign = agentPostAccessError(scoped, { account_id: ACCOUNT_B })
+  assert.equal(foreign?.status, 403)
+  assert.match(foreign!.error, /not allowed/)
+
+  assert.equal(agentPostAccessError(scoped, { account_id: ACCOUNT_A }), null)
+  assert.equal(agentPostAccessError(legacy, { account_id: ACCOUNT_B }), null)
+})
+
+test('canMutateAgentPostStatus only allows draft/scheduled', () => {
+  assert.equal(canMutateAgentPostStatus('draft'), true)
+  assert.equal(canMutateAgentPostStatus('scheduled'), true)
+  assert.equal(canMutateAgentPostStatus('publishing'), false)
+  assert.equal(canMutateAgentPostStatus('published'), false)
+  assert.equal(canMutateAgentPostStatus('failed'), false)
+})
+
+test('interpretAtomicMutation: 0 rows → 409 for PATCH and DELETE', () => {
+  const edit = interpretAtomicMutation(null, 'edit')
+  assert.equal(edit.ok, false)
+  if (!edit.ok) {
+    assert.equal(edit.status, 409)
+    assert.match(edit.error, /editable/)
+  }
+
+  const del = interpretAtomicMutation(null, 'delete')
+  assert.equal(del.ok, false)
+  if (!del.ok) {
+    assert.equal(del.status, 409)
+    assert.match(del.error, /deletable/)
+  }
+
+  const ok = interpretAtomicMutation({ id: POST_ID }, 'delete')
+  assert.equal(ok.ok, true)
+  if (ok.ok) assert.equal(ok.row.id, POST_ID)
+})
+
+test('parseAgentPatchBody rejects unknown fields with 422', () => {
+  const r = parseAgentPatchBody({ caption: 'x', media_urls: [] }, draft)
+  assert.equal(r.ok, false)
+  if (!r.ok) {
+    assert.equal(r.status, 422)
+    assert.match(r.error, /Unknown field/)
+  }
+})
+
+test('parseAgentPatchBody: scheduled_at null + status scheduled → 422 (finding 3)', () => {
+  const r = parseAgentPatchBody({ scheduled_at: null, status: 'scheduled' }, scheduled)
+  assert.equal(r.ok, false)
+  if (!r.ok) {
+    assert.equal(r.status, 422)
+    assert.match(r.error, /scheduled_at/)
+  }
+})
+
+test('parseAgentPatchBody: status scheduled without scheduled_at on draft → 422', () => {
+  const r = parseAgentPatchBody({ status: 'scheduled' }, draft)
+  assert.equal(r.ok, false)
+  if (!r.ok) {
+    assert.equal(r.status, 422)
+    assert.match(r.error, /scheduled_at/)
+  }
+})
+
+test('parseAgentPatchBody: empty caption on scheduled / draft→scheduled → 422 (finding 4)', () => {
+  const clearCaption = parseAgentPatchBody({ caption: '' }, scheduled)
+  assert.equal(clearCaption.ok, false)
+  if (!clearCaption.ok) {
+    assert.equal(clearCaption.status, 422)
+    assert.match(clearCaption.error, /Caption is required/)
+  }
+
+  const future = new Date(Date.now() + 120_000).toISOString()
+  const emptyDraft = { status: 'draft', caption: '', scheduled_at: null as string | null }
+  const promote = parseAgentPatchBody({ status: 'scheduled', scheduled_at: future }, emptyDraft)
+  assert.equal(promote.ok, false)
+  if (!promote.ok) {
+    assert.equal(promote.status, 422)
+    assert.match(promote.error, /Caption is required/)
+  }
+})
+
+test('parseAgentPatchBody allows empty caption on draft', () => {
+  const r = parseAgentPatchBody({ caption: '' }, draft)
+  assert.equal(r.ok, true)
+  if (r.ok) assert.equal(r.updates.caption, '')
+})
+
+test('parseAgentPatchBody schedules a draft with caption + future scheduled_at', () => {
+  const future = new Date(Date.now() + 120_000).toISOString()
+  const r = parseAgentPatchBody({ scheduled_at: future }, draft)
+  assert.equal(r.ok, true)
+  if (r.ok) {
+    assert.equal(r.updates.status, 'scheduled')
+    assert.equal(r.updates.scheduled_at, new Date(future).toISOString())
+  }
+})
+
+test('parseAgentPatchBody moves scheduled → draft and clears scheduled_at', () => {
+  const r = parseAgentPatchBody({ status: 'draft' }, scheduled)
+  assert.equal(r.ok, true)
+  if (r.ok) {
+    assert.equal(r.updates.status, 'draft')
+    assert.equal(r.updates.scheduled_at, null)
+  }
+})
+
+test('parseAgentPatchBody rejects caption over MAX_CAPTION and past scheduled_at', () => {
+  const tooLong = parseAgentPatchBody({ caption: 'x'.repeat(MAX_CAPTION + 1) }, draft)
+  assert.equal(tooLong.ok, false)
+  if (!tooLong.ok) assert.equal(tooLong.status, 422)
+
+  const past = parseAgentPatchBody({ scheduled_at: new Date(Date.now() - 1000).toISOString() }, draft)
+  assert.equal(past.ok, false)
+  if (!past.ok) {
+    assert.equal(past.status, 422)
+    assert.match(past.error, /future/)
+  }
+})
+
+test('insights metric list uses views (not impressions/plays) and reel extras', () => {
+  const image = insightsMetricsForMediaType('image')
+  assert.deepEqual(image, [...MEDIA_INSIGHTS_METRICS])
+  assert.ok(image.includes('views'))
+  assert.ok(!(image as string[]).includes('impressions'))
+  assert.ok(!(image as string[]).includes('plays'))
+
+  const reel = insightsMetricsForMediaType('reel')
+  assert.deepEqual(reel, [...MEDIA_INSIGHTS_METRICS, ...REEL_INSIGHTS_EXTRA_METRICS])
+  assert.ok(reel.includes('ig_reels_avg_watch_time'))
+  assert.ok(reel.includes('ig_reels_video_view_total_time'))
+})
+
+test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 502; never leaks raw message', () => {
+  const expired = mapInsightsError(new MetaApiError(190, 'Error validating access token: Session has expired'))
+  assert.equal(expired.status, 401)
+  assert.match(expired.error, /token/i)
+  assert.ok(!expired.error.includes('Session has expired'))
+
+  const perm = mapInsightsError(new MetaApiError(10, 'Application does not have permission for this action'))
+  assert.equal(perm.status, 403)
+  assert.match(perm.error, /instagram_business_manage_insights/)
+  assert.ok(!perm.error.includes('Application does not have'))
+
+  const blocked = mapInsightsError(new MetaApiError(200, 'API access blocked'))
+  assert.equal(blocked.status, 403)
+
+  const upstream = mapInsightsError(new MetaApiError(1, 'An unknown error occurred'))
+  assert.equal(upstream.status, 502)
+  assert.equal(upstream.error, 'Instagram insights request failed.')
+  assert.ok(!upstream.error.includes('unknown error'))
+
+  const generic = mapInsightsError(new Error('decrypt blew up with secret xyz'))
+  assert.equal(generic.status, 502)
+  assert.equal(generic.error, 'Could not fetch insights.')
+  assert.ok(!generic.error.includes('secret'))
+})
