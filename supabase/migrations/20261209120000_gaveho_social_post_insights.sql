@@ -1,6 +1,6 @@
 -- Time-series Instagram (and skipped TikTok) insights snapshots per published social post.
--- Additive only. RLS enabled with NO policies: only the service role (server) can read/write,
--- matching gaveho_social_accounts / gaveho_social_posts.
+-- Additive only. RLS enabled with NO policies: only the service role (server) can read/write.
+-- Defense-in-depth REVOKE matches newer gaveho_* tables (agent keys / uploads).
 
 create table public.gaveho_social_post_insights (
   id uuid primary key default gen_random_uuid(),
@@ -23,6 +23,8 @@ create table public.gaveho_social_post_insights (
 );
 
 alter table public.gaveho_social_post_insights enable row level security;
+
+revoke all on table public.gaveho_social_post_insights from anon, authenticated;
 
 create index gaveho_social_post_insights_post_captured_idx
   on public.gaveho_social_post_insights (post_id, captured_at desc);
@@ -54,3 +56,76 @@ select distinct on (post_id)
   raw
 from public.gaveho_social_post_insights
 order by post_id, captured_at desc;
+
+revoke all on public.gaveho_social_post_insights_latest from anon, authenticated;
+
+-- Single-row lease lock so cron + "Actualizar ahora" cannot run Meta sync in parallel.
+-- PostgREST/RPC calls are separate transactions; a session advisory lock would not persist.
+create table public.gaveho_social_insights_sync_lock (
+  id text primary key default 'global' check (id = 'global'),
+  locked_until timestamptz null,
+  run_id uuid null
+);
+
+insert into public.gaveho_social_insights_sync_lock (id, locked_until, run_id)
+values ('global', null, null)
+on conflict (id) do nothing;
+
+alter table public.gaveho_social_insights_sync_lock enable row level security;
+
+revoke all on table public.gaveho_social_insights_sync_lock from anon, authenticated;
+
+-- Acquire only if the lease is expired (or never held). Returns run_id on success, null if busy.
+create or replace function public.gaveho_acquire_insights_sync_lock(
+  p_lease_seconds integer default 600
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  new_run_id uuid := gen_random_uuid();
+  updated integer;
+begin
+  update public.gaveho_social_insights_sync_lock
+  set locked_until = now() + make_interval(secs => greatest(60, least(coalesce(p_lease_seconds, 600), 1800))),
+      run_id = new_run_id
+  where id = 'global'
+    and (locked_until is null or locked_until < now());
+  get diagnostics updated = row_count;
+  if updated > 0 then
+    return new_run_id;
+  end if;
+  return null;
+end;
+$$;
+
+revoke all on function public.gaveho_acquire_insights_sync_lock(integer) from public, anon, authenticated;
+grant execute on function public.gaveho_acquire_insights_sync_lock(integer) to service_role;
+
+-- Release only the run that holds the lease (no-op / false if stolen or already released).
+create or replace function public.gaveho_release_insights_sync_lock(p_run_id uuid)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  updated integer;
+begin
+  if p_run_id is null then
+    return false;
+  end if;
+  update public.gaveho_social_insights_sync_lock
+  set locked_until = null,
+      run_id = null
+  where id = 'global'
+    and run_id = p_run_id;
+  get diagnostics updated = row_count;
+  return updated > 0;
+end;
+$$;
+
+revoke all on function public.gaveho_release_insights_sync_lock(uuid) from public, anon, authenticated;
+grant execute on function public.gaveho_release_insights_sync_lock(uuid) to service_role;

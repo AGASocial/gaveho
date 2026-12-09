@@ -191,6 +191,18 @@ test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 50
   const blocked = mapInsightsError(new MetaApiError(200, 'API access blocked'))
   assert.equal(blocked.status, 403)
 
+  const deleted = mapInsightsError(
+    new MetaApiError(
+      100,
+      "Unsupported get request. Object with ID '123' does not exist, cannot be loaded due to missing permissions, or does not support this operation",
+    ),
+  )
+  assert.equal(deleted.status, 404)
+  assert.ok(!deleted.error.toLowerCase().includes('missing permissions'))
+
+  const tempAccess = mapInsightsError(new MetaApiError(1, 'Cannot access this resource temporarily'))
+  assert.equal(tempAccess.status, 502)
+
   const upstream = mapInsightsError(new MetaApiError(1, 'An unknown error occurred'))
   assert.equal(upstream.status, 502)
   assert.equal(upstream.error, 'Instagram insights request failed.')

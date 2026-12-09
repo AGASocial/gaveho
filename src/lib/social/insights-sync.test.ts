@@ -4,11 +4,15 @@ import { MetaApiError } from './instagram'
 import {
   averageMetricsByKey,
   bannerMessageForAccountError,
+  chunkIds,
   classifyInsightsError,
   errorSnapshot,
+  InsightsSyncInProgressError,
   mapMetricsToSnapshot,
   matchContentLog,
   normalizePermalink,
+  runInsightsSyncWithLock,
+  selectPostsForSync,
   skippedTikTokSnapshot,
   syncSocialPostInsights,
   topByViews,
@@ -105,13 +109,39 @@ test('classifyInsightsError: token 190 → token_expired fatal; permission → m
 
   const other = classifyInsightsError(new MetaApiError(1, 'unknown boom secret-token'))
   assert.equal(other.error_code, 'meta_error')
+  assert.equal(other.fatal, false)
   assert.ok(!other.error_message.includes('secret-token'))
 })
 
-test('normalizePermalink / matchContentLog: trailing slash and query differences', () => {
+test('classifyInsightsError: Meta object "missing permissions" (code 100) is media_not_found, not fatal', () => {
+  const msg =
+    "Unsupported get request. Object with ID '123' does not exist, cannot be loaded due to missing permissions, or does not support this operation"
+  const classified = classifyInsightsError(new MetaApiError(100, msg))
+  assert.equal(classified.error_code, 'media_not_found')
+  assert.equal(classified.fatal, false)
+  assert.ok(!classified.error_message.toLowerCase().includes('missing permissions'))
+})
+
+test('classifyInsightsError: temporary "Cannot access" is non-fatal meta_error (not permission)', () => {
+  const classified = classifyInsightsError(
+    new MetaApiError(1, 'Cannot access this resource temporarily'),
+  )
+  assert.equal(classified.error_code, 'meta_error')
+  assert.equal(classified.fatal, false)
+})
+
+test('classifyInsightsError: rate-limit codes 4/17 are fatal for the account run', () => {
+  for (const code of [4, 17, 32, 613]) {
+    const classified = classifyInsightsError(new MetaApiError(code, 'Application request limit reached'))
+    assert.equal(classified.error_code, 'meta_error', `code ${code}`)
+    assert.equal(classified.fatal, true, `code ${code}`)
+  }
+})
+
+test('normalizePermalink / matchContentLog: www vs bare host and igsh query', () => {
   assert.equal(
     normalizePermalink('https://www.instagram.com/reel/ABC/'),
-    normalizePermalink('https://www.instagram.com/reel/ABC'),
+    normalizePermalink('https://instagram.com/reel/ABC'),
   )
   assert.equal(
     normalizePermalink('https://www.instagram.com/reel/ABC/?utm=1'),
@@ -125,12 +155,13 @@ test('normalizePermalink / matchContentLog: trailing slash and query differences
       category: 'tech',
       summary: '¿Y si…?',
       notes: null,
-      instagram_url: 'https://www.instagram.com/reel/ABC/',
+      instagram_url: 'https://instagram.com/reel/ABC/',
       blog_url: 'https://gaveho.com/blog/x',
     },
   ]
   assert.equal(matchContentLog('https://www.instagram.com/reel/ABC', logs)?.id, 'log-1')
   assert.equal(matchContentLog('https://www.instagram.com/reel/ABC/?igsh=1', logs)?.id, 'log-1')
+  assert.equal(matchContentLog('https://instagram.com/reel/ABC/', logs)?.id, 'log-1')
   assert.equal(matchContentLog('https://www.instagram.com/reel/OTHER', logs), null)
 })
 
@@ -156,6 +187,33 @@ test('bannerMessageForAccountError messages in Spanish', () => {
   assert.match(bannerMessageForAccountError('cadenza.ops', 'missing_permission')!, /instagram_business_manage_insights/)
   assert.match(bannerMessageForAccountError('@x', 'token_expired')!, /expiró/)
   assert.match(bannerMessageForAccountError('gaveho.ai', 'unsupported_platform')!, /video\.list/)
+})
+
+test('selectPostsForSync: onlyUncaptured skips lookback re-select for TikTok', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const posts = [
+    post({ id: 'fresh', account_id: 'acc-tt-1', platform: 'tiktok', published_at: now.toISOString() }),
+    post({
+      id: 'old-captured',
+      account_id: 'acc-tt-1',
+      platform: 'tiktok',
+      published_at: new Date('2026-11-01T12:00:00Z').toISOString(),
+    }),
+  ]
+  const already = new Set(['old-captured'])
+  const again = selectPostsForSync(posts, already, now, 90, 80)
+  assert.ok(again.some((p) => p.id === 'old-captured'))
+
+  const once = selectPostsForSync(posts, already, now, 90, 80, { onlyUncaptured: true })
+  assert.deepEqual(
+    once.map((p) => p.id),
+    ['fresh'],
+  )
+})
+
+test('chunkIds splits into fixed-size batches', () => {
+  assert.deepEqual(chunkIds([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])
+  assert.deepEqual(chunkIds([], 10), [])
 })
 
 test('syncSocialPostInsights: per-account isolation, TikTok skipped, stop after fatal', async () => {
@@ -231,6 +289,90 @@ test('syncSocialPostInsights: per-account isolation, TikTok skipped, stop after 
 
   // No Meta call used TikTok
   assert.ok(metaCalls >= 2)
+})
+
+test('syncSocialPostInsights: TikTok does not re-insert skipped for already-captured posts', async () => {
+  const ttPost = post({
+    id: 'tt-1',
+    account_id: 'acc-tt-1',
+    platform: 'tiktok',
+    published_media_id: null,
+    published_permalink: 'https://www.tiktok.com/@gaveho.ai/video/1',
+  })
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [tiktokAccount()],
+    listPublishedPosts: async () => [ttPost],
+    listPostIdsWithSnapshots: async () => new Set(['tt-1']),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'x',
+    fetchInsights: async () => {
+      throw new Error('should not call Meta for TikTok')
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.inserted, 0)
+  assert.equal(summary.accounts[0].skipped, 0)
+})
+
+test('syncSocialPostInsights: rate limit stops further Meta calls for the account', async () => {
+  let metaCalls = 0
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({ id: 'r1', account_id: 'acc-ig-1', published_media_id: 'm1' }),
+      post({ id: 'r2', account_id: 'acc-ig-1', published_media_id: 'm2' }),
+      post({ id: 'r3', account_id: 'acc-ig-1', published_media_id: 'm3' }),
+    ],
+    listPostIdsWithSnapshots: async () => new Set(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    fetchInsights: async () => {
+      metaCalls++
+      throw new MetaApiError(4, 'Application request limit reached')
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.accounts[0].errors, 3)
+  assert.ok(metaCalls <= 1)
+})
+
+test('runInsightsSyncWithLock: second caller gets InsightsSyncInProgressError; release always runs', async () => {
+  let held: string | null = null
+  let releaseCount = 0
+  const lock = {
+    async acquire() {
+      if (held) return null
+      held = 'run-1'
+      return held
+    },
+    async release(runId: string) {
+      releaseCount++
+      if (held === runId) held = null
+    },
+  }
+
+  const first = await runInsightsSyncWithLock(async () => ({ accounts: [], inserted: 0 }), lock)
+  assert.equal(first.inserted, 0)
+  assert.equal(releaseCount, 1)
+
+  held = 'busy'
+  await assert.rejects(
+    () => runInsightsSyncWithLock(async () => ({ accounts: [], inserted: 1 }), lock),
+    (err: unknown) => err instanceof InsightsSyncInProgressError && err.message === 'sincronización en curso',
+  )
+  assert.equal(releaseCount, 1)
+
+  held = null
+  await assert.rejects(
+    () =>
+      runInsightsSyncWithLock(async () => {
+        throw new Error('boom')
+      }, lock),
+    /boom/,
+  )
+  assert.equal(releaseCount, 2)
+  assert.equal(held, null)
 })
 
 test('errorSnapshot and skippedTikTokSnapshot shapes', () => {

@@ -108,8 +108,19 @@ export function mapInsightsError(error: unknown): { status: number; error: strin
     if (error.code === 190) {
       return { status: 401, error: 'Instagram access token expired or invalid. Reconnect the account.' }
     }
-    // (#10) permission / (#200) API access blocked / OAuth permission denied
-    if (error.code === 10 || error.code === 200 || /permission|oauth|access/i.test(error.message)) {
+    // Media deleted / unavailable before permission heuristics (code 100 often says "missing permissions").
+    if (
+      error.code === 24 ||
+      (error.code === 100 &&
+        /does not exist|cannot be loaded|unsupported get request|media.*(not found|does not exist|invalid|unavailable)|object with id/i.test(
+          error.message,
+        )) ||
+      /media.*(not found|does not exist|invalid|unavailable)/i.test(error.message)
+    ) {
+      return { status: 404, error: 'Published media is not available on Instagram.' }
+    }
+    // Real permission loss: Graph codes 10 / 200 only (not bare /access/i).
+    if (error.code === 10 || error.code === 200) {
       return {
         status: 403,
         error: `Missing or restricted Instagram insights access. Ensure the app has ${INSIGHTS_PERMISSION} and Advanced Access if needed.`,

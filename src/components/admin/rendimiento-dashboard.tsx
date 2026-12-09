@@ -1,12 +1,15 @@
 'use client'
 
-import { Fragment, useMemo, useState, useTransition } from 'react'
+import { Fragment, useMemo, useState, useTransition, type ReactNode } from 'react'
 import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Loader2, RefreshCw, ExternalLink, ChevronDown, ChevronRight } from 'lucide-react'
+import { isHttpsUrl, isSafeHttpUrl } from '@/lib/blog/sanitize'
 import {
+  chicagoDateKey,
+  compareNullableNumber,
   displayMediaType,
   formatChicago,
   formatWatchSeconds,
@@ -25,8 +28,15 @@ type SortKey =
   | 'avg_watch_time_ms'
   | 'captured_at'
 
-function num(v: number | null | undefined): number {
-  return v ?? -1
+function SafeExternalLink({ href, children }: { href: string; children: ReactNode }) {
+  if (!isSafeHttpUrl(href)) {
+    return <span className="text-muted-foreground">{children}</span>
+  }
+  return (
+    <a href={href} target="_blank" rel="noreferrer" className="text-green-500 hover:underline inline-flex items-center gap-0.5">
+      {children}
+    </a>
+  )
 }
 
 function Sparkline({ values }: { values: number[] }) {
@@ -117,28 +127,32 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
     if (accountFilter) rows = rows.filter((p) => p.account_id === accountFilter)
     if (categoryFilter) rows = rows.filter((p) => p.category === categoryFilter)
     if (fromDate) {
-      const t = new Date(fromDate).getTime()
-      rows = rows.filter((p) => p.published_at && new Date(p.published_at).getTime() >= t)
+      rows = rows.filter((p) => {
+        const key = chicagoDateKey(p.published_at)
+        return key != null && key >= fromDate
+      })
     }
     if (toDate) {
-      const t = new Date(toDate).getTime() + 24 * 60 * 60 * 1000 - 1
-      rows = rows.filter((p) => p.published_at && new Date(p.published_at).getTime() <= t)
+      rows = rows.filter((p) => {
+        const key = chicagoDateKey(p.published_at)
+        return key != null && key <= toDate
+      })
     }
+    const dir: 1 | -1 = sortDir === 'asc' ? 1 : -1
     const sorted = [...rows].sort((a, b) => {
-      const dir = sortDir === 'asc' ? 1 : -1
-      const metric = (p: RendimientoPost) => {
+      const metric = (p: RendimientoPost): number | null => {
         switch (sortKey) {
           case 'published_at':
-            return p.published_at ? new Date(p.published_at).getTime() : 0
+            return p.published_at ? new Date(p.published_at).getTime() : null
           case 'captured_at':
-            return p.latest?.captured_at ? new Date(p.latest.captured_at).getTime() : 0
+            return p.latest?.captured_at ? new Date(p.latest.captured_at).getTime() : null
           case 'avg_watch_time_ms':
-            return num(p.latest?.avg_watch_time_ms)
+            return p.latest?.avg_watch_time_ms ?? null
           default:
-            return num(p.latest?.[sortKey] ?? null)
+            return p.latest?.[sortKey] ?? null
         }
       }
-      return (metric(a) - metric(b)) * dir
+      return compareNullableNumber(metric(a), metric(b), dir)
     })
     return sorted
   }, [data.posts, accountFilter, categoryFilter, fromDate, toDate, sortKey, sortDir])
@@ -225,9 +239,9 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                 <span className="text-muted-foreground">{t.account}</span>
                 {t.topic && <span>— {t.topic}</span>}
                 {t.permalink && (
-                  <a href={t.permalink} target="_blank" rel="noreferrer" className="text-green-500 hover:underline inline-flex items-center gap-0.5">
+                  <SafeExternalLink href={t.permalink}>
                     ver <ExternalLink className="size-3" />
-                  </a>
+                  </SafeExternalLink>
                 )}
               </li>
             ))}
@@ -333,7 +347,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                       </Badge>
                     </td>
                     <td className="p-2">
-                      {thumb ? (
+                      {thumb && isHttpsUrl(thumb) ? (
                         // eslint-disable-next-line @next/next/no-img-element
                         <img src={thumb} alt="" className="size-10 object-cover rounded" />
                       ) : (
@@ -350,14 +364,10 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                     <td className="p-2" onClick={(e) => e.stopPropagation()}>
                       <div className="flex flex-col gap-0.5">
                         {p.published_permalink && (
-                          <a href={p.published_permalink} target="_blank" rel="noreferrer" className="text-green-500 hover:underline">
-                            IG
-                          </a>
+                          <SafeExternalLink href={p.published_permalink}>IG</SafeExternalLink>
                         )}
                         {p.blog_url && (
-                          <a href={p.blog_url} target="_blank" rel="noreferrer" className="text-green-500 hover:underline">
-                            Blog
-                          </a>
+                          <SafeExternalLink href={p.blog_url}>Blog</SafeExternalLink>
                         )}
                       </div>
                     </td>

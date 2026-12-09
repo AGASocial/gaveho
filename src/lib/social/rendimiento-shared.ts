@@ -3,6 +3,8 @@
  * Do not import server modules (supabase, crypto, insights-sync) here.
  */
 
+export const CHICAGO_TZ = 'America/Chicago'
+
 export type InsightsErrorCode =
   | 'token_expired'
   | 'missing_permission'
@@ -102,11 +104,42 @@ export function formatChicago(iso: string | null | undefined): string {
   if (!iso) return '—'
   try {
     return new Intl.DateTimeFormat('es-MX', {
-      timeZone: 'America/Chicago',
+      timeZone: CHICAGO_TZ,
       dateStyle: 'short',
       timeStyle: 'short',
     }).format(new Date(iso))
   } catch {
     return iso
   }
+}
+
+/** YYYY-MM-DD in America/Chicago for filter comparisons (avoids UTC midnight skew). */
+export function chicagoDateKey(iso: string | null | undefined): string | null {
+  if (!iso) return null
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: CHICAGO_TZ,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(iso))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Nulls always sort last. Non-null values compare ascending when dir=1, descending when dir=-1.
+ */
+export function compareNullableNumber(
+  a: number | null | undefined,
+  b: number | null | undefined,
+  dir: 1 | -1,
+): number {
+  const aNull = a == null
+  const bNull = b == null
+  if (aNull && bNull) return 0
+  if (aNull) return 1
+  if (bNull) return -1
+  return (a - b) * dir
 }

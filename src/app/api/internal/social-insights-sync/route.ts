@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
-import { runInsightsSync } from '@/lib/social/insights-sync'
+import { InsightsSyncInProgressError, runInsightsSync } from '@/lib/social/insights-sync'
 
 // Insights sync: up to ~80 posts/account × a few accounts, concurrency 3.
 export const maxDuration = 300
@@ -12,6 +12,9 @@ export async function GET(request: Request) {
     const summary = await runInsightsSync()
     return NextResponse.json(summary)
   } catch (err) {
+    if (err instanceof InsightsSyncInProgressError) {
+      return NextResponse.json({ error: 'sincronización en curso' }, { status: 409 })
+    }
     console.error('[social-insights-sync] failed:', err instanceof Error ? err.message : err)
     return NextResponse.json({ error: 'Insights sync failed.' }, { status: 500 })
   }
