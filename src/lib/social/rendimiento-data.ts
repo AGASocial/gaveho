@@ -51,8 +51,7 @@ const CONTENT_LOG_COLS = 'id,topic,category,summary,notes,instagram_url,blog_url
 
 /**
  * Candidate `instagram_url` values for a post permalink (www / bare, ± trailing slash).
- * Used to bound `gaveho_content_log` loads to the posts on screen — avoids PostgREST
- * max_rows silently truncating an unbounded `.not('instagram_url', 'is', null)`.
+ * Prefer {@link permalinkPathNeedle} + ilike for DB loads — exact `.in` misses query/hash variants.
  */
 export function permalinkUrlCandidates(permalink: string | null | undefined): string[] {
   const raw = permalink?.trim()
@@ -77,6 +76,29 @@ export function permalinkUrlCandidates(permalink: string | null | undefined): st
 }
 
 /**
+ * Instagram path used for bounded content_log `ilike` (e.g. `/reel/ABC`).
+ * Matches DB rows that store raw URLs with query/hash or http schemes.
+ */
+export function permalinkPathNeedle(permalink: string | null | undefined): string | null {
+  const norm = normalizePermalink(permalink)
+  if (!norm) return null
+  try {
+    const path = new URL(norm).pathname
+    if (!path || path === '/') return null
+    // Require a shortcode path so we never match the whole table with `%/`.
+    if (!/^\/(reel|p|tv|stories)\/[^/]+/i.test(path)) return null
+    return path
+  } catch {
+    return null
+  }
+}
+
+/** Escape `%`, `_`, and `\` for PostgREST/Postgres ILIKE patterns. */
+export function escapeIlikePattern(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')
+}
+
+/**
  * Lazy-load snapshot history for one post (admin expand row).
  * Caps at RENDIMIENTO_MAX_HISTORY_PER_POST — avoids PostgREST max_rows truncation
  * from bulk-loading all snapshots for 200 posts.
@@ -97,24 +119,35 @@ export async function loadPostInsightHistory(postId: string): Promise<InsightSna
   return (data ?? []) as InsightSnapshot[]
 }
 
-/** Fetch content_log rows whose instagram_url matches candidates for the given posts. */
+/**
+ * Fetch content_log rows for on-screen permalinks via path `ilike` (bounded).
+ * Catches DB URLs with query/hash / http / www that exact `.in` candidates miss;
+ * {@link matchContentLog} still normalizes both sides in memory.
+ */
 export async function loadContentLogsForPermalinks(
   permalinks: Array<string | null | undefined>,
 ): Promise<ContentLogRow[]> {
-  const candidates = new Set<string>()
+  const needles = new Set<string>()
   for (const p of permalinks) {
-    for (const c of permalinkUrlCandidates(p)) candidates.add(c)
+    const needle = permalinkPathNeedle(p)
+    if (needle) needles.add(needle)
   }
-  if (!candidates.size) return []
+  if (!needles.size) return []
 
   const db = supabaseAdmin()
   const logs: ContentLogRow[] = []
   const seen = new Set<string>()
-  for (const chunk of chunkIds([...candidates], RENDIMIENTO_IN_CHUNK)) {
+  // Smaller chunks: each needle becomes an `or` ilike clause (URL length).
+  for (const chunk of chunkIds([...needles], 25)) {
+    const orFilter = chunk
+      .map((path) => `instagram_url.ilike.%${escapeIlikePattern(path)}%`)
+      .join(',')
     const { data, error } = await db
       .from('gaveho_content_log')
       .select(CONTENT_LOG_COLS)
-      .in('instagram_url', chunk)
+      .or(orFilter)
+      .not('instagram_url', 'is', null)
+      .limit(RENDIMIENTO_IN_CHUNK)
     if (error) {
       console.error('[rendimiento] content_log:', error.message)
       break
@@ -144,8 +177,9 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
         'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,status',
       )
       .eq('status', 'published')
-      .gte('published_at', lookbackIso)
-      .order('published_at', { ascending: false })
+      // Include null published_at (sync can capture them); newest non-null first.
+      .or(`published_at.gte.${lookbackIso},published_at.is.null`)
+      .order('published_at', { ascending: false, nullsFirst: false })
       .limit(RENDIMIENTO_MAX_POSTS),
   ])
 

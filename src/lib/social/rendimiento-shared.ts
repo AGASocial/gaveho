@@ -24,7 +24,7 @@ export type InsightsErrorCode =
 export type InsightSnapshot = {
   id: string
   post_id: string
-  account_id: string | null
+  account_id: string
   captured_at: string
   status: 'ok' | 'error' | 'skipped'
   error_code: InsightsErrorCode | null

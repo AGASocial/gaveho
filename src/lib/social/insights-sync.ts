@@ -4,9 +4,9 @@
  * Selection (documented choice):
  * - Published posts with a published_media_id
  * - Published in the last LOOKBACK_DAYS (90), OR never captured yet (no snapshot row)
- * - listPublishedPosts merges lookback + broader backfill so old uncaptured rows are listed
+ * - listPublishedPosts merges lookback + uncaptured RPC backfill (NOT EXISTS snapshot)
  * - Per-account concurrency capped at CONCURRENCY; Meta is not called again for an
- *   account after a fatal auth/permission error in that run
+ *   account after a fatal auth/permission error in that run (no placeholders for unattempted)
  * - Soft time budget (INSIGHTS_SYNC_TIME_BUDGET_MS) stops starting new Meta calls; partial summary
  * - Lease renew mid-batches; renew failure stops Meta so the lock can expire cleanly
  * - TikTok accounts: no API calls; insert skipped snapshots (token lacks video.list)
@@ -119,19 +119,21 @@ export function isMetaMediaNotFoundMessage(message: string): boolean {
   )
 }
 
-function fatalAccountMessage(errorCode: InsightsErrorCode | undefined): string {
-  switch (errorCode) {
-    case 'token_expired':
-      return 'El token de acceso de Instagram expiró o no es válido.'
-    case 'missing_permission':
-      return 'Falta el permiso de insights (instagram_business_manage_insights).'
-    default:
-      return 'La solicitud de insights a Instagram falló.'
-  }
+/** True when fetch was aborted / timed out (AbortSignal.timeout). Non-fatal per post. */
+export function isAbortOrTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return error.name === 'TimeoutError' || error.name === 'AbortError'
 }
 
 /** Sanitize Meta / load errors into stable codes. Never includes raw secrets or tokens. */
 export function classifyInsightsError(error: unknown): ClassifiedInsightsError {
+  if (isAbortOrTimeoutError(error)) {
+    return {
+      error_code: 'meta_error',
+      error_message: 'La solicitud de insights a Instagram agotó el tiempo de espera.',
+      fatal: false,
+    }
+  }
   if (error instanceof MetaApiError) {
     if (error.code === 190) {
       return {
@@ -526,7 +528,10 @@ async function syncInstagramAccount(
       error_message: 'El token de acceso de Instagram expiró o no es válido.',
       fatal: true,
     }
-    const rows = selected.map((p) => errorSnapshot(p.id, account.id, classified))
+    // One row surfaces the account error for banners; do not retire unattempted posts.
+    const rows = selected.length
+      ? [errorSnapshot(selected[0].id, account.id, classified)]
+      : []
     return {
       summary: {
         username,
@@ -548,7 +553,7 @@ async function syncInstagramAccount(
   let batchesCompleted = 0
 
   // Process in chunks of concurrency so we can stop the account after a fatal error
-  // without starting more Meta calls.
+  // without starting more Meta calls. Unattempted posts get no placeholder rows.
   for (let i = 0; i < selected.length && !stop; i += opts.concurrency) {
     const clock = deps.now?.() ?? new Date()
     if (clock.getTime() >= opts.deadlineAt.getTime()) {
@@ -559,11 +564,8 @@ async function syncInstagramAccount(
     const batch = selected.slice(i, i + opts.concurrency)
     const batchResults = await mapPool(batch, opts.concurrency, async (post) => {
       if (stop) {
-        return errorSnapshot(post.id, account.id, {
-          error_code: fatalCode ?? 'meta_error',
-          error_message: fatalAccountMessage(fatalCode),
-          fatal: true,
-        })
+        // Skip unattempted posts in this batch — do not insert error placeholders.
+        return null
       }
       try {
         if (!post.published_media_id) {
@@ -586,26 +588,15 @@ async function syncInstagramAccount(
     })
 
     for (const row of batchResults) {
+      if (!row) continue
       rows.push(row)
       if (row.status === 'ok') ok++
       else errors++
     }
     batchesCompleted++
 
-    // After a fatal error in this batch, mark remaining posts without further Meta calls.
-    if (stop) {
-      const remaining = selected.slice(i + batch.length)
-      const classified: ClassifiedInsightsError = {
-        error_code: fatalCode ?? 'meta_error',
-        error_message: fatalAccountMessage(fatalCode),
-        fatal: true,
-      }
-      for (const post of remaining) {
-        rows.push(errorSnapshot(post.id, account.id, classified))
-        errors++
-      }
-      break
-    }
+    // Fatal: stop further Meta calls; leave remaining posts without snapshots.
+    if (stop) break
 
     // Renew lease every N batches so long single-account runs stay under the lease.
     if (deps.renewLease && batchesCompleted % opts.renewEveryBatches === 0 && i + opts.concurrency < selected.length) {
@@ -770,9 +761,9 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
       const cols =
         'id,account_id,platform,media_type,published_media_id,published_at,published_permalink'
       const db = supabaseAdmin()
-      // Two queries: lookback refresh + broader pool so never-captured older posts
-      // (non-null published_at outside the window) still reach selectPostsForSync.
-      const [{ data: lookback, error: lookbackErr }, { data: backfill, error: backfillErr }] =
+      // Lookback refresh + RPC anti-join so never-captured older posts stay reachable
+      // even after the newest N already have snapshots (PostgREST-safe, capped).
+      const [{ data: lookback, error: lookbackErr }, { data: uncaptured, error: uncapturedErr }] =
         await Promise.all([
           db
             .from('gaveho_social_posts')
@@ -782,28 +773,26 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
             .or(`published_at.gte.${lookbackIso},published_at.is.null`)
             .order('published_at', { ascending: false })
             .limit(MAX_POSTS_PER_ACCOUNT * 2),
-          db
-            .from('gaveho_social_posts')
-            .select(cols)
-            .eq('account_id', accountId)
-            .eq('status', 'published')
-            .not('published_media_id', 'is', null)
-            .order('published_at', { ascending: false })
-            .limit(MAX_POSTS_PER_ACCOUNT * 4),
+          db.rpc('gaveho_list_uncaptured_published_posts', {
+            p_account_id: accountId,
+            p_limit: MAX_POSTS_PER_ACCOUNT * 4,
+          }),
         ])
-      if (lookbackErr || backfillErr) throw new Error('Could not load published posts.')
+      if (lookbackErr || uncapturedErr) throw new Error('Could not load published posts.')
       const byId = new Map<string, SyncPost>()
-      for (const row of [...(lookback ?? []), ...(backfill ?? [])]) {
-        byId.set((row as SyncPost).id, row as SyncPost)
+      for (const row of [...(lookback ?? []), ...((uncaptured as SyncPost[] | null) ?? [])]) {
+        byId.set(row.id, row)
       }
       return [...byId.values()]
     },
     async listPostIdsWithSnapshots(postIds) {
       if (!postIds.length) return new Set()
       const found = new Set<string>()
+      // Latest view: one row per post — avoids PostgREST max_rows truncating
+      // duplicate snapshot rows as the table grows (daily inserts).
       for (const chunk of chunkIds(postIds, 100)) {
         const { data, error } = await supabaseAdmin()
-          .from('gaveho_social_post_insights')
+          .from('gaveho_social_post_insights_latest')
           .select('post_id')
           .in('post_id', chunk)
         if (error) throw new Error('Could not load existing insights.')

@@ -157,3 +157,49 @@ $$;
 
 revoke all on function public.gaveho_renew_insights_sync_lock(uuid, integer) from public, anon, authenticated;
 grant execute on function public.gaveho_renew_insights_sync_lock(uuid, integer) to service_role;
+
+-- Published posts for one account that still have no insights snapshot (anti-join).
+-- Used by sync backfill so older never-captured posts stay reachable past the newest N.
+-- service_role only (defense-in-depth; base table has RLS + no policies).
+create or replace function public.gaveho_list_uncaptured_published_posts(
+  p_account_id uuid,
+  p_limit integer default 80
+)
+returns table (
+  id uuid,
+  account_id uuid,
+  platform text,
+  media_type text,
+  published_media_id text,
+  published_at timestamptz,
+  published_permalink text
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select
+    p.id,
+    p.account_id,
+    p.platform,
+    p.media_type,
+    p.published_media_id,
+    p.published_at,
+    p.published_permalink
+  from public.gaveho_social_posts as p
+  where p.account_id = p_account_id
+    and p.status = 'published'
+    and not exists (
+      select 1
+      from public.gaveho_social_post_insights as i
+      where i.post_id = p.id
+    )
+  order by p.published_at desc nulls last, p.id
+  limit greatest(1, least(coalesce(p_limit, 80), 320));
+$$;
+
+revoke all on function public.gaveho_list_uncaptured_published_posts(uuid, integer)
+  from public, anon, authenticated;
+grant execute on function public.gaveho_list_uncaptured_published_posts(uuid, integer)
+  to service_role;

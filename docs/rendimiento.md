@@ -8,9 +8,10 @@ Vista en `/admin/rendimiento` para ver qué funciona en cada post social publica
 | --- | --- |
 | `gaveho_social_posts` | Posts `published` (cuenta, fecha, tipo, caption, permalink, media) |
 | `gaveho_social_post_insights` | Snapshots de métricas en el tiempo (`ok` / `error` / `skipped`) |
-| `gaveho_content_log` | Tema, categoría, resumen («¿Y si…?»), notas, `blog_url` (join por permalink) |
+| `gaveho_content_log` | Tema, categoría, resumen («¿Y si…?»), notas, `blog_url` (join por path `ilike` + normalize) |
 
-Migración: `supabase/migrations/20261209120000_gaveho_social_post_insights.sql`.
+Migración: `supabase/migrations/20261209120000_gaveho_social_post_insights.sql`
+(incluye vista `…_latest`, lock RPCs, y `gaveho_list_uncaptured_published_posts`).
 
 ## Sync
 

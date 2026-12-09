@@ -57,10 +57,16 @@ export function isIncompatibleMetricError(error: unknown): boolean {
   )
 }
 
+/** Per-request ceiling so one hung Graph call cannot burn the sync time budget. */
+export const META_INSIGHTS_FETCH_TIMEOUT_MS = 15_000
+
 async function metaRequest<T>(api: Api, path: string): Promise<T> {
+  // AbortSignal.timeout: hung Graph calls must not burn the sync soft budget.
+  // Timeouts propagate as TimeoutError/AbortError → classifyInsightsError (non-fatal).
   const response = await fetch(`${graphBase(api.host)}/${path}`, {
     headers: { Authorization: `Bearer ${api.token}` },
     cache: 'no-store',
+    signal: AbortSignal.timeout(META_INSIGHTS_FETCH_TIMEOUT_MS),
   })
   const data = (await response.json().catch(() => ({}))) as T & MetaErrorResponse
   if (!response.ok) {

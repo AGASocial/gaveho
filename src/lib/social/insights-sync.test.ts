@@ -9,6 +9,7 @@ import {
   errorSnapshot,
   InsightsSyncInProgressError,
   InsightsSyncLeaseLostError,
+  isAbortOrTimeoutError,
   LEASE_RENEW_EVERY_BATCHES,
   mapMetricsToSnapshot,
   matchContentLog,
@@ -23,7 +24,11 @@ import {
   type SyncAccount,
   type SyncPost,
 } from './insights-sync'
-import { permalinkUrlCandidates } from './rendimiento-data'
+import {
+  escapeIlikePattern,
+  permalinkPathNeedle,
+  permalinkUrlCandidates,
+} from './rendimiento-data'
 import type { InstagramInsights } from './instagram-insights'
 
 const igAccount = (over: Partial<SyncAccount> = {}): SyncAccount => ({
@@ -390,7 +395,8 @@ test('syncSocialPostInsights: per-account isolation, TikTok skipped, stop after 
   const cad = summary.accounts.find((a) => a.username === '@cadenza.ops')!
   assert.equal(cad.error_code, 'missing_permission')
   assert.equal(cad.ok, 0)
-  assert.equal(cad.errors, 3)
+  // Fatal batch (concurrency 2): only attempted posts get rows; p5 is not placeholder-retired
+  assert.equal(cad.errors, 2)
   // Exact Meta call counts: gaveho 2 posts; cadenza stops after first fatal batch (concurrency 2)
   assert.equal(gavehoCalls, 2)
   assert.equal(cadenzaCalls, 2)
@@ -399,9 +405,9 @@ test('syncSocialPostInsights: per-account isolation, TikTok skipped, stop after 
   assert.equal(tt.skipped, 1)
   assert.equal(tt.error_code, 'unsupported_platform')
 
-  assert.equal(summary.inserted, 6)
+  assert.equal(summary.inserted, 5)
   // Insert after each account (3 accounts with rows)
-  assert.deepEqual(insertBatches, [2, 3, 1])
+  assert.deepEqual(insertBatches, [2, 2, 1])
   assert.equal(renewCount, 3)
 })
 
@@ -447,8 +453,10 @@ test('syncSocialPostInsights: rate limit stops further Meta calls for the accoun
     },
   }
   const summary = await syncSocialPostInsights(deps)
-  assert.equal(summary.accounts[0].errors, 3)
+  // Only the attempted post is inserted; remaining stay uncaptured for a later run
+  assert.equal(summary.accounts[0].errors, 1)
   assert.equal(summary.accounts[0].error_code, 'rate_limited')
+  assert.equal(summary.inserted, 1)
   assert.ok(metaCalls <= 1)
 })
 
@@ -570,6 +578,72 @@ test('permalinkUrlCandidates: www / bare / trailing slash variants for content_l
   assert.ok(c.includes('https://www.instagram.com/reel/ABC'))
   assert.ok(c.includes('https://instagram.com/reel/ABC/'))
   assert.deepEqual(permalinkUrlCandidates(null), [])
+})
+
+test('permalinkPathNeedle / escapeIlikePattern: path for ilike; rejects bare hosts', () => {
+  assert.equal(permalinkPathNeedle('https://www.instagram.com/reel/ABC/?igsh=xyz'), '/reel/ABC')
+  assert.equal(permalinkPathNeedle('http://instagram.com/p/Short/#frag'), '/p/Short')
+  assert.equal(permalinkPathNeedle('https://instagram.com/'), null)
+  assert.equal(permalinkPathNeedle(null), null)
+  assert.equal(escapeIlikePattern('a%b_c\\d'), 'a\\%b\\_c\\\\d')
+
+  // Path-loaded content_log row with query string still matches via normalizePermalink
+  const logWithQuery = {
+    id: 'log-q',
+    topic: 'Tema',
+    category: 'tech',
+    summary: null,
+    notes: null,
+    instagram_url: 'https://www.instagram.com/reel/ABC/?igsh=share_token',
+    blog_url: null,
+  }
+  assert.equal(
+    matchContentLog('https://instagram.com/reel/ABC/', [logWithQuery])?.id,
+    'log-q',
+  )
+})
+
+test('classifyInsightsError: AbortSignal timeout/abort is non-fatal meta_error', () => {
+  const timeout = Object.assign(new Error('The operation was aborted due to timeout'), {
+    name: 'TimeoutError',
+  })
+  const aborted = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' })
+  assert.equal(isAbortOrTimeoutError(timeout), true)
+  assert.equal(isAbortOrTimeoutError(aborted), true)
+  assert.equal(isAbortOrTimeoutError(new Error('other')), false)
+
+  const classified = classifyInsightsError(timeout)
+  assert.equal(classified.error_code, 'meta_error')
+  assert.equal(classified.fatal, false)
+  assert.match(classified.error_message, /tiempo de espera/)
+})
+
+test('syncSocialPostInsights: fatal auth does not insert placeholders for unattempted posts', async () => {
+  const insertedIds: string[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({ id: 'attempted', account_id: 'acc-ig-1', published_media_id: 'm1' }),
+      post({ id: 'outside-lookback-uncaptured', account_id: 'acc-ig-1', published_media_id: 'm2' }),
+      post({ id: 'also-unattempted', account_id: 'acc-ig-1', published_media_id: 'm3' }),
+    ],
+    listPostIdsWithSnapshots: async () => new Set(),
+    insertSnapshots: async (rows) => {
+      for (const r of rows) insertedIds.push(r.post_id)
+      return rows.length
+    },
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    fetchInsights: async () => {
+      throw new MetaApiError(190, 'Error validating access token: Session has expired')
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.accounts[0].error_code, 'token_expired')
+  assert.equal(summary.accounts[0].errors, 1)
+  assert.deepEqual(insertedIds, ['attempted'])
+  assert.ok(!insertedIds.includes('outside-lookback-uncaptured'))
+  assert.ok(!insertedIds.includes('also-unattempted'))
 })
 
 test('syncSocialPostInsights: time budget stops before starting more Meta calls; partial summary', async () => {
