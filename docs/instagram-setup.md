@@ -53,9 +53,28 @@ En `/admin/social`, elige **Reel**: sube un video MP4/MOV (3 s–15 min, ≤ 300
 | Variable | Uso |
 | --- | --- |
 | `SOCIAL_TOKEN_ENCRYPTION_KEY` | Cifra los tokens (AES-256-GCM). 32 bytes en base64: `openssl rand -base64 32`. No la cambies después de agregar cuentas. |
-| `CRON_SECRET` | Protege los crons `/api/internal/social-publisher` y `/api/internal/social-token-refresh`. |
+| `CRON_SECRET` | Protege los crons `/api/internal/social-publisher`, `/api/internal/social-token-refresh` y `/api/internal/social-insights-sync`. |
 | `NEXT_PUBLIC_SITE_URL` | URL pública del sitio. |
 | `META_GRAPH_API_VERSION` | Opcional (por defecto `v23.0`). |
 
 Ya **no** se necesitan `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET` ni `INSTAGRAM_REDIRECT_URI`.
 Los tokens que no caducan no se refrescan; el cron los omite.
+
+## Rendimiento (insights)
+
+La vista `/admin/rendimiento` combina posts publicados con snapshots de métricas de Instagram
+(vistas, alcance, likes, comentarios, guardados, shares, watch time en reels).
+
+- **Tabla**: `gaveho_social_post_insights` (migración `20261209120000_gaveho_social_post_insights.sql`).
+  Vista auxiliar `gaveho_social_post_insights_latest` (último snapshot por post).
+- **Permiso Meta requerido**: `instagram_business_manage_insights` (Advanced Access si aplica).
+  Sin ese permiso, el sync registra `error_code = missing_permission` y deja de llamar a Meta
+  para esa cuenta en la corrida.
+- **Cron**: `GET /api/internal/social-insights-sync` diario a las `0 11 * * *` UTC (`vercel.json`).
+  Selección: posts publicados en los últimos 90 días **o** sin ninguna captura previa; hasta 80
+  posts por cuenta; concurrencia 3. TikTok se marca como `skipped` (`unsupported_platform`; el
+  token actual no incluye `video.list`) — no se llama a la API de TikTok.
+- **Manual**: botón «Actualizar ahora» en la página (ruta admin autenticada
+  `POST /api/admin/social/insights-sync`).
+- Los metadatos de idea («¿Y si…?», categoría, blog) vienen de `gaveho_content_log` uniendo
+  `instagram_url` con `gaveho_social_posts.published_permalink` (normalizado).

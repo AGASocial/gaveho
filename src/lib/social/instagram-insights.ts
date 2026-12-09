@@ -122,18 +122,15 @@ export function mapInsightsError(error: unknown): { status: number; error: strin
 }
 
 /**
- * Fetch Instagram insights for a published media item.
+ * Fetch Instagram insights for a published media item given an already-resolved API client.
  *
  * Required permission (Instagram Login): instagram_business_manage_insights
  */
-export async function getInstagramInsights(
-  accountId: string,
+export async function fetchInstagramMediaInsights(
+  api: Api,
   mediaId: string,
   mediaType: string,
 ): Promise<InstagramInsights> {
-  const account = await loadAccountWithToken(accountId)
-  const api: Api = { token: account.token, host: account.api_host }
-
   const isReel = mediaType === 'reel'
   const metrics = insightsMetricsForMediaType(mediaType)
 
@@ -156,4 +153,18 @@ export async function getInstagramInsights(
   }
 
   return result
+}
+
+/**
+ * Fetch Instagram insights for a published media item.
+ *
+ * Required permission (Instagram Login): instagram_business_manage_insights
+ */
+export async function getInstagramInsights(
+  accountId: string,
+  mediaId: string,
+  mediaType: string,
+): Promise<InstagramInsights> {
+  const account = await loadAccountWithToken(accountId)
+  return fetchInstagramMediaInsights({ token: account.token, host: account.api_host }, mediaId, mediaType)
 }
