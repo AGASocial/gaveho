@@ -8,6 +8,12 @@ onboarding an agent.
 A valid, non-revoked agent API key of **any** scope may read it. An admin session
 cookie alone does **not** grant access.
 
+**Rate limit (this guide):** **60 requests / key / hour**. Successful responses include
+`X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`. A `429` includes
+`Retry-After` (plain-text body). When Upstash Redis is configured, limiting uses Upstash;
+if Upstash is configured but unavailable, this route fails closed with **503**. Without
+Upstash, limiting is process-local in-memory (not shared across serverless instances).
+
 ## Quick start
 
 1. Create a key in `/admin/social/settings` → **Agent API keys**. Pick social accounts
@@ -48,4 +54,4 @@ Notes:
 
 <!-- include: agent-social-api.md -->
 
-<!-- include: agent-blog-api.md -->
+<!-- include: agent-blog-api.md exclude="Database migration" -->
