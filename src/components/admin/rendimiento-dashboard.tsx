@@ -5,8 +5,9 @@ import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
-import { Loader2, RefreshCw, ExternalLink, ChevronDown, ChevronRight } from 'lucide-react'
+import { Loader2, RefreshCw, ExternalLink, ChevronDown, ChevronRight, ImageOff } from 'lucide-react'
 import { isHttpsUrl, isSafeHttpUrl } from '@/lib/blog/sanitize'
+import { selectRendimientoThumb } from '@/lib/social/post-thumbnails'
 import {
   chicagoDateKey,
   compareNullableNumber,
@@ -66,6 +67,73 @@ function Sparkline({ values }: { values: number[] }) {
 function MetricCell({ value }: { value: number | null | undefined }) {
   if (value == null) return <span className="text-muted-foreground">—</span>
   return <span>{value.toLocaleString('es-MX')}</span>
+}
+
+function ThumbPlaceholder() {
+  return (
+    <span
+      className="size-10 rounded bg-muted/60 text-muted-foreground inline-flex items-center justify-center"
+      aria-hidden
+    >
+      <ImageOff className="size-3.5" />
+    </span>
+  )
+}
+
+/**
+ * Miniatura cell: never puts .mp4/.mov into <img>.
+ * Image → onError → video first frame → neutral placeholder (never broken-image icon).
+ */
+function RendimientoThumb({
+  post,
+}: {
+  post: Pick<RendimientoPost, 'media_type' | 'media_urls' | 'cover_url' | 'thumbnail_url'>
+}) {
+  const choice = selectRendimientoThumb(post)
+  const imageUrl =
+    choice.kind === 'image' && choice.url && isHttpsUrl(choice.url) ? choice.url : null
+  const videoUrl =
+    (choice.videoUrl && isHttpsUrl(choice.videoUrl) ? choice.videoUrl : null) ??
+    (choice.kind === 'video' && choice.url && isHttpsUrl(choice.url) ? choice.url : null)
+
+  const [phase, setPhase] = useState<'image' | 'video' | 'empty'>(() => {
+    if (imageUrl) return 'image'
+    if (videoUrl) return 'video'
+    return 'empty'
+  })
+
+  if (phase === 'image' && imageUrl) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        src={imageUrl}
+        alt=""
+        className="size-10 object-cover rounded"
+        onError={() => setPhase(videoUrl ? 'video' : 'empty')}
+      />
+    )
+  }
+  if (phase === 'video' && videoUrl) {
+    return (
+      <video
+        src={`${videoUrl}#t=0.1`}
+        muted
+        playsInline
+        preload="metadata"
+        className="size-10 object-cover rounded bg-muted/40"
+        onError={() => setPhase('empty')}
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget
+          try {
+            if (el.currentTime < 0.05) el.currentTime = 0.1
+          } catch {
+            /* ignore seek failures */
+          }
+        }}
+      />
+    )
+  }
+  return <ThumbPlaceholder />
 }
 
 function ExpandableText({ text, label }: { text: string; label: string }) {
@@ -385,7 +453,6 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
           <tbody>
             {filtered.map((p) => {
               const open = expanded === p.id
-              const thumb = p.cover_url || p.media_urls[0]
               const type = displayMediaType(p.media_type, p.media_urls)
               const history = historyByPost[p.id] ?? p.history
               const loadingHistory = historyLoading === p.id
@@ -407,13 +474,8 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                         {type}
                       </Badge>
                     </td>
-                    <td className="p-2">
-                      {thumb && isHttpsUrl(thumb) ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={thumb} alt="" className="size-10 object-cover rounded" />
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
+                    <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                      <RendimientoThumb post={p} />
                     </td>
                     <td className="p-2">{p.category ?? '—'}</td>
                     <td className="p-2" onClick={(e) => e.stopPropagation()}>

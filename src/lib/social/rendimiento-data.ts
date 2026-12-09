@@ -176,7 +176,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     db
       .from('gaveho_social_posts')
       .select(
-        'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,status',
+        'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,status',
       )
       .eq('status', 'published')
       // Include null published_at (sync can capture them); newest non-null first.
@@ -231,6 +231,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       media_type: p.media_type,
       media_urls: p.media_urls ?? [],
       cover_url: p.cover_url,
+      thumbnail_url: p.thumbnail_url ?? null,
       caption: p.caption ?? '',
       published_at: p.published_at,
       published_permalink: p.published_permalink,

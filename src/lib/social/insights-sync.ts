@@ -15,15 +15,25 @@
  * - After each run: purge snapshots older than INSIGHTS_RETENTION_DAYS (keep latest per post);
  *   purge failures are logged and non-fatal
  * - TikTok accounts: no API calls; insert skipped snapshots (token lacks video.list)
+ * - After Instagram insights (same run / "Actualizar ahora"): backfill missing reel
+ *   thumbnail_url from Graph thumbnail_url → Storage thumbnails/<post_id>.jpg (bounded,
+ *   time-budget aware; failures are non-fatal and do not fail the sync)
  */
 import { MetaApiError, type ApiHost } from './instagram'
 import { decryptToken } from './crypto'
 import {
   fetchInstagramMediaInsights,
+  fetchInstagramMediaThumbnailUrl,
   isClearInsightsPermissionLoss,
   isMetaMediaNotFoundMessage,
   type InstagramInsights,
 } from './instagram-insights'
+import { storeReelThumbnailFromUrl } from './media'
+import {
+  MAX_THUMBNAIL_BACKFILL_PER_ACCOUNT,
+  selectPostsForThumbnailBackfill,
+  type ThumbnailBackfillPost,
+} from './post-thumbnails'
 import { supabaseAdmin } from '@/lib/supabase'
 
 export { isMetaMediaNotFoundMessage }
@@ -110,6 +120,8 @@ export type SyncPost = {
   published_media_id: string | null
   published_at: string | null
   published_permalink: string | null
+  /** Stable Storage URL for reel cover frames; null until backfilled. */
+  thumbnail_url: string | null
 }
 
 export type ContentLogRow = {
@@ -452,6 +464,19 @@ export type InsightsSyncDeps = {
   ) => Promise<InstagramInsights>
   decrypt: (encrypted: string) => string
   /**
+   * Graph media-object thumbnail_url (expires). Optional in tests; production wires Meta.
+   */
+  fetchMediaThumbnailUrl?: (
+    account: SyncAccount,
+    token: string,
+    mediaId: string,
+  ) => Promise<string | null>
+  /**
+   * Copy a remote thumbnail into Storage and persist post.thumbnail_url.
+   * Optional in tests; failures must not fail the sync.
+   */
+  storePostThumbnail?: (postId: string, sourceUrl: string) => Promise<string>
+  /**
    * Extend the sync lease (between accounts and mid-batches).
    * Must throw (or reject) when renew fails so the run can stop cleanly.
    */
@@ -467,6 +492,7 @@ export type InsightsSyncDeps = {
   lookbackDays?: number
   concurrency?: number
   maxPostsPerAccount?: number
+  maxThumbnailBackfillPerAccount?: number
 }
 
 /** Thrown inside an account sync when the lease cannot be renewed. */
@@ -515,6 +541,78 @@ export function selectPostsForSync(
   return eligible.slice(0, maxPosts)
 }
 
+/** Re-export for tests / callers that select thumbnail backfill candidates. */
+export { selectPostsForThumbnailBackfill }
+
+/**
+ * Copy Graph thumbnail_url into Storage for reels missing thumbnail_url.
+ * Non-fatal per post; fatal token/permission/rate-limit stops further Meta calls.
+ * Respects the sync deadline; does not insert insight snapshots.
+ */
+async function backfillReelThumbnails(
+  account: SyncAccount,
+  token: string,
+  posts: SyncPost[],
+  deps: InsightsSyncDeps,
+  opts: {
+    concurrency: number
+    maxThumbnails: number
+    deadlineAt: Date
+    /** When true, skip Meta entirely (account already hit a fatal insights error). */
+    skipMeta: boolean
+  },
+): Promise<{ fatalCode?: InsightsErrorCode; stoppedEarly?: 'time_budget' }> {
+  if (opts.skipMeta || !deps.fetchMediaThumbnailUrl || !deps.storePostThumbnail) {
+    return {}
+  }
+  const selected = selectPostsForThumbnailBackfill(
+    posts as ThumbnailBackfillPost[],
+    opts.maxThumbnails,
+  )
+  if (!selected.length) return {}
+
+  let stop = false
+  let fatalCode: InsightsErrorCode | undefined
+  let stoppedEarly: 'time_budget' | undefined
+
+  for (let i = 0; i < selected.length && !stop; i += opts.concurrency) {
+    const clock = deps.now?.() ?? new Date()
+    if (clock.getTime() >= opts.deadlineAt.getTime()) {
+      stoppedEarly = 'time_budget'
+      break
+    }
+    const batch = selected.slice(i, i + opts.concurrency)
+    await mapPool(batch, opts.concurrency, async (post) => {
+      if (stop) return
+      try {
+        const mediaId = post.published_media_id
+        if (!mediaId) return
+        const remoteUrl = await deps.fetchMediaThumbnailUrl!(account, token, mediaId)
+        if (!remoteUrl) return
+        await deps.storePostThumbnail!(post.id, remoteUrl)
+      } catch (err) {
+        const classified = classifyInsightsError(err)
+        if (classified.fatal) {
+          stop = true
+          fatalCode = classified.error_code
+          return
+        }
+        // Soft failure (timeout, missing media, bad image): log and continue.
+        console.error(
+          '[insights-sync] thumbnail backfill skipped:',
+          post.id,
+          err instanceof Error ? err.message : err,
+        )
+      }
+    })
+  }
+
+  return {
+    ...(fatalCode ? { fatalCode } : {}),
+    ...(stoppedEarly ? { stoppedEarly } : {}),
+  }
+}
+
 async function syncInstagramAccount(
   account: SyncAccount,
   deps: InsightsSyncDeps,
@@ -522,6 +620,7 @@ async function syncInstagramAccount(
     lookbackDays: number
     concurrency: number
     maxPosts: number
+    maxThumbnails: number
     now: Date
     deadlineAt: Date
     renewEveryBatches: number
@@ -543,7 +642,11 @@ async function syncInstagramAccount(
     { terminalErrorPostIds: presence.terminal },
   )
 
-  if (!selected.length) {
+  const needsToken =
+    selected.length > 0 ||
+    selectPostsForThumbnailBackfill(posts as ThumbnailBackfillPost[], opts.maxThumbnails).length > 0
+
+  if (!needsToken) {
     return { summary: { username, ok: 0, errors: 0, skipped: 0 }, rows: [] }
   }
 
@@ -637,6 +740,20 @@ async function syncInstagramAccount(
     }
   }
 
+  // Thumbnail backfill: even when insights already exist / lookback skipped the post.
+  // Skip entirely on lease_lost; on time_budget still attempt while deadline remains.
+  // Skip Meta when insights already hit a fatal auth/rate-limit error.
+  if (stoppedEarly !== 'lease_lost') {
+    const thumbResult = await backfillReelThumbnails(account, token, posts, deps, {
+      concurrency: opts.concurrency,
+      maxThumbnails: opts.maxThumbnails,
+      deadlineAt: opts.deadlineAt,
+      skipMeta: !!fatalCode,
+    })
+    if (thumbResult.fatalCode && !fatalCode) fatalCode = thumbResult.fatalCode
+    if (thumbResult.stoppedEarly && !stoppedEarly) stoppedEarly = thumbResult.stoppedEarly
+  }
+
   return {
     summary: {
       username,
@@ -689,6 +806,7 @@ export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<Sy
   const lookbackDays = deps.lookbackDays ?? LOOKBACK_DAYS
   const concurrency = deps.concurrency ?? CONCURRENCY
   const maxPosts = deps.maxPostsPerAccount ?? MAX_POSTS_PER_ACCOUNT
+  const maxThumbnails = deps.maxThumbnailBackfillPerAccount ?? MAX_THUMBNAIL_BACKFILL_PER_ACCOUNT
   const now = deps.now?.() ?? new Date()
   const deadlineAt =
     deps.deadlineAt ?? new Date(now.getTime() + INSIGHTS_SYNC_TIME_BUDGET_MS)
@@ -719,6 +837,7 @@ export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<Sy
           lookbackDays,
           concurrency,
           maxPosts,
+          maxThumbnails,
           now,
           deadlineAt,
           renewEveryBatches: LEASE_RENEW_EVERY_BATCHES,
@@ -805,29 +924,54 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
     async listPublishedPosts(accountId) {
       const lookbackIso = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString()
       const cols =
-        'id,account_id,platform,media_type,published_media_id,published_at,published_permalink'
+        'id,account_id,platform,media_type,published_media_id,published_at,published_permalink,thumbnail_url'
       const db = supabaseAdmin()
       // Lookback refresh + RPC anti-join so never-captured older posts stay reachable
       // even after the newest N already have snapshots (PostgREST-safe, capped).
-      const [{ data: lookback, error: lookbackErr }, { data: uncaptured, error: uncapturedErr }] =
-        await Promise.all([
-          db
-            .from('gaveho_social_posts')
-            .select(cols)
-            .eq('account_id', accountId)
-            .eq('status', 'published')
-            .or(`published_at.gte.${lookbackIso},published_at.is.null`)
-            .order('published_at', { ascending: false, nullsFirst: false })
-            .limit(MAX_POSTS_PER_ACCOUNT * 2),
-          db.rpc('gaveho_list_uncaptured_published_posts', {
-            p_account_id: accountId,
-            p_limit: MAX_POSTS_PER_ACCOUNT * 4,
-          }),
-        ])
-      if (lookbackErr || uncapturedErr) throw new Error('Could not load published posts.')
+      // Plus reels missing thumbnail_url (may already have insights outside lookback).
+      const [
+        { data: lookback, error: lookbackErr },
+        { data: uncaptured, error: uncapturedErr },
+        { data: missingThumbs, error: missingThumbsErr },
+      ] = await Promise.all([
+        db
+          .from('gaveho_social_posts')
+          .select(cols)
+          .eq('account_id', accountId)
+          .eq('status', 'published')
+          .or(`published_at.gte.${lookbackIso},published_at.is.null`)
+          .order('published_at', { ascending: false, nullsFirst: false })
+          .limit(MAX_POSTS_PER_ACCOUNT * 2),
+        db.rpc('gaveho_list_uncaptured_published_posts', {
+          p_account_id: accountId,
+          p_limit: MAX_POSTS_PER_ACCOUNT * 4,
+        }),
+        db
+          .from('gaveho_social_posts')
+          .select(cols)
+          .eq('account_id', accountId)
+          .eq('status', 'published')
+          .eq('platform', 'instagram')
+          .eq('media_type', 'reel')
+          .is('thumbnail_url', null)
+          .not('published_media_id', 'is', null)
+          .order('published_at', { ascending: false, nullsFirst: false })
+          .limit(MAX_THUMBNAIL_BACKFILL_PER_ACCOUNT * 2),
+      ])
+      if (lookbackErr || uncapturedErr || missingThumbsErr) {
+        throw new Error('Could not load published posts.')
+      }
       const byId = new Map<string, SyncPost>()
-      for (const row of [...(lookback ?? []), ...((uncaptured as SyncPost[] | null) ?? [])]) {
-        byId.set(row.id, row)
+      const normalize = (row: SyncPost & { thumbnail_url?: string | null }): SyncPost => ({
+        ...row,
+        thumbnail_url: row.thumbnail_url ?? null,
+      })
+      for (const row of [
+        ...(lookback ?? []),
+        ...((uncaptured as SyncPost[] | null) ?? []),
+        ...(missingThumbs ?? []),
+      ]) {
+        byId.set(row.id, normalize(row as SyncPost))
       }
       return [...byId.values()]
     },
@@ -886,6 +1030,22 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
         post.published_media_id!,
         post.media_type,
       )
+    },
+    async fetchMediaThumbnailUrl(account, token, mediaId) {
+      if (account.api_host === 'tiktok') return null
+      return fetchInstagramMediaThumbnailUrl({ token, host: account.api_host }, mediaId)
+    },
+    async storePostThumbnail(postId, sourceUrl) {
+      const { mediaUrl } = await storeReelThumbnailFromUrl(postId, sourceUrl)
+      const { error } = await supabaseAdmin()
+        .from('gaveho_social_posts')
+        .update({ thumbnail_url: mediaUrl })
+        .eq('id', postId)
+      if (error) {
+        console.error('[insights-sync] thumbnail_url update failed:', error.message)
+        throw new Error('Could not save thumbnail URL.')
+      }
+      return mediaUrl
     },
     decrypt: decryptToken,
   }
