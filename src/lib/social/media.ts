@@ -2,6 +2,13 @@ import { randomUUID } from 'node:crypto'
 import sharp from 'sharp'
 import { supabaseAdmin } from '@/lib/supabase'
 import { uploadTooOld } from './agent-uploads'
+import {
+  isAcceptableThumbnailContentType,
+  isAllowedMetaThumbnailHost,
+  isAllowedMetaThumbnailUrl,
+  MAX_THUMBNAIL_BYTES,
+  thumbnailStoragePath,
+} from './post-thumbnails'
 import { safeDownload } from './safe-fetch'
 import { SOCIAL_BUCKET } from './store'
 import { bufferReader, httpReader, inspectVideo, MAX_VIDEO_BYTES, VideoError, type VideoInfo } from './video'
@@ -23,6 +30,52 @@ export async function storeJpeg(bytes: Buffer) {
   if (error) {
     console.error('[social/media] upload failed:', error.message)
     throw new Error('Upload failed.')
+  }
+  return { mediaPath, mediaUrl: db.storage.from(SOCIAL_BUCKET).getPublicUrl(mediaPath).data.publicUrl }
+}
+
+/**
+ * Download an Instagram Graph thumbnail_url into gaveho-social/thumbnails/<post_id>.jpg.
+ * Meta CDN host allowlist (incl. redirects) + jpeg/png/webp/gif only; re-encodes to JPEG.
+ * Path is outside agent/ so social-agent-cleanup cannot delete it.
+ */
+export async function storeReelThumbnailFromUrl(postId: string, sourceUrl: string) {
+  // Validate path id before any network I/O (blocks traversal / non-UUID ids).
+  const mediaPath = thumbnailStoragePath(postId)
+  if (!isAllowedMetaThumbnailUrl(sourceUrl)) {
+    throw new Error('Thumbnail URL host is not an allowed Meta CDN.')
+  }
+  const downloaded = await safeDownload(sourceUrl, {
+    maxBytes: MAX_THUMBNAIL_BYTES,
+    timeoutMs: 15_000,
+    label: 'Thumbnail',
+    acceptContentType: isAcceptableThumbnailContentType,
+    // Re-checked on every redirect hop inside safeDownload.
+    acceptHostname: isAllowedMetaThumbnailHost,
+  })
+  if (!isAcceptableThumbnailContentType(downloaded.contentType)) {
+    throw new Error('Thumbnail URL returned an unsupported content type.')
+  }
+  let jpeg: Buffer
+  try {
+    jpeg = await sharp(downloaded.bytes, { limitInputPixels: 50_000_000 })
+      .rotate()
+      .resize({ width: 1080, height: 1080, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 85, mozjpeg: true })
+      .toBuffer()
+  } catch {
+    throw new Error('Could not read the thumbnail image.')
+  }
+  if (jpeg.length > MAX_THUMBNAIL_BYTES) throw new Error('Thumbnail is still too large after optimizing.')
+  const db = supabaseAdmin()
+  const { error } = await db.storage.from(SOCIAL_BUCKET).upload(mediaPath, jpeg, {
+    contentType: 'image/jpeg',
+    cacheControl: '31536000',
+    upsert: true,
+  })
+  if (error) {
+    console.error('[social/media] thumbnail upload failed:', error.message)
+    throw new Error('Thumbnail upload failed.')
   }
   return { mediaPath, mediaUrl: db.storage.from(SOCIAL_BUCKET).getPublicUrl(mediaPath).data.publicUrl }
 }

@@ -13,6 +13,7 @@ import {
   LEASE_RENEW_EVERY_BATCHES,
   mapMetricsToSnapshot,
   matchContentLog,
+  mergePublishedPostRows,
   normalizePermalink,
   pickActionableAccountError,
   runInsightsSyncWithLock,
@@ -25,6 +26,7 @@ import {
   type SyncAccount,
   type SyncPost,
 } from './insights-sync'
+import { THUMBNAIL_UNAVAILABLE_MARKER } from './post-thumbnails'
 
 const emptyPresence = (): SnapshotPresence => ({ captured: new Set(), terminal: new Set() })
 const capturedPresence = (...ids: string[]): SnapshotPresence => ({
@@ -68,6 +70,7 @@ const post = (over: Partial<SyncPost> & Pick<SyncPost, 'id' | 'account_id'>): Sy
   published_media_id: 'media-1',
   published_at: new Date().toISOString(),
   published_permalink: 'https://www.instagram.com/reel/ABC/',
+  thumbnail_url: null,
   ...over,
 })
 
@@ -847,4 +850,222 @@ test('syncSocialPostInsights: retention purge runs after sync and is non-fatal o
   const summary2 = await syncSocialPostInsights(depsFail)
   assert.equal(purgeCalls, 1)
   assert.equal(summary2.inserted, 0)
+})
+
+test('syncSocialPostInsights: backfills missing reel thumbnails even when insights already exist', async () => {
+  const stored: string[] = []
+  const thumbFetches: string[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'already-ok',
+        account_id: 'acc-ig-1',
+        published_media_id: 'm-ok',
+        thumbnail_url: null,
+      }),
+      post({
+        id: 'has-thumb',
+        account_id: 'acc-ig-1',
+        published_media_id: 'm-has',
+        thumbnail_url: 'https://cdn.example.com/thumbnails/has.jpg',
+      }),
+    ],
+    // Both posts already captured — insights selection empty for lookback if outside window,
+    // but with fresh published_at they would refresh. Mark as captured + force onlyUncaptured-like
+    // by using terminal? Simpler: mark captured and set published_at far in the past so selectPostsForSync
+    // skips lookback refresh; thumbnail backfill still runs.
+    listPostIdsWithSnapshots: async () => capturedPresence('already-ok', 'has-thumb'),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 2,
+    fetchInsights: async () => {
+      throw new Error('insights should not be called for old captured posts')
+    },
+    fetchMediaThumbnailUrl: async (_account, _token, mediaId) => {
+      thumbFetches.push(mediaId)
+      return `https://cdn.instagram.com/thumb/${mediaId}.jpg`
+    },
+    storePostThumbnail: async (postId, sourceUrl) => {
+      stored.push(`${postId}|${sourceUrl}`)
+      return `https://storage.example/thumbnails/${postId}.jpg`
+    },
+  }
+  // Override published_at to outside lookback so insights refresh is skipped.
+  const old = new Date(Date.now() - 200 * 24 * 60 * 60 * 1000).toISOString()
+  deps.listPublishedPosts = async () => [
+    post({
+      id: 'already-ok',
+      account_id: 'acc-ig-1',
+      published_media_id: 'm-ok',
+      published_at: old,
+      thumbnail_url: null,
+    }),
+    post({
+      id: 'has-thumb',
+      account_id: 'acc-ig-1',
+      published_media_id: 'm-has',
+      published_at: old,
+      thumbnail_url: 'https://cdn.example.com/thumbnails/has.jpg',
+    }),
+  ]
+
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.inserted, 0)
+  assert.deepEqual(thumbFetches, ['m-ok'])
+  assert.equal(stored.length, 1)
+  assert.ok(stored[0].startsWith('already-ok|'))
+})
+
+test('syncSocialPostInsights: soft thumbnail store failure does not fail the sync', async () => {
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({ id: 'p1', account_id: 'acc-ig-1', published_media_id: 'm1', thumbnail_url: null }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    fetchInsights: async () => ({ media_id: 'm1', media_type: 'reel', metrics: { views: 9 } }),
+    fetchMediaThumbnailUrl: async () => 'https://cdn.instagram.com/t.jpg',
+    storePostThumbnail: async () => {
+      throw new Error('storage boom')
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.inserted, 1)
+  assert.equal(summary.accounts[0].ok, 1)
+  assert.equal(summary.accounts[0].errors, 0)
+})
+
+test('mergePublishedPostRows: uncaptured without thumbnail_url must not clobber lookback thumb', () => {
+  const STORED = 'https://xyz.supabase.co/storage/v1/object/public/gaveho-social/thumbnails/a.jpg'
+  const merged = mergePublishedPostRows([
+    // lookback first (has thumb)
+    {
+      id: 'reel-1',
+      account_id: 'acc-ig-1',
+      platform: 'instagram',
+      media_type: 'reel',
+      published_media_id: 'm1',
+      published_at: '2026-12-01T00:00:00Z',
+      published_permalink: 'https://www.instagram.com/reel/ABC/',
+      thumbnail_url: STORED,
+    },
+    // uncaptured RPC row — no thumbnail_url field (undefined → null in normalize)
+    {
+      id: 'reel-1',
+      account_id: 'acc-ig-1',
+      platform: 'instagram',
+      media_type: 'reel',
+      published_media_id: 'm1',
+      published_at: '2026-12-01T00:00:00Z',
+      published_permalink: 'https://www.instagram.com/reel/ABC/',
+      // intentionally omit thumbnail_url (RPC does not return it)
+    },
+  ])
+  assert.equal(merged.length, 1)
+  assert.equal(merged[0].thumbnail_url, STORED)
+})
+
+test('mergePublishedPostRows: later non-null thumb wins over earlier null', () => {
+  const STORED = 'https://cdn.example.com/thumbnails/b.jpg'
+  const merged = mergePublishedPostRows([
+    {
+      id: 'r',
+      account_id: 'a',
+      platform: 'instagram',
+      media_type: 'reel',
+      published_media_id: 'm',
+      published_at: null,
+      published_permalink: null,
+      thumbnail_url: null,
+    },
+    {
+      id: 'r',
+      account_id: 'a',
+      platform: 'instagram',
+      media_type: 'reel',
+      published_media_id: 'm',
+      published_at: null,
+      published_permalink: null,
+      thumbnail_url: STORED,
+    },
+  ])
+  assert.equal(merged[0].thumbnail_url, STORED)
+})
+
+test('syncSocialPostInsights: Graph-null thumbnail marks skip (no infinite retry)', async () => {
+  const skipped: string[] = []
+  const stored: string[] = []
+  const old = new Date(Date.now() - 200 * 24 * 60 * 60 * 1000).toISOString()
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'no-graph-thumb',
+        account_id: 'acc-ig-1',
+        published_media_id: 'm-null',
+        published_at: old,
+        thumbnail_url: null,
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => capturedPresence('no-graph-thumb'),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    fetchInsights: async () => {
+      throw new Error('insights should not run')
+    },
+    fetchMediaThumbnailUrl: async () => null,
+    storePostThumbnail: async (postId, url) => {
+      stored.push(`${postId}|${url}`)
+      return url
+    },
+    markThumbnailSkipped: async (postId) => {
+      skipped.push(postId)
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.inserted, 0)
+  assert.deepEqual(skipped, ['no-graph-thumb'])
+  assert.equal(stored.length, 0)
+  assert.equal(THUMBNAIL_UNAVAILABLE_MARKER.startsWith('skipped:'), true)
+})
+
+test('syncSocialPostInsights: thumbnail backfill renews lease on batch cadence', async () => {
+  let renewals = 0
+  const old = new Date(Date.now() - 200 * 24 * 60 * 60 * 1000).toISOString()
+  // 4 posts, concurrency 1, renew every 3 batches → renew once after batch 3 while more remain.
+  const posts = Array.from({ length: 4 }, (_, i) =>
+    post({
+      id: `thumb-${i}`,
+      account_id: 'acc-ig-1',
+      published_media_id: `m-${i}`,
+      published_at: old,
+      thumbnail_url: null,
+    }),
+  )
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => posts,
+    listPostIdsWithSnapshots: async () => capturedPresence(...posts.map((p) => p.id)),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    fetchInsights: async () => {
+      throw new Error('insights should not run')
+    },
+    fetchMediaThumbnailUrl: async (_a, _t, mediaId) =>
+      `https://scontent.cdninstagram.com/${mediaId}.jpg`,
+    storePostThumbnail: async (postId) => `https://storage.example/thumbnails/${postId}.jpg`,
+    renewLease: async () => {
+      renewals++
+    },
+  }
+  await syncSocialPostInsights(deps)
+  assert.ok(LEASE_RENEW_EVERY_BATCHES >= 1)
+  // Mid-backfill renew (after batch 3 with more remaining) + post-account renew.
+  assert.equal(renewals, 2)
 })

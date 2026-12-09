@@ -49,6 +49,8 @@ export type RendimientoPost = {
   media_type: string
   media_urls: string[]
   cover_url: string | null
+  /** Stable Storage URL for reel thumbnails (copied from Graph); null until backfilled. */
+  thumbnail_url: string | null
   caption: string
   published_at: string | null
   published_permalink: string | null

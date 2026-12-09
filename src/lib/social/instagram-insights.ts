@@ -254,6 +254,23 @@ export async function fetchInstagramMediaInsights(
 }
 
 /**
+ * Lightweight media-object read for VIDEO/REELS cover frames.
+ * Meta CDN `thumbnail_url` values expire — callers must copy into durable storage.
+ * One Graph call; does not include insights metrics.
+ */
+export async function fetchInstagramMediaThumbnailUrl(
+  api: Api,
+  mediaId: string,
+): Promise<string | null> {
+  const data = await metaRequest<{ thumbnail_url?: string | null }>(
+    api,
+    `${encodeURIComponent(mediaId)}?fields=thumbnail_url,media_type`,
+  )
+  const url = data.thumbnail_url?.trim()
+  return url || null
+}
+
+/**
  * Fetch Instagram insights for a published media item.
  *
  * Required permission (Instagram Login): instagram_business_manage_insights

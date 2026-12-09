@@ -23,3 +23,27 @@ test('safeDownload rejects hostnames that resolve to loopback (checked after DNS
   // so it is blocked by the post-DNS address check.
   await assert.rejects(safeDownload('https://localhost./a.mp4', opts), /public https/)
 })
+
+test('safeDownload rejects when acceptHostname deny-lists the host (before any request)', async () => {
+  await assert.rejects(
+    safeDownload('https://evil.example/thumb.jpg', {
+      ...opts,
+      label: 'Thumbnail',
+      acceptHostname: (h) => h.endsWith('.cdninstagram.com') || h.endsWith('.fbcdn.net'),
+    }),
+    /host is not allowed/,
+  )
+})
+
+test('safeDownload acceptHostname allows matching Meta CDN host shape', async () => {
+  // Still fails at DNS/network for a fake host — but must NOT fail with "host is not allowed".
+  await assert.rejects(
+    safeDownload('https://scontent-lax3-1.cdninstagram.com/v/t51/x.jpg', {
+      ...opts,
+      label: 'Thumbnail',
+      timeoutMs: 500,
+      acceptHostname: (h) => h.endsWith('.cdninstagram.com') || h.endsWith('.fbcdn.net'),
+    }),
+    (err: Error) => !/host is not allowed/.test(err.message),
+  )
+})
