@@ -4,11 +4,16 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "predev": "tsx scripts/build-agent-guide.ts",
+    "prebuild": "tsx scripts/build-agent-guide.ts",
     "build": "next build --webpack",
+    "build:agent-guide": "tsx scripts/build-agent-guide.ts",
     "start": "next start",
     "lint": "eslint",
     "ingest": "tsx --env-file=.env.local scripts/ingest.ts",
+    "pretest": "tsx scripts/build-agent-guide.ts",
     "test": "tsx --test 'src/**/*.test.ts'",
+    "pretypecheck": "tsx scripts/build-agent-guide.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -3,6 +3,9 @@
 Lets AI assistants create Instagram posts without the admin UI. The API uses the same validation,
 image normalization (JPEG, ≤ 2160 px, < 4 MB) and publisher as `/admin/social`.
 
+The unified agent guide (social + blog) is also served at `GET /admin/agent.md` (**key-only**:
+`Authorization: Bearer gsk_…`; an admin session cookie alone does not grant access).
+
 ## Auth
 
 Every request needs `Authorization: Bearer <key>`.
@@ -27,11 +30,11 @@ Without the header, with an unknown key, or with a revoked key, you get `401`.
 The single env-var key still works and grants **all accounts**. It is deprecated: move agents to scoped keys,
 then remove `SOCIAL_AGENT_API_KEY` from Vercel.
 
-On Gabriel's Mac the key is stored in `~/.config/gaveho/social-agent-key` (chmod 600). Never paste it in chats or commits.
+Store the key in a local secrets file or env var (mode 600 if on disk). Never paste it in chats or commits.
 
 ```bash
-export GAVEHO_KEY="$(cat ~/.config/gaveho/social-agent-key)"
-export GAVEHO=https://gaveho.com
+export GAVEHO_KEY="<your gsk_ key>"
+export GAVEHO=https://www.gaveho.com
 ```
 
 ## List accounts
@@ -129,7 +132,7 @@ Response `201`:
 ```json
 {
   "media_path": "agent/<account_id>/<uuid>.mp4",
-  "upload_url": "https://<project>.supabase.co/storage/v1/object/upload/sign/gaveho-social/agent/<account_id>/<uuid>.mp4?token=…",
+  "upload_url": "https://<storage-host>/storage/v1/object/upload/sign/gaveho-social/agent/<account_id>/<uuid>.mp4?token=…",
   "token": "…",
   "method": "PUT",
   "headers": { "content-type": "video/mp4" },
@@ -146,8 +149,8 @@ its size is within the limits (videos ≤ 300 MB, images ≤ 25 MB; the declared
 re-checked) and its content type matches the declared one; videos are then validated (MP4/MOV, 3 s–15 min, video track) as above.
 
 ```bash
-export GAVEHO_KEY="$(cat ~/.config/gaveho/social-agent-key)"
-export GAVEHO=https://gaveho.com
+export GAVEHO_KEY="<your gsk_ key>"
+export GAVEHO=https://www.gaveho.com
 FILE=reel.mp4
 SIZE=$(stat -f%z "$FILE" 2>/dev/null || stat -c%s "$FILE")
 
@@ -158,7 +161,7 @@ UPLOAD=$(curl -sS -X POST "$GAVEHO/api/agent/social/uploads" \
 UPLOAD_URL=$(echo "$UPLOAD" | jq -r .upload_url)
 MEDIA_PATH=$(echo "$UPLOAD" | jq -r .media_path)
 
-# 2. Upload straight to Supabase Storage (bypasses Vercel)
+# 2. Upload straight to object storage (bypasses Vercel)
 curl -sS -X PUT "$UPLOAD_URL" -H 'content-type: video/mp4' --data-binary @"$FILE"
 
 # 3. Create the reel
@@ -363,4 +366,4 @@ If the same username exists on Instagram and TikTok, refer to the accounts by id
 
 ### Multi-account results
 
-With `also_account_ids`, the primary account publishes inline and extra accounts are queued (`status: "scheduled"`, published by the cron within about 15 minutes). Each entry (the primary and each item in `also`) has its own `status`. An account that failed shows `status: "error"`, `http_status` and `error`. The HTTP status is the shared status when all accounts agree, otherwise **207**.
+With `also_accounts`, the primary account publishes inline and extra accounts are queued (`status: "scheduled"`, published by the cron within about 15 minutes). Each entry (the primary and each item in `also`) has its own `status`. An account that failed shows `status: "error"`, `http_status` and `error`. The HTTP status is the shared status when all accounts agree, otherwise **207**.

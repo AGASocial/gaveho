@@ -3,6 +3,9 @@
 Lets AI assistants create and publish blog posts without the admin UI. Posts land in
 `gaveho_posts` (same table as `/admin` drafts) and render as Markdown/MDX on `/blog`.
 
+The unified agent guide (social + blog) is also served at `GET /admin/agent.md` (**key-only**:
+`Authorization: Bearer gsk_…`; an admin session cookie alone does not grant access).
+
 ## Auth
 
 Every request needs `Authorization: Bearer <key>`.
@@ -21,8 +24,8 @@ With a valid key that lacks the required scope → **403**.
 The legacy `SOCIAL_AGENT_API_KEY` env var does **not** grant blog scopes.
 
 ```bash
-export GAVEHO_BLOG_AGENT_KEY="$(cat ~/.config/gaveho/blog-agent-key)"   # or paste once from admin UI
-export GAVEHO=https://gaveho.com
+export GAVEHO_BLOG_AGENT_KEY="<your gsk_ key>"
+export GAVEHO=https://www.gaveho.com
 ```
 
 Never paste the key into chats or commits.
