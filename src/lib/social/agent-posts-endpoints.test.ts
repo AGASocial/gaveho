@@ -180,21 +180,36 @@ test('insights metric list uses views (not impressions/plays) and reel extras', 
 })
 
 test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 502; never leaks raw message', () => {
-  const expired = mapInsightsError(new MetaApiError(190, 'Error validating access token: Session has expired'))
+  const expired = mapInsightsError(
+    new MetaApiError(190, 'Error validating access token: Session has expired'),
+  )
   assert.equal(expired.status, 401)
   assert.match(expired.error, /token/i)
   assert.ok(!expired.error.includes('Session has expired'))
 
-  const perm = mapInsightsError(new MetaApiError(10, 'Application does not have permission for this action'))
+  const perm = mapInsightsError(
+    new MetaApiError(10, '(#10) Application does not have permission for this action'),
+  )
   assert.equal(perm.status, 403)
   assert.match(perm.error, /instagram_business_manage_insights/)
   assert.ok(!perm.error.includes('Application does not have'))
 
-  const blocked = mapInsightsError(new MetaApiError(200, 'API access blocked'))
+  const blocked = mapInsightsError(new MetaApiError(200, 'API access is blocked'))
   assert.equal(blocked.status, 403)
 
-  const ambiguous10 = mapInsightsError(new MetaApiError(10, 'An unexpected error has occurred'))
+  // Realistic Graph body: (#10) alone must NOT become 403 (false permission loss).
+  const realistic10 = new MetaApiError(10, '(#10) An unexpected error has occurred')
+  assert.match(realistic10.message, /Meta API error 10:.*\(#10\) An unexpected error/)
+  const ambiguous10 = mapInsightsError(realistic10)
   assert.equal(ambiguous10.status, 502)
+
+  const oauthNoise = mapInsightsError(new MetaApiError(200, 'OAuthException'))
+  assert.equal(oauthNoise.status, 502)
+
+  const tempPerm = mapInsightsError(
+    new MetaApiError(10, '(#10) Temporary permissions glitch, try again'),
+  )
+  assert.equal(tempPerm.status, 502)
 
   const deleted = mapInsightsError(
     new MetaApiError(

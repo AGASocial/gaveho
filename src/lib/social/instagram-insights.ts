@@ -125,17 +125,20 @@ export type InstagramInsights = {
 
 const INSIGHTS_PERMISSION = 'instagram_business_manage_insights'
 
-/** Wording / subcodes that clearly indicate insights permission loss (not per-media). */
+/**
+ * Wording / subcodes that clearly indicate insights permission loss (not per-media).
+ * Do NOT match bare Graph `(#10)` / `(#200)` — Meta often returns
+ * `(#10) An unexpected error has occurred` as ephemeral noise (still code 10).
+ * Do NOT match bare "permission(s)" or "oauth" — those appear in deleted-object
+ * and temporary-glitch messages.
+ */
 export function isClearInsightsPermissionLoss(message: string, subcode?: number): boolean {
   // Known Graph permission / OAuth-style subcodes on codes 10 / 200.
   if (subcode === 458 || subcode === 459 || subcode === 464 || subcode === 467) return true
   return (
     /instagram_business_manage_insights/i.test(message) ||
     /does not have (?:the )?(?:permission|capability)/i.test(message) ||
-    /(?:^|[^\w])permission(?:s)?(?:[^\w]|$)/i.test(message) ||
-    /oauth/i.test(message) ||
-    /access (?:is )?(?:denied|blocked|restricted)/i.test(message) ||
-    /#(?:10|200)\b/.test(message)
+    /access (?:is )?(?:denied|blocked|restricted)/i.test(message)
   )
 }
 

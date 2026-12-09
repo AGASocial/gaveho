@@ -9,6 +9,7 @@ import {
   bannerMessageForAccountError,
   chunkIds,
   matchContentLog,
+  normalizePermalink,
   pickActionableAccountError,
   topByViews,
   type ContentLogRow,
@@ -46,6 +47,35 @@ export const RENDIMIENTO_IN_CHUNK = 100
 const SNAPSHOT_COLS =
   'id,post_id,account_id,captured_at,status,error_code,error_message,views,reach,likes,comments,saved,shares,total_interactions,avg_watch_time_ms,video_view_total_time_ms'
 
+const CONTENT_LOG_COLS = 'id,topic,category,summary,notes,instagram_url,blog_url'
+
+/**
+ * Candidate `instagram_url` values for a post permalink (www / bare, ± trailing slash).
+ * Used to bound `gaveho_content_log` loads to the posts on screen — avoids PostgREST
+ * max_rows silently truncating an unbounded `.not('instagram_url', 'is', null)`.
+ */
+export function permalinkUrlCandidates(permalink: string | null | undefined): string[] {
+  const raw = permalink?.trim()
+  if (!raw) return []
+  const out = new Set<string>([raw])
+  const norm = normalizePermalink(raw)
+  if (norm) {
+    try {
+      const u = new URL(norm)
+      const pathNoSlash =
+        u.pathname.length > 1 && u.pathname.endsWith('/') ? u.pathname.slice(0, -1) : u.pathname
+      const pathSlash = pathNoSlash.endsWith('/') ? pathNoSlash : `${pathNoSlash}/`
+      for (const host of ['instagram.com', 'www.instagram.com']) {
+        out.add(`https://${host}${pathNoSlash}`)
+        out.add(`https://${host}${pathSlash}`)
+      }
+    } catch {
+      out.add(norm)
+    }
+  }
+  return [...out]
+}
+
 /**
  * Lazy-load snapshot history for one post (admin expand row).
  * Caps at RENDIMIENTO_MAX_HISTORY_PER_POST — avoids PostgREST max_rows truncation
@@ -67,40 +97,65 @@ export async function loadPostInsightHistory(postId: string): Promise<InsightSna
   return (data ?? []) as InsightSnapshot[]
 }
 
+/** Fetch content_log rows whose instagram_url matches candidates for the given posts. */
+export async function loadContentLogsForPermalinks(
+  permalinks: Array<string | null | undefined>,
+): Promise<ContentLogRow[]> {
+  const candidates = new Set<string>()
+  for (const p of permalinks) {
+    for (const c of permalinkUrlCandidates(p)) candidates.add(c)
+  }
+  if (!candidates.size) return []
+
+  const db = supabaseAdmin()
+  const logs: ContentLogRow[] = []
+  const seen = new Set<string>()
+  for (const chunk of chunkIds([...candidates], RENDIMIENTO_IN_CHUNK)) {
+    const { data, error } = await db
+      .from('gaveho_content_log')
+      .select(CONTENT_LOG_COLS)
+      .in('instagram_url', chunk)
+    if (error) {
+      console.error('[rendimiento] content_log:', error.message)
+      break
+    }
+    for (const row of (data ?? []) as ContentLogRow[]) {
+      if (seen.has(row.id)) continue
+      seen.add(row.id)
+      logs.push(row)
+    }
+  }
+  return logs
+}
+
 export async function loadRendimientoData(): Promise<RendimientoPayload> {
   const db = supabaseAdmin()
   const lookbackIso = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString()
 
-  const [{ data: accounts, error: accErr }, { data: posts, error: postsErr }, { data: logs, error: logsErr }] =
-    await Promise.all([
-      db
-        .from('gaveho_social_accounts')
-        .select('id,username,label,platform,is_active')
-        .eq('is_active', true)
-        .order('username'),
-      db
-        .from('gaveho_social_posts')
-        .select(
-          'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,status',
-        )
-        .eq('status', 'published')
-        .gte('published_at', lookbackIso)
-        .order('published_at', { ascending: false })
-        .limit(RENDIMIENTO_MAX_POSTS),
-      // Only rows that can match a permalink — avoids unbounded full-table load.
-      db
-        .from('gaveho_content_log')
-        .select('id,topic,category,summary,notes,instagram_url,blog_url')
-        .not('instagram_url', 'is', null),
-    ])
+  const [{ data: accounts, error: accErr }, { data: posts, error: postsErr }] = await Promise.all([
+    db
+      .from('gaveho_social_accounts')
+      .select('id,username,label,platform,is_active')
+      .eq('is_active', true)
+      .order('username'),
+    db
+      .from('gaveho_social_posts')
+      .select(
+        'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,status',
+      )
+      .eq('status', 'published')
+      .gte('published_at', lookbackIso)
+      .order('published_at', { ascending: false })
+      .limit(RENDIMIENTO_MAX_POSTS),
+  ])
 
   if (accErr) console.error('[rendimiento] accounts:', accErr.message)
   if (postsErr) console.error('[rendimiento] posts:', postsErr.message)
-  if (logsErr) console.error('[rendimiento] content_log:', logsErr.message)
 
   const accountList = accounts ?? []
   const postList = posts ?? []
-  const contentLogs = (logs ?? []) as ContentLogRow[]
+  // Bound to loaded posts only — never an unbounded content_log scan (PostgREST max_rows).
+  const contentLogs = await loadContentLogsForPermalinks(postList.map((p) => p.published_permalink))
   const accountById = new Map(accountList.map((a) => [a.id, a]))
 
   const postIds = postList.map((p) => p.id)

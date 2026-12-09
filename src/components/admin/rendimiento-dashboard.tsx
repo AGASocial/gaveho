@@ -1,6 +1,6 @@
 'use client'
 
-import { Fragment, useMemo, useState, useTransition, type ReactNode } from 'react'
+import { Fragment, useMemo, useRef, useState, useTransition, type ReactNode } from 'react'
 import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -99,31 +99,48 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   const [historyByPost, setHistoryByPost] = useState<Record<string, InsightSnapshot[]>>({})
   const [historyLoading, setHistoryLoading] = useState<string | null>(null)
   const [historyError, setHistoryError] = useState<string | null>(null)
+  /** Generation + AbortController so a fast A→B expand does not clear B's loading or set A's error. */
+  const historyFetchGen = useRef(0)
+  const historyAbortRef = useRef<AbortController | null>(null)
 
   async function toggleExpand(postId: string) {
     if (expanded === postId) {
+      historyAbortRef.current?.abort()
+      historyFetchGen.current += 1
       setExpanded(null)
       setHistoryError(null)
+      setHistoryLoading(null)
       return
     }
     setExpanded(postId)
     setHistoryError(null)
     if (historyByPost[postId]) return
+
+    historyAbortRef.current?.abort()
+    const ac = new AbortController()
+    historyAbortRef.current = ac
+    const gen = ++historyFetchGen.current
     setHistoryLoading(postId)
     try {
       const res = await fetch(
         `/api/admin/social/insights-history?post_id=${encodeURIComponent(postId)}`,
+        { signal: ac.signal },
       )
       const body = (await res.json().catch(() => ({}))) as {
         history?: InsightSnapshot[]
         error?: string
       }
+      if (gen !== historyFetchGen.current) return
       if (!res.ok) throw new Error(body.error ?? 'Error al cargar historial')
       setHistoryByPost((prev) => ({ ...prev, [postId]: body.history ?? [] }))
     } catch (e) {
+      if (gen !== historyFetchGen.current) return
+      if (e instanceof DOMException && e.name === 'AbortError') return
       setHistoryError(e instanceof Error ? e.message : 'Error al cargar historial')
     } finally {
-      setHistoryLoading(null)
+      if (gen === historyFetchGen.current) {
+        setHistoryLoading(null)
+      }
     }
   }
 
@@ -134,9 +151,17 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
       const res = await fetch('/api/admin/social/insights-sync', { method: 'POST' })
       const body = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error((body as { error?: string }).error ?? 'Error al sincronizar')
-      const s = body as { inserted: number; accounts: Array<{ username: string; ok: number; errors: number; skipped: number }> }
+      const s = body as {
+        inserted: number
+        accounts: Array<{ username: string; ok: number; errors: number; skipped: number }>
+        partial?: boolean
+        stop_reason?: string
+      }
       const parts = s.accounts.map((a) => `${a.username}: ${a.ok} ok / ${a.errors} err / ${a.skipped} skip`)
-      setMessage(`Actualizado: ${s.inserted} capturas. ${parts.join(' · ')}`)
+      const partialNote = s.partial
+        ? ` (parcial${s.stop_reason === 'time_budget' ? ': límite de tiempo' : s.stop_reason === 'lease_lost' ? ': lease' : ''})`
+        : ''
+      setMessage(`Actualizado: ${s.inserted} capturas${partialNote}. ${parts.join(' · ')}`)
       startTransition(() => router.refresh())
     } catch (e) {
       setMessage(e instanceof Error ? e.message : 'Error al sincronizar')

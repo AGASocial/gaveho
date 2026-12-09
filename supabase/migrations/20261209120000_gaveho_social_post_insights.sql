@@ -5,7 +5,7 @@
 create table public.gaveho_social_post_insights (
   id uuid primary key default gen_random_uuid(),
   post_id uuid not null references public.gaveho_social_posts(id) on delete cascade,
-  account_id uuid references public.gaveho_social_accounts(id) on delete cascade,
+  account_id uuid not null references public.gaveho_social_accounts(id) on delete cascade,
   captured_at timestamptz not null default now(),
   status text not null check (status in ('ok', 'error', 'skipped')),
   error_code text null,

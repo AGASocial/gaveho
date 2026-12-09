@@ -8,6 +8,8 @@ import {
   classifyInsightsError,
   errorSnapshot,
   InsightsSyncInProgressError,
+  InsightsSyncLeaseLostError,
+  LEASE_RENEW_EVERY_BATCHES,
   mapMetricsToSnapshot,
   matchContentLog,
   normalizePermalink,
@@ -21,6 +23,7 @@ import {
   type SyncAccount,
   type SyncPost,
 } from './insights-sync'
+import { permalinkUrlCandidates } from './rendimiento-data'
 import type { InstagramInsights } from './instagram-insights'
 
 const igAccount = (over: Partial<SyncAccount> = {}): SyncAccount => ({
@@ -94,21 +97,25 @@ test('mapMetricsToSnapshot: images omit reel fields; missing metrics stay null',
 })
 
 test('classifyInsightsError: token 190 → token_expired fatal; permission → missing_permission', () => {
-  const expired = classifyInsightsError(new MetaApiError(190, 'Session has expired'))
+  const expired = classifyInsightsError(
+    new MetaApiError(190, 'Error validating access token: Session has expired'),
+  )
   assert.equal(expired.error_code, 'token_expired')
   assert.equal(expired.fatal, true)
   assert.ok(!expired.error_message.includes('Session has expired'))
 
-  const perm = classifyInsightsError(new MetaApiError(10, 'Application does not have permission'))
+  const perm = classifyInsightsError(
+    new MetaApiError(10, '(#10) Application does not have permission for this action'),
+  )
   assert.equal(perm.error_code, 'missing_permission')
   assert.equal(perm.fatal, true)
   assert.match(perm.error_message, /instagram_business_manage_insights/)
 
-  const media = classifyInsightsError(new MetaApiError(24, 'Media not found'))
+  const media = classifyInsightsError(new MetaApiError(24, '(#24) Media not found'))
   assert.equal(media.error_code, 'media_not_found')
   assert.equal(media.fatal, false)
 
-  const other = classifyInsightsError(new MetaApiError(1, 'unknown boom secret-token'))
+  const other = classifyInsightsError(new MetaApiError(1, 'An unknown error occurred secret-token'))
   assert.equal(other.error_code, 'meta_error')
   assert.equal(other.fatal, false)
   assert.ok(!other.error_message.includes('secret-token'))
@@ -133,28 +140,52 @@ test('classifyInsightsError: temporary "Cannot access" is non-fatal meta_error (
 
 test('classifyInsightsError: rate-limit codes 4/17 are rate_limited fatal for the account run', () => {
   for (const code of [4, 17, 32, 613]) {
-    const classified = classifyInsightsError(new MetaApiError(code, 'Application request limit reached'))
+    const classified = classifyInsightsError(
+      new MetaApiError(code, '(#4) Application request limit reached'),
+    )
     assert.equal(classified.error_code, 'rate_limited', `code ${code}`)
     assert.equal(classified.fatal, true, `code ${code}`)
   }
 })
 
-test('classifyInsightsError: ambiguous Graph 10/200 are per-post; clear permission wording is fatal', () => {
-  const ambiguous = classifyInsightsError(new MetaApiError(10, 'An unexpected error has occurred'))
+test('classifyInsightsError: ambiguous Graph (#10)/(#200) are non-fatal meta_error; clear wording/subcode is fatal', () => {
+  // Realistic MetaApiError.message includes "Meta API error N: " + Graph body with (#N).
+  const realistic10 = new MetaApiError(10, '(#10) An unexpected error has occurred')
+  assert.match(realistic10.message, /Meta API error 10:.*\(#10\)/)
+  const ambiguous = classifyInsightsError(realistic10)
   assert.equal(ambiguous.error_code, 'meta_error')
   assert.equal(ambiguous.fatal, false)
 
-  const ambiguous200 = classifyInsightsError(new MetaApiError(200, 'Request failed for this object'))
+  const ambiguous200 = classifyInsightsError(
+    new MetaApiError(200, '(#200) An unexpected error has occurred'),
+  )
   assert.equal(ambiguous200.error_code, 'meta_error')
   assert.equal(ambiguous200.fatal, false)
 
+  // Bare "permissions" / "OAuth" noise must not be account-fatal.
+  const tempPerm = classifyInsightsError(
+    new MetaApiError(10, '(#10) Temporary permissions glitch, try again'),
+  )
+  assert.equal(tempPerm.error_code, 'meta_error')
+  assert.equal(tempPerm.fatal, false)
+
+  const oauthNoise = classifyInsightsError(new MetaApiError(200, 'OAuthException'))
+  assert.equal(oauthNoise.error_code, 'meta_error')
+  assert.equal(oauthNoise.fatal, false)
+
   const clear = classifyInsightsError(
-    new MetaApiError(10, 'Application does not have permission for this action'),
+    new MetaApiError(10, '(#10) Application does not have permission for this action'),
   )
   assert.equal(clear.error_code, 'missing_permission')
   assert.equal(clear.fatal, true)
 
-  const bySubcode = classifyInsightsError(new MetaApiError(200, 'Denied', 458))
+  const byScope = classifyInsightsError(
+    new MetaApiError(10, 'Requires instagram_business_manage_insights'),
+  )
+  assert.equal(byScope.error_code, 'missing_permission')
+  assert.equal(byScope.fatal, true)
+
+  const bySubcode = classifyInsightsError(new MetaApiError(200, '(#200) Denied', 458))
   assert.equal(bySubcode.error_code, 'missing_permission')
   assert.equal(bySubcode.fatal, true)
 })
@@ -340,7 +371,7 @@ test('syncSocialPostInsights: per-account isolation, TikTok skipped, stop after 
       if (account.id === 'acc-ig-1') gavehoCalls++
       if (account.id === 'acc-ig-2') cadenzaCalls++
       if (account.id === 'acc-ig-2') {
-        throw new MetaApiError(10, 'Application does not have permission for this action')
+        throw new MetaApiError(10, '(#10) Application does not have permission for this action')
       }
       return {
         media_id: 'm',
@@ -517,4 +548,112 @@ test('errorSnapshot and skippedTikTokSnapshot shapes', () => {
   const skip = skippedTikTokSnapshot('p', 'a')
   assert.equal(skip.status, 'skipped')
   assert.equal(skip.error_code, 'unsupported_platform')
+})
+
+test('selectPostsForSync: never-captured outside lookback stays eligible when listed', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const oldUncaptured = post({
+    id: 'old-uncaptured',
+    account_id: 'acc-ig-1',
+    published_at: new Date('2025-01-01T12:00:00Z').toISOString(),
+  })
+  const fresh = post({ id: 'fresh', account_id: 'acc-ig-1', published_at: now.toISOString() })
+  const selected = selectPostsForSync([oldUncaptured, fresh], new Set(), now, 90, 80)
+  assert.ok(selected.some((p) => p.id === 'old-uncaptured'))
+  assert.ok(selected.some((p) => p.id === 'fresh'))
+})
+
+test('permalinkUrlCandidates: www / bare / trailing slash variants for content_log .in', () => {
+  const c = permalinkUrlCandidates('https://www.instagram.com/reel/ABC/')
+  assert.ok(c.includes('https://www.instagram.com/reel/ABC/'))
+  assert.ok(c.includes('https://instagram.com/reel/ABC'))
+  assert.ok(c.includes('https://www.instagram.com/reel/ABC'))
+  assert.ok(c.includes('https://instagram.com/reel/ABC/'))
+  assert.deepEqual(permalinkUrlCandidates(null), [])
+})
+
+test('syncSocialPostInsights: time budget stops before starting more Meta calls; partial summary', async () => {
+  let metaCalls = 0
+  let t = new Date('2026-12-09T12:00:00.000Z').getTime()
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount(), cadenza()],
+    listPublishedPosts: async (id) => [
+      post({ id: `p-${id}-1`, account_id: id, published_media_id: 'm1' }),
+      post({ id: `p-${id}-2`, account_id: id, published_media_id: 'm2' }),
+    ],
+    listPostIdsWithSnapshots: async () => new Set(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    now: () => new Date(t),
+    deadlineAt: new Date('2026-12-09T12:00:00.100Z'),
+    fetchInsights: async () => {
+      metaCalls++
+      t += 200 // push clock past deadline after first Meta call
+      return { media_id: 'm', media_type: 'reel', metrics: { views: 1 } }
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.partial, true)
+  assert.equal(summary.stop_reason, 'time_budget')
+  // First account may finish or stop mid-batches; second account must not start Meta.
+  assert.ok(metaCalls >= 1)
+  assert.ok(metaCalls <= 2)
+  assert.ok(summary.accounts.length >= 1)
+  assert.ok(summary.accounts.length <= 2)
+})
+
+test('syncSocialPostInsights: lease renew failure mid-account stops Meta and reports partial', async () => {
+  let metaCalls = 0
+  let renewCalls = 0
+  const posts = Array.from({ length: 12 }, (_, i) =>
+    post({ id: `p${i}`, account_id: 'acc-ig-1', published_media_id: `m${i}` }),
+  )
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount(), cadenza()],
+    listPublishedPosts: async (id) =>
+      id === 'acc-ig-1'
+        ? posts
+        : [post({ id: 'cad-1', account_id: id, published_media_id: 'mc' })],
+    listPostIdsWithSnapshots: async () => new Set(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    renewLease: async () => {
+      renewCalls++
+      // Fail on the first mid-batch renew (every LEASE_RENEW_EVERY_BATCHES batches).
+      if (renewCalls >= 1) throw new InsightsSyncLeaseLostError()
+    },
+    fetchInsights: async () => {
+      metaCalls++
+      return { media_id: 'm', media_type: 'reel', metrics: { views: 1 } }
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.partial, true)
+  assert.equal(summary.stop_reason, 'lease_lost')
+  assert.ok(metaCalls < posts.length)
+  assert.ok(metaCalls >= LEASE_RENEW_EVERY_BATCHES)
+  // Second account must not run Meta after lease lost.
+  assert.equal(summary.accounts.length, 1)
+})
+
+test('runInsightsSyncWithLock: renewLease throws InsightsSyncLeaseLostError when renew returns false', async () => {
+  const lock = {
+    async acquire() {
+      return 'run-lease'
+    },
+    async renew() {
+      return false
+    },
+    async release() {},
+  }
+  await assert.rejects(
+    () =>
+      runInsightsSyncWithLock(async ({ renewLease }) => {
+        await renewLease()
+        return { accounts: [], inserted: 0 }
+      }, lock),
+    (err: unknown) => err instanceof InsightsSyncLeaseLostError,
+  )
 })
