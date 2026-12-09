@@ -15,7 +15,7 @@ export async function GET(request: Request) {
   if (guard instanceof NextResponse) return guard
   const config = tiktokConfig()
   if (!config.configured || !process.env.SOCIAL_TOKEN_ENCRYPTION_KEY) {
-    return NextResponse.redirect(new URL('/admin/social?tiktok_error=not_configured', request.url), { headers: noStoreHeaders })
+    return NextResponse.redirect(new URL('/admin/social/settings?tiktok_error=not_configured', request.url), { headers: noStoreHeaders })
   }
   const state = randomBytes(32).toString('base64url')
   const res = NextResponse.redirect(buildAuthorizeUrl({ clientKey: config.clientKey!, redirectUri: config.redirectUri, state }), { headers: noStoreHeaders })

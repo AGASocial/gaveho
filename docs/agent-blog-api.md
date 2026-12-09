@@ -7,7 +7,7 @@ Lets AI assistants create and publish blog posts without the admin UI. Posts lan
 
 Every request needs `Authorization: Bearer <key>`.
 
-Use a scoped `gsk_…` key from `/admin/social` → **Agent API keys**. When creating the key,
+Use a scoped `gsk_…` key from `/admin/social/settings` → **Agent API keys**. When creating the key,
 enable the **`blog:write`** permission scope (optionally also pick social accounts on the same key).
 
 | Scope | Access |
@@ -114,7 +114,7 @@ so the post is live immediately. Published posts appear in the sitemap and RSS f
 
 ## Key management
 
-In `/admin/social` → **Agent API keys**:
+In `/admin/social/settings` → **Agent API keys**:
 
 1. Label the key.
 2. Optionally select social accounts.

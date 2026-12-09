@@ -9,7 +9,7 @@ Every request needs `Authorization: Bearer <key>`.
 
 ### Scoped API keys (recommended)
 
-Create keys in `/admin/social` → **Agent API keys**: give the key a label and pick the accounts it may use.
+Create keys in `/admin/social/settings` → **Agent API keys**: give the key a label and pick the accounts it may use.
 The key (`gsk_` + 43 base64url chars) is shown **once** with a copy button; only its SHA-256 hash and an
 8-char display prefix are stored (`gaveho_social_agent_keys`). Revoke a key there at any time; the list shows
 each key's accounts, last use and status.
@@ -328,13 +328,13 @@ Error responses:
 
 ## Caption voice
 
-Each account has an optional `caption_voice` you can edit in `/admin/social` (**set/edit voice**). The admin AI
+Each account has an optional `caption_voice` you can edit in `/admin/social/settings` (**set/edit voice**). The admin AI
 caption generator always writes as the account owner, using that voice.
 
 
 ## TikTok
 
-TikTok accounts (connected in /admin/social, see `docs/tiktok-setup.md`) show up in `GET /api/agent/social/accounts`
+TikTok accounts (connected in /admin/social/settings, see `docs/tiktok-setup.md`) show up in `GET /api/agent/social/accounts`
 with `platform: "tiktok"`. Scoped keys work the same way: a key limited to some accounts can only post to those.
 
 - `account` may be a TikTok account. TikTok only takes videos; `type` defaults to `reel` for TikTok accounts.

@@ -10,7 +10,7 @@ export const dynamic = 'force-dynamic'
 const STATE_COOKIE = 'gaveho_tiktok_oauth_state'
 
 function done(request: Request, query: string) {
-  const res = NextResponse.redirect(new URL(`/admin/social?${query}`, request.url), { headers: noStoreHeaders })
+  const res = NextResponse.redirect(new URL(`/admin/social/settings?${query}`, request.url), { headers: noStoreHeaders })
   res.cookies.set(STATE_COOKIE, '', { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', path: '/api/admin/social/tiktok', maxAge: 0 })
   return res
 }
