@@ -4,11 +4,15 @@
  * Selection (documented choice):
  * - Published posts with a published_media_id
  * - Published in the last LOOKBACK_DAYS (90), OR never captured yet (no snapshot row)
+ * - Never-captured preferred over lookback refresh when capping at MAX_POSTS_PER_ACCOUNT
+ * - Latest snapshot `media_not_found` is terminal: skip daily lookback re-fetch
  * - listPublishedPosts merges lookback + uncaptured RPC backfill (NOT EXISTS snapshot)
  * - Per-account concurrency capped at CONCURRENCY; Meta is not called again for an
  *   account after a fatal auth/permission error in that run (no placeholders for unattempted)
  * - Soft time budget (INSIGHTS_SYNC_TIME_BUDGET_MS) stops starting new Meta calls; partial summary
  * - Lease renew mid-batches; renew failure stops Meta so the lock can expire cleanly
+ * - After each run: purge snapshots older than INSIGHTS_RETENTION_DAYS (keep latest per post);
+ *   purge failures are logged and non-fatal
  * - TikTok accounts: no API calls; insert skipped snapshots (token lacks video.list)
  */
 import { MetaApiError, type ApiHost } from './instagram'
@@ -27,6 +31,8 @@ export const MAX_POSTS_PER_ACCOUNT = 80
 export const INSIGHTS_SYNC_TIME_BUDGET_MS = 240_000
 /** Renew the sync lease every N Meta batches inside a single account run. */
 export const LEASE_RENEW_EVERY_BATCHES = 3
+/** Keep snapshots newer than this; always retain the latest row per post. */
+export const INSIGHTS_RETENTION_DAYS = 365
 
 export type InsightsErrorCode =
   | 'token_expired'
@@ -35,6 +41,18 @@ export type InsightsErrorCode =
   | 'meta_error'
   | 'rate_limited'
   | 'unsupported_platform'
+
+/** Latest-snapshot error codes that must not burn Meta quota on daily lookback refresh. */
+export const TERMINAL_INSIGHTS_ERROR_CODES: ReadonlySet<InsightsErrorCode> = new Set([
+  'media_not_found',
+])
+
+/** Presence of prior snapshots for selection (captured + terminal skip set). */
+export type SnapshotPresence = {
+  captured: Set<string>
+  /** Latest snapshot is terminal (e.g. media_not_found) — skip lookback re-fetch. */
+  terminal: Set<string>
+}
 
 export type InsightsSnapshotInsert = {
   post_id: string
@@ -434,7 +452,7 @@ export async function mapPool<T, R>(
 export type InsightsSyncDeps = {
   listActiveAccounts: () => Promise<SyncAccount[]>
   listPublishedPosts: (accountId: string) => Promise<SyncPost[]>
-  listPostIdsWithSnapshots: (postIds: string[]) => Promise<Set<string>>
+  listPostIdsWithSnapshots: (postIds: string[]) => Promise<SnapshotPresence>
   insertSnapshots: (rows: InsightsSnapshotInsert[]) => Promise<number>
   fetchInsights: (
     account: SyncAccount,
@@ -447,6 +465,11 @@ export type InsightsSyncDeps = {
    * Must throw (or reject) when renew fails so the run can stop cleanly.
    */
   renewLease?: () => Promise<void>
+  /**
+   * Delete snapshots older than INSIGHTS_RETENTION_DAYS except the latest per post.
+   * Called once at end of sync; failures must not fail the run.
+   */
+  purgeOldSnapshots?: () => Promise<number>
   now?: () => Date
   /** Absolute deadline; defaults to now + INSIGHTS_SYNC_TIME_BUDGET_MS. */
   deadlineAt?: Date
@@ -466,6 +489,7 @@ export class InsightsSyncLeaseLostError extends Error {
 /**
  * Posts eligible for a sync pass.
  * Instagram: never-captured OR published within lookback (time series).
+ * Never-captured sorts ahead of lookback refresh so the cap cannot starve backfill.
  * TikTok (`onlyUncaptured`): only posts with no snapshot yet (avoid daily skipped re-inserts).
  */
 export function selectPostsForSync(
@@ -474,19 +498,25 @@ export function selectPostsForSync(
   now: Date,
   lookbackDays: number,
   maxPosts: number,
-  opts?: { onlyUncaptured?: boolean },
+  opts?: { onlyUncaptured?: boolean; terminalErrorPostIds?: Set<string> },
 ): SyncPost[] {
   const cutoff = now.getTime() - lookbackDays * 24 * 60 * 60 * 1000
   const onlyUncaptured = opts?.onlyUncaptured === true
+  const terminal = opts?.terminalErrorPostIds
   const eligible = posts.filter((p) => {
     if (!p.published_media_id && p.platform === 'instagram') return false
     if (!alreadyCaptured.has(p.id)) return true
     if (onlyUncaptured) return false
+    // Deleted / gone media: keep the terminal snapshot; do not re-hit Meta daily.
+    if (terminal?.has(p.id)) return false
     // Already-captured posts with null published_at must not stay eligible forever.
     if (!p.published_at) return false
     return new Date(p.published_at).getTime() >= cutoff
   })
   eligible.sort((a, b) => {
+    const aCaptured = alreadyCaptured.has(a.id) ? 1 : 0
+    const bCaptured = alreadyCaptured.has(b.id) ? 1 : 0
+    if (aCaptured !== bCaptured) return aCaptured - bCaptured
     const ta = a.published_at ? new Date(a.published_at).getTime() : 0
     const tb = b.published_at ? new Date(b.published_at).getTime() : 0
     return tb - ta
@@ -512,8 +542,15 @@ async function syncInstagramAccount(
 }> {
   const username = accountDisplayName(account)
   const posts = await deps.listPublishedPosts(account.id)
-  const already = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
-  const selected = selectPostsForSync(posts, already, opts.now, opts.lookbackDays, opts.maxPosts)
+  const presence = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
+  const selected = selectPostsForSync(
+    posts,
+    presence.captured,
+    opts.now,
+    opts.lookbackDays,
+    opts.maxPosts,
+    { terminalErrorPostIds: presence.terminal },
+  )
 
   if (!selected.length) {
     return { summary: { username, ok: 0, errors: 0, skipped: 0 }, rows: [] }
@@ -629,12 +666,17 @@ async function syncTikTokAccount(
 ): Promise<{ summary: AccountSyncSummary; rows: InsightsSnapshotInsert[] }> {
   const username = accountDisplayName(account)
   const posts = await deps.listPublishedPosts(account.id)
-  const already = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
+  const presence = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
   // Only insert skipped once per post — never call the TikTok API
   // (current tokens lack video.list). Re-including lookback posts would spam daily rows.
-  const selected = selectPostsForSync(posts, already, opts.now, opts.lookbackDays, opts.maxPosts, {
-    onlyUncaptured: true,
-  })
+  const selected = selectPostsForSync(
+    posts,
+    presence.captured,
+    opts.now,
+    opts.lookbackDays,
+    opts.maxPosts,
+    { onlyUncaptured: true },
+  )
   const rows = selected.map((p) => skippedTikTokSnapshot(p.id, account.id))
   return {
     summary: {
@@ -730,6 +772,19 @@ export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<Sy
     }
   }
 
+  // Retention: drop old history but always keep the latest snapshot per post.
+  // Non-fatal — a purge failure must not fail an otherwise successful sync.
+  if (deps.purgeOldSnapshots) {
+    try {
+      await deps.purgeOldSnapshots()
+    } catch (err) {
+      console.error(
+        '[insights-sync] retention purge failed:',
+        err instanceof Error ? err.message : err,
+      )
+    }
+  }
+
   return {
     accounts: summaries,
     inserted,
@@ -771,7 +826,7 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
             .eq('account_id', accountId)
             .eq('status', 'published')
             .or(`published_at.gte.${lookbackIso},published_at.is.null`)
-            .order('published_at', { ascending: false })
+            .order('published_at', { ascending: false, nullsFirst: false })
             .limit(MAX_POSTS_PER_ACCOUNT * 2),
           db.rpc('gaveho_list_uncaptured_published_posts', {
             p_account_id: accountId,
@@ -786,19 +841,29 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
       return [...byId.values()]
     },
     async listPostIdsWithSnapshots(postIds) {
-      if (!postIds.length) return new Set()
-      const found = new Set<string>()
+      if (!postIds.length) return { captured: new Set(), terminal: new Set() }
+      const captured = new Set<string>()
+      const terminal = new Set<string>()
       // Latest view: one row per post — avoids PostgREST max_rows truncating
       // duplicate snapshot rows as the table grows (daily inserts).
       for (const chunk of chunkIds(postIds, 100)) {
         const { data, error } = await supabaseAdmin()
           .from('gaveho_social_post_insights_latest')
-          .select('post_id')
+          .select('post_id, error_code')
           .in('post_id', chunk)
         if (error) throw new Error('Could not load existing insights.')
-        for (const r of data ?? []) found.add((r as { post_id: string }).post_id)
+        for (const r of data ?? []) {
+          const row = r as { post_id: string; error_code: string | null }
+          captured.add(row.post_id)
+          if (
+            row.error_code &&
+            TERMINAL_INSIGHTS_ERROR_CODES.has(row.error_code as InsightsErrorCode)
+          ) {
+            terminal.add(row.post_id)
+          }
+        }
       }
-      return found
+      return { captured, terminal }
     },
     async insertSnapshots(rows) {
       const { data, error } = await supabaseAdmin()
@@ -810,6 +875,16 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
         throw new Error('Could not insert insight snapshots.')
       }
       return data?.length ?? 0
+    },
+    async purgeOldSnapshots() {
+      const { data, error } = await supabaseAdmin().rpc('gaveho_purge_old_insights_snapshots', {
+        p_retain_days: INSIGHTS_RETENTION_DAYS,
+      })
+      if (error) {
+        console.error('[insights-sync] retention purge failed:', error.message)
+        throw new Error('Could not purge old insight snapshots.')
+      }
+      return typeof data === 'number' ? data : 0
     },
     async fetchInsights(account, token, post) {
       if (account.api_host === 'tiktok') {

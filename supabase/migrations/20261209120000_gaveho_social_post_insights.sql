@@ -1,6 +1,7 @@
 -- Time-series Instagram (and skipped TikTok) insights snapshots per published social post.
 -- Additive only. RLS enabled with NO policies: only the service role (server) can read/write.
 -- Defense-in-depth REVOKE matches newer gaveho_* tables (agent keys / uploads).
+-- Retention: gaveho_purge_old_insights_snapshots (365d, keep latest per post) runs at end of sync.
 
 create table public.gaveho_social_post_insights (
   id uuid primary key default gen_random_uuid(),
@@ -190,6 +191,8 @@ as $$
   from public.gaveho_social_posts as p
   where p.account_id = p_account_id
     and p.status = 'published'
+    -- Instagram rows without media id can never sync; exclude so they do not fill the RPC cap.
+    and (p.platform <> 'instagram' or p.published_media_id is not null)
     and not exists (
       select 1
       from public.gaveho_social_post_insights as i
@@ -202,4 +205,37 @@ $$;
 revoke all on function public.gaveho_list_uncaptured_published_posts(uuid, integer)
   from public, anon, authenticated;
 grant execute on function public.gaveho_list_uncaptured_published_posts(uuid, integer)
+  to service_role;
+
+-- Retention: delete snapshots older than p_retain_days, but always keep the latest
+-- row per post (so a post that stopped refreshing still has one history point).
+-- service_role only; called at end of insights sync (non-fatal on error in app code).
+create or replace function public.gaveho_purge_old_insights_snapshots(
+  p_retain_days integer default 365
+)
+returns integer
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  deleted integer;
+  retain_days integer := greatest(1, least(coalesce(p_retain_days, 365), 3650));
+begin
+  delete from public.gaveho_social_post_insights as i
+  where i.captured_at < now() - make_interval(days => retain_days)
+    and exists (
+      select 1
+      from public.gaveho_social_post_insights as newer
+      where newer.post_id = i.post_id
+        and newer.captured_at > i.captured_at
+    );
+  get diagnostics deleted = row_count;
+  return deleted;
+end;
+$$;
+
+revoke all on function public.gaveho_purge_old_insights_snapshots(integer)
+  from public, anon, authenticated;
+grant execute on function public.gaveho_purge_old_insights_snapshots(integer)
   to service_role;

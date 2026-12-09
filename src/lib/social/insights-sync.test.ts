@@ -21,9 +21,16 @@ import {
   syncSocialPostInsights,
   topByViews,
   type InsightsSyncDeps,
+  type SnapshotPresence,
   type SyncAccount,
   type SyncPost,
 } from './insights-sync'
+
+const emptyPresence = (): SnapshotPresence => ({ captured: new Set(), terminal: new Set() })
+const capturedPresence = (...ids: string[]): SnapshotPresence => ({
+  captured: new Set(ids),
+  terminal: new Set(),
+})
 import {
   escapeIlikePattern,
   permalinkPathNeedle,
@@ -362,7 +369,7 @@ test('syncSocialPostInsights: per-account isolation, TikTok skipped, stop after 
   const deps: InsightsSyncDeps = {
     listActiveAccounts: async () => accounts,
     listPublishedPosts: async (id) => postsByAccount[id] ?? [],
-    listPostIdsWithSnapshots: async () => new Set(),
+    listPostIdsWithSnapshots: async () => emptyPresence(),
     insertSnapshots: async (rows) => {
       insertBatches.push(rows.length)
       return rows.length
@@ -422,7 +429,7 @@ test('syncSocialPostInsights: TikTok does not re-insert skipped for already-capt
   const deps: InsightsSyncDeps = {
     listActiveAccounts: async () => [tiktokAccount()],
     listPublishedPosts: async () => [ttPost],
-    listPostIdsWithSnapshots: async () => new Set(['tt-1']),
+    listPostIdsWithSnapshots: async () => capturedPresence('tt-1'),
     insertSnapshots: async (rows) => rows.length,
     decrypt: () => 'x',
     fetchInsights: async () => {
@@ -443,7 +450,7 @@ test('syncSocialPostInsights: rate limit stops further Meta calls for the accoun
       post({ id: 'r2', account_id: 'acc-ig-1', published_media_id: 'm2' }),
       post({ id: 'r3', account_id: 'acc-ig-1', published_media_id: 'm3' }),
     ],
-    listPostIdsWithSnapshots: async () => new Set(),
+    listPostIdsWithSnapshots: async () => emptyPresence(),
     insertSnapshots: async (rows) => rows.length,
     decrypt: () => 'plain-token',
     concurrency: 1,
@@ -467,7 +474,7 @@ test('syncSocialPostInsights: inserts after each account even if a later account
     listPublishedPosts: async (id) => [
       post({ id: `p-${id}`, account_id: id, published_media_id: 'm' }),
     ],
-    listPostIdsWithSnapshots: async () => new Set(),
+    listPostIdsWithSnapshots: async () => emptyPresence(),
     insertSnapshots: async (rows) => {
       insertBatches.push(rows.length)
       return rows.length
@@ -571,6 +578,48 @@ test('selectPostsForSync: never-captured outside lookback stays eligible when li
   assert.ok(selected.some((p) => p.id === 'fresh'))
 })
 
+test('selectPostsForSync: prefers uncaptured over lookback when cap is full (80 captured + 1 old)', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const lookbackCaptured = Array.from({ length: 80 }, (_, i) =>
+    post({
+      id: `cap-${i}`,
+      account_id: 'acc-ig-1',
+      published_at: new Date(now.getTime() - i * 60 * 60 * 1000).toISOString(),
+    }),
+  )
+  const oldUncaptured = post({
+    id: 'old-uncaptured',
+    account_id: 'acc-ig-1',
+    published_at: new Date('2025-01-01T12:00:00Z').toISOString(),
+  })
+  const already = new Set(lookbackCaptured.map((p) => p.id))
+  const selected = selectPostsForSync(
+    [...lookbackCaptured, oldUncaptured],
+    already,
+    now,
+    90,
+    80,
+  )
+  assert.equal(selected.length, 80)
+  const selectedHasOld = selected.some((p) => p.id === 'old-uncaptured')
+  assert.equal(selectedHasOld, true)
+  assert.equal(selected[0]?.id, 'old-uncaptured')
+})
+
+test('selectPostsForSync: skips lookback re-fetch when latest snapshot is media_not_found', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const gone = post({ id: 'gone', account_id: 'acc-ig-1', published_at: now.toISOString() })
+  const okPost = post({ id: 'ok-post', account_id: 'acc-ig-1', published_at: now.toISOString() })
+  const already = new Set(['gone', 'ok-post'])
+  const selected = selectPostsForSync([gone, okPost], already, now, 90, 80, {
+    terminalErrorPostIds: new Set(['gone']),
+  })
+  assert.deepEqual(
+    selected.map((p) => p.id),
+    ['ok-post'],
+  )
+})
+
 test('permalinkUrlCandidates: www / bare / trailing slash variants for content_log .in', () => {
   const c = permalinkUrlCandidates('https://www.instagram.com/reel/ABC/')
   assert.ok(c.includes('https://www.instagram.com/reel/ABC/'))
@@ -627,7 +676,7 @@ test('syncSocialPostInsights: fatal auth does not insert placeholders for unatte
       post({ id: 'outside-lookback-uncaptured', account_id: 'acc-ig-1', published_media_id: 'm2' }),
       post({ id: 'also-unattempted', account_id: 'acc-ig-1', published_media_id: 'm3' }),
     ],
-    listPostIdsWithSnapshots: async () => new Set(),
+    listPostIdsWithSnapshots: async () => emptyPresence(),
     insertSnapshots: async (rows) => {
       for (const r of rows) insertedIds.push(r.post_id)
       return rows.length
@@ -655,7 +704,7 @@ test('syncSocialPostInsights: time budget stops before starting more Meta calls;
       post({ id: `p-${id}-1`, account_id: id, published_media_id: 'm1' }),
       post({ id: `p-${id}-2`, account_id: id, published_media_id: 'm2' }),
     ],
-    listPostIdsWithSnapshots: async () => new Set(),
+    listPostIdsWithSnapshots: async () => emptyPresence(),
     insertSnapshots: async (rows) => rows.length,
     decrypt: () => 'plain-token',
     concurrency: 1,
@@ -689,7 +738,7 @@ test('syncSocialPostInsights: lease renew failure mid-account stops Meta and rep
       id === 'acc-ig-1'
         ? posts
         : [post({ id: 'cad-1', account_id: id, published_media_id: 'mc' })],
-    listPostIdsWithSnapshots: async () => new Set(),
+    listPostIdsWithSnapshots: async () => emptyPresence(),
     insertSnapshots: async (rows) => rows.length,
     decrypt: () => 'plain-token',
     concurrency: 1,
@@ -730,4 +779,37 @@ test('runInsightsSyncWithLock: renewLease throws InsightsSyncLeaseLostError when
       }, lock),
     (err: unknown) => err instanceof InsightsSyncLeaseLostError,
   )
+})
+
+test('syncSocialPostInsights: retention purge runs after sync and is non-fatal on error', async () => {
+  let purged = false
+  const depsOk: InsightsSyncDeps = {
+    listActiveAccounts: async () => [],
+    listPublishedPosts: async () => [],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'x',
+    fetchInsights: async () => {
+      throw new Error('unused')
+    },
+    purgeOldSnapshots: async () => {
+      purged = true
+      return 3
+    },
+  }
+  const summary = await syncSocialPostInsights(depsOk)
+  assert.equal(purged, true)
+  assert.equal(summary.inserted, 0)
+
+  let purgeCalls = 0
+  const depsFail: InsightsSyncDeps = {
+    ...depsOk,
+    purgeOldSnapshots: async () => {
+      purgeCalls++
+      throw new Error('purge boom')
+    },
+  }
+  const summary2 = await syncSocialPostInsights(depsFail)
+  assert.equal(purgeCalls, 1)
+  assert.equal(summary2.inserted, 0)
 })
