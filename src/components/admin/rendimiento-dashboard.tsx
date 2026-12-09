@@ -436,7 +436,21 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                     <td className="p-2"><MetricCell value={p.latest?.saved} /></td>
                     <td className="p-2"><MetricCell value={p.latest?.shares} /></td>
                     <td className="p-2 whitespace-nowrap">{formatWatchSeconds(p.latest?.avg_watch_time_ms)}</td>
-                    <td className="p-2 whitespace-nowrap">{formatChicago(p.latest?.captured_at)}</td>
+                    <td className="p-2 whitespace-nowrap">
+                      <div className="flex flex-col gap-0.5 items-start">
+                        <span>{formatChicago(p.latest?.captured_at)}</span>
+                        {p.latest && p.latest.status !== 'ok' && (
+                          <Badge
+                            variant="destructive"
+                            className="text-[0.65rem]"
+                            title={p.latest.error_message ?? undefined}
+                          >
+                            {p.latest.status}
+                            {p.latest.error_code ? ` · ${p.latest.error_code}` : ''}
+                          </Badge>
+                        )}
+                      </div>
+                    </td>
                   </tr>
                   {open && (
                     <tr className="bg-muted/10">

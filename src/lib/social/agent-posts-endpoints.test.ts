@@ -220,6 +220,21 @@ test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 50
   assert.equal(deleted.status, 404)
   assert.ok(!deleted.error.toLowerCase().includes('missing permissions'))
 
+  // Loose "media …" on 1/10/200 must not become 404; bare object-with-id on 100 neither.
+  assert.equal(mapInsightsError(new MetaApiError(1, 'media is invalid')).status, 502)
+  assert.equal(mapInsightsError(new MetaApiError(10, 'media unavailable')).status, 502)
+  assert.equal(mapInsightsError(new MetaApiError(200, 'media not found')).status, 502)
+  assert.equal(
+    mapInsightsError(new MetaApiError(100, "Object with ID 'x' invalid parameter")).status,
+    502,
+  )
+  assert.equal(
+    mapInsightsError(
+      new MetaApiError(100, 'Unsupported get request. Object with ID does not exist'),
+    ).status,
+    404,
+  )
+
   const tempAccess = mapInsightsError(new MetaApiError(1, 'Cannot access this resource temporarily'))
   assert.equal(tempAccess.status, 502)
 

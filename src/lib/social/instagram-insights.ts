@@ -149,6 +149,14 @@ export function isClearInsightsPermissionLoss(message: string, subcode?: number)
 }
 
 /**
+ * Tight Meta wording for deleted / unloadable media (codes 24 and 100 only).
+ * Do not match bare "object with id" or loose "media … invalid/unavailable".
+ */
+export function isMetaMediaNotFoundMessage(message: string): boolean {
+  return /does not exist|cannot be loaded|unsupported get request/i.test(message)
+}
+
+/**
  * Map Meta / load errors to an HTTP response. Never leak raw Meta messages to the client.
  * Detail stays in server logs.
  */
@@ -158,18 +166,7 @@ export function mapInsightsError(error: unknown): { status: number; error: strin
     if (error.code === 190) {
       return { status: 401, error: 'Instagram access token expired or invalid. Reconnect the account.' }
     }
-    // Media deleted / unavailable before permission heuristics (code 100 often says "missing permissions").
-    if (
-      error.code === 24 ||
-      (error.code === 100 &&
-        /does not exist|cannot be loaded|unsupported get request|media.*(not found|does not exist|invalid|unavailable)|object with id/i.test(
-          error.message,
-        )) ||
-      /media.*(not found|does not exist|invalid|unavailable)/i.test(error.message)
-    ) {
-      return { status: 404, error: 'Published media is not available on Instagram.' }
-    }
-    // Real permission loss: Graph 10 / 200 only when wording/subcode is clear.
+    // Graph 10 / 200 first: clear permission loss → 403; never treat as media 404.
     if (
       (error.code === 10 || error.code === 200) &&
       isClearInsightsPermissionLoss(error.message, error.subcode)
@@ -178,6 +175,13 @@ export function mapInsightsError(error: unknown): { status: number; error: strin
         status: 403,
         error: `Missing or restricted Instagram insights access. Ensure the app has ${INSIGHTS_PERMISSION} and Advanced Access if needed.`,
       }
+    }
+    // media_not_found only for Meta 24 / tight 100 (never 1/10/200 or bare "object with id").
+    if (
+      error.code === 24 ||
+      (error.code === 100 && isMetaMediaNotFoundMessage(error.message))
+    ) {
+      return { status: 404, error: 'Published media is not available on Instagram.' }
     }
     return { status: 502, error: 'Instagram insights request failed.' }
   }

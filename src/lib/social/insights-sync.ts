@@ -5,7 +5,8 @@
  * - Published posts with a published_media_id
  * - Published in the last LOOKBACK_DAYS (90), OR never captured yet (no snapshot row)
  * - Never-captured preferred over lookback refresh when capping at MAX_POSTS_PER_ACCOUNT
- * - Latest snapshot `media_not_found` is terminal: skip daily lookback re-fetch
+ * - Latest snapshot `media_not_found` (Meta 24 or tight code-100 wording) is terminal:
+ *   skip daily lookback re-fetch
  * - listPublishedPosts merges lookback + uncaptured RPC backfill (NOT EXISTS snapshot)
  * - Per-account concurrency capped at CONCURRENCY; Meta is not called again for an
  *   account after a fatal auth/permission error in that run (no placeholders for unattempted)
@@ -20,9 +21,12 @@ import { decryptToken } from './crypto'
 import {
   fetchInstagramMediaInsights,
   isClearInsightsPermissionLoss,
+  isMetaMediaNotFoundMessage,
   type InstagramInsights,
 } from './instagram-insights'
 import { supabaseAdmin } from '@/lib/supabase'
+
+export { isMetaMediaNotFoundMessage }
 
 export const LOOKBACK_DAYS = 90
 export const CONCURRENCY = 3
@@ -128,15 +132,6 @@ export type ClassifiedInsightsError = {
 /** Meta rate-limit / throttle codes — stop further calls for this account in the run. */
 const META_RATE_LIMIT_CODES = new Set([4, 17, 32, 613])
 
-/** True for Meta "object does not exist / cannot be loaded…" (often code 100). */
-export function isMetaMediaNotFoundMessage(message: string): boolean {
-  return (
-    /does not exist|cannot be loaded|unsupported get request|media.*(not found|does not exist|invalid|unavailable)/i.test(
-      message,
-    ) || /object with id/i.test(message)
-  )
-}
-
 /** True when fetch was aborted / timed out (AbortSignal.timeout). Non-fatal per post. */
 export function isAbortOrTimeoutError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
@@ -168,22 +163,7 @@ export function classifyInsightsError(error: unknown): ClassifiedInsightsError {
         fatal: true,
       }
     }
-    // Media deleted / unavailable — classify BEFORE permission heuristics.
-    // Code 100 often says "…missing permissions…" for deleted objects; that is not a
-    // real insights-permission loss. Do not use bare /access/i (matches "Cannot access…").
-    if (
-      error.code === 24 ||
-      (error.code === 100 && isMetaMediaNotFoundMessage(error.message)) ||
-      /media.*(not found|does not exist|invalid|unavailable)/i.test(error.message)
-    ) {
-      return {
-        error_code: 'media_not_found',
-        error_message: 'El medio publicado no está disponible en Instagram.',
-        fatal: false,
-      }
-    }
-    // Graph 10 / 200: fatal only when wording/subcode clearly indicates permission loss.
-    // Ambiguous 10/200 (e.g. some per-media story cases) stay per-post.
+    // Graph 10 / 200 first: clear permission loss is fatal; never media_not_found.
     if (error.code === 10 || error.code === 200) {
       if (isClearInsightsPermissionLoss(error.message, error.subcode)) {
         return {
@@ -196,6 +176,17 @@ export function classifyInsightsError(error: unknown): ClassifiedInsightsError {
       return {
         error_code: 'meta_error',
         error_message: 'La solicitud de insights a Instagram falló.',
+        fatal: false,
+      }
+    }
+    // media_not_found only for Meta 24 / tight 100 (never 1/10/200 or bare "object with id").
+    if (
+      error.code === 24 ||
+      (error.code === 100 && isMetaMediaNotFoundMessage(error.message))
+    ) {
+      return {
+        error_code: 'media_not_found',
+        error_message: 'El medio publicado no está disponible en Instagram.',
         fatal: false,
       }
     }

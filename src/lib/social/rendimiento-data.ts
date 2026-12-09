@@ -85,9 +85,11 @@ export function permalinkPathNeedle(permalink: string | null | undefined): strin
   try {
     const path = new URL(norm).pathname
     if (!path || path === '/') return null
-    // Require a shortcode path so we never match the whole table with `%/`.
-    if (!/^\/(reel|p|tv|stories)\/[^/]+/i.test(path)) return null
-    return path
+    const trimmed =
+      path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
+    // Strict shortcode only — rejects `,().` and other PostgREST `.or()` separators.
+    const match = trimmed.match(/^\/(reel|p|tv|stories)\/[A-Za-z0-9_-]+$/)
+    return match ? match[0] : null
   } catch {
     return null
   }

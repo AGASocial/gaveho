@@ -142,6 +142,36 @@ test('classifyInsightsError: Meta object "missing permissions" (code 100) is med
   assert.ok(!classified.error_message.toLowerCase().includes('missing permissions'))
 })
 
+test('classifyInsightsError: loose media wording on 1/10/200 is NOT media_not_found', () => {
+  const code1 = classifyInsightsError(new MetaApiError(1, 'media is invalid for this request'))
+  assert.equal(code1.error_code, 'meta_error')
+  assert.equal(code1.fatal, false)
+
+  const code10 = classifyInsightsError(new MetaApiError(10, 'media unavailable for insights'))
+  assert.equal(code10.error_code, 'meta_error')
+  assert.equal(code10.fatal, false)
+
+  const code200 = classifyInsightsError(new MetaApiError(200, 'Published media not found for this app'))
+  assert.equal(code200.error_code, 'meta_error')
+  assert.equal(code200.fatal, false)
+})
+
+test('classifyInsightsError: code 100 bare "Object with ID … invalid parameter" is NOT media_not_found', () => {
+  const classified = classifyInsightsError(
+    new MetaApiError(100, "Object with ID '123' invalid parameter"),
+  )
+  assert.equal(classified.error_code, 'meta_error')
+  assert.equal(classified.fatal, false)
+})
+
+test('classifyInsightsError: code 100 "Unsupported get request… does not exist" IS media_not_found', () => {
+  const classified = classifyInsightsError(
+    new MetaApiError(100, 'Unsupported get request. Object with ID does not exist'),
+  )
+  assert.equal(classified.error_code, 'media_not_found')
+  assert.equal(classified.fatal, false)
+})
+
 test('classifyInsightsError: temporary "Cannot access" is non-fatal meta_error (not permission)', () => {
   const classified = classifyInsightsError(
     new MetaApiError(1, 'Cannot access this resource temporarily'),
@@ -634,6 +664,11 @@ test('permalinkPathNeedle / escapeIlikePattern: path for ilike; rejects bare hos
   assert.equal(permalinkPathNeedle('http://instagram.com/p/Short/#frag'), '/p/Short')
   assert.equal(permalinkPathNeedle('https://instagram.com/'), null)
   assert.equal(permalinkPathNeedle(null), null)
+  // Reject PostgREST `.or()` separators / non-shortcode chars; matched segment only.
+  assert.equal(permalinkPathNeedle('https://instagram.com/reel/AB,C'), null)
+  assert.equal(permalinkPathNeedle('https://instagram.com/reel/AB.C'), null)
+  assert.equal(permalinkPathNeedle('https://instagram.com/reel/AB(C)'), null)
+  assert.equal(permalinkPathNeedle('https://instagram.com/reel/ABC/extra'), null)
   assert.equal(escapeIlikePattern('a%b_c\\d'), 'a\\%b\\_c\\\\d')
 
   // Path-loaded content_log row with query string still matches via normalizePermalink
