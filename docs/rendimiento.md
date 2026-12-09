@@ -16,6 +16,7 @@ Migración: `supabase/migrations/20261209120000_gaveho_social_post_insights.sql`
 
 - Cron: `/api/internal/social-insights-sync` — `0 11 * * *` UTC, auth `CRON_SECRET`.
 - Manual: `POST /api/admin/social/insights-sync` (admin session).
+- Historial por fila: `GET /api/admin/social/insights-history?post_id=` (lazy, máx. 30).
 - Lógica: `src/lib/social/insights-sync.ts` (inyectable / testeable).
 - Instagram: Graph insights vía `fetchInstagramMediaInsights` (`instagram_business_manage_insights`).
 - TikTok: no se consulta; filas `skipped` / `unsupported_platform`.

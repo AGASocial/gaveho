@@ -12,6 +12,7 @@ import { MetaApiError, type ApiHost } from './instagram'
 import { decryptToken } from './crypto'
 import {
   fetchInstagramMediaInsights,
+  isClearInsightsPermissionLoss,
   type InstagramInsights,
 } from './instagram-insights'
 import { supabaseAdmin } from '@/lib/supabase'
@@ -25,6 +26,7 @@ export type InsightsErrorCode =
   | 'missing_permission'
   | 'media_not_found'
   | 'meta_error'
+  | 'rate_limited'
   | 'unsupported_platform'
 
 export type InsightsSnapshotInsert = {
@@ -131,7 +133,7 @@ export function classifyInsightsError(error: unknown): ClassifiedInsightsError {
     // Rate limits: stop hammering Meta for the rest of this account run.
     if (META_RATE_LIMIT_CODES.has(error.code)) {
       return {
-        error_code: 'meta_error',
+        error_code: 'rate_limited',
         error_message: 'Límite de solicitudes de Instagram alcanzado; se pausó esta cuenta.',
         fatal: true,
       }
@@ -150,13 +152,21 @@ export function classifyInsightsError(error: unknown): ClassifiedInsightsError {
         fatal: false,
       }
     }
-    // Real permission loss: Graph codes 10 / 200 only (not message "access" / "permissions").
+    // Graph 10 / 200: fatal only when wording/subcode clearly indicates permission loss.
+    // Ambiguous 10/200 (e.g. some per-media story cases) stay per-post.
     if (error.code === 10 || error.code === 200) {
+      if (isClearInsightsPermissionLoss(error.message, error.subcode)) {
+        return {
+          error_code: 'missing_permission',
+          error_message:
+            'Falta el permiso de insights (instagram_business_manage_insights).',
+          fatal: true,
+        }
+      }
       return {
-        error_code: 'missing_permission',
-        error_message:
-          'Falta el permiso de insights (instagram_business_manage_insights).',
-        fatal: true,
+        error_code: 'meta_error',
+        error_message: 'La solicitud de insights a Instagram falló.',
+        fatal: false,
       }
     }
     return {
@@ -242,7 +252,8 @@ export function skippedTikTokSnapshot(postId: string, accountId: string): Insigh
   }
 }
 
-/** Strip www, trailing slash, and query/hash so permalinks match content-log URLs. */
+/** Strip www, trailing slash, and query/hash so permalinks match content-log URLs.
+ * Host is lowercased; path case is preserved (Instagram shortcodes are case-sensitive). */
 export function normalizePermalink(url: string | null | undefined): string | null {
   if (!url) return null
   try {
@@ -251,18 +262,21 @@ export function normalizePermalink(url: string | null | undefined): string | nul
     u.search = ''
     let host = u.hostname.toLowerCase()
     if (host.startsWith('www.')) host = host.slice(4)
-    u.hostname = host
     let path = u.pathname
     if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1)
     // Instagram: join on host + short-code path only (/reel|/p|/tv|/stories/…).
     if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
-      return `https://instagram.com${path.toLowerCase()}`
+      return `https://instagram.com${path}`
     }
-    u.pathname = path
-    return u.toString().toLowerCase()
+    const port = u.port ? `:${u.port}` : ''
+    return `${u.protocol}//${host}${port}${path}`
   } catch {
+    // Fallback: drop query/hash/trailing slash; lowercase scheme+host only when recognizable.
     const trimmed = url.trim().replace(/\/+$/, '').split('?')[0].split('#')[0]
-    return trimmed.toLowerCase().replace(/^https?:\/\/www\./, 'https://') || null
+    const m = trimmed.match(/^(https?:\/\/)(www\.)?([^/]+)(.*)$/i)
+    if (!m) return trimmed || null
+    const host = m[3].toLowerCase()
+    return `https://${host}${m[4] ?? ''}` || null
   }
 }
 
@@ -351,11 +365,39 @@ export function bannerMessageForAccountError(
       return `El token de ${handle} expiró`
     case 'missing_permission':
       return `Falta el permiso de insights (instagram_business_manage_insights) en ${handle}`
+    case 'rate_limited':
+      return `Límite de solicitudes de Instagram en ${handle}; se pausó la sincronización`
     case 'unsupported_platform':
       return 'TikTok: estadísticas no disponibles (falta el permiso video.list)'
     default:
       return null
   }
+}
+
+/** Prefer actionable account-level codes over chronologically latest noise. */
+export const BANNER_ERROR_PRIORITY: InsightsErrorCode[] = [
+  'token_expired',
+  'missing_permission',
+  'rate_limited',
+  'unsupported_platform',
+]
+
+export function pickActionableAccountError<
+  T extends { captured_at: string; status: string; error_code: InsightsErrorCode | null },
+>(snapshots: T[]): T | null {
+  const errors = snapshots.filter((s) => s.status === 'error' || s.status === 'skipped')
+  if (!errors.length) return null
+  const byTimeDesc = (a: T, b: T) =>
+    new Date(b.captured_at).getTime() - new Date(a.captured_at).getTime()
+  for (const code of BANNER_ERROR_PRIORITY) {
+    const matches = errors.filter((s) => s.error_code === code)
+    if (matches.length) {
+      matches.sort(byTimeDesc)
+      return matches[0]
+    }
+  }
+  errors.sort(byTimeDesc)
+  return errors[0]
 }
 
 /** Run async work over items with a fixed concurrency limit. */
@@ -388,6 +430,8 @@ export type InsightsSyncDeps = {
     post: SyncPost,
   ) => Promise<InstagramInsights>
   decrypt: (encrypted: string) => string
+  /** Extend the sync lease between accounts (timeout resilience). */
+  renewLease?: () => Promise<void>
   now?: () => Date
   lookbackDays?: number
   concurrency?: number
@@ -413,7 +457,8 @@ export function selectPostsForSync(
     if (!p.published_media_id && p.platform === 'instagram') return false
     if (!alreadyCaptured.has(p.id)) return true
     if (onlyUncaptured) return false
-    if (!p.published_at) return true
+    // Already-captured posts with null published_at must not stay eligible forever.
+    if (!p.published_at) return false
     return new Date(p.published_at).getTime() >= cutoff
   })
   eligible.sort((a, b) => {
@@ -558,7 +603,9 @@ async function syncTikTokAccount(
   }
 }
 
-/** Orchestrator: per-account isolation; continues after one account fails. */
+/** Orchestrator: per-account isolation; continues after one account fails.
+ * Snapshots are inserted after each account so a mid-run timeout keeps completed work.
+ */
 export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<SyncSummary> {
   const lookbackDays = deps.lookbackDays ?? LOOKBACK_DAYS
   const concurrency = deps.concurrency ?? CONCURRENCY
@@ -567,7 +614,7 @@ export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<Sy
 
   const accounts = await deps.listActiveAccounts()
   const summaries: AccountSyncSummary[] = []
-  const allRows: InsightsSnapshotInsert[] = []
+  let inserted = 0
 
   for (const account of accounts) {
     try {
@@ -576,7 +623,10 @@ export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<Sy
           ? await syncTikTokAccount(account, deps, { lookbackDays, maxPosts, now })
           : await syncInstagramAccount(account, deps, { lookbackDays, concurrency, maxPosts, now })
       summaries.push(result.summary)
-      allRows.push(...result.rows)
+      if (result.rows.length) {
+        inserted += await deps.insertSnapshots(result.rows)
+      }
+      await deps.renewLease?.()
     } catch (err) {
       console.error(
         '[insights-sync] account failed unexpectedly:',
@@ -590,10 +640,10 @@ export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<Sy
         skipped: 0,
         error_code: 'meta_error',
       })
+      await deps.renewLease?.()
     }
   }
 
-  const inserted = allRows.length ? await deps.insertSnapshots(allRows) : 0
   return { accounts: summaries, inserted }
 }
 
@@ -617,12 +667,16 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
       return (data ?? []) as SyncAccount[]
     },
     async listPublishedPosts(accountId) {
+      const lookbackIso = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString()
       const { data, error } = await supabaseAdmin()
         .from('gaveho_social_posts')
         .select('id,account_id,platform,media_type,published_media_id,published_at,published_permalink')
         .eq('account_id', accountId)
         .eq('status', 'published')
+        // Push lookback into SQL; null published_at kept for first-capture only (selectPostsForSync).
+        .or(`published_at.gte.${lookbackIso},published_at.is.null`)
         .order('published_at', { ascending: false })
+        .limit(MAX_POSTS_PER_ACCOUNT * 2)
       if (error) throw new Error('Could not load published posts.')
       return (data ?? []) as SyncPost[]
     },
@@ -675,6 +729,7 @@ export class InsightsSyncInProgressError extends Error {
 
 export type InsightsSyncLock = {
   acquire: (leaseSeconds?: number) => Promise<string | null>
+  renew: (runId: string, leaseSeconds?: number) => Promise<boolean>
   release: (runId: string) => Promise<void>
 }
 
@@ -691,6 +746,17 @@ export function createInsightsSyncLock(): InsightsSyncLock {
       }
       return (data as string | null) ?? null
     },
+    async renew(runId, leaseSeconds = INSIGHTS_SYNC_LEASE_SECONDS) {
+      const { data, error } = await supabaseAdmin().rpc('gaveho_renew_insights_sync_lock', {
+        p_run_id: runId,
+        p_lease_seconds: leaseSeconds,
+      })
+      if (error) {
+        console.error('[insights-sync] renew lock failed:', error.message)
+        return false
+      }
+      return data === true
+    },
     async release(runId) {
       const { error } = await supabaseAdmin().rpc('gaveho_release_insights_sync_lock', {
         p_run_id: runId,
@@ -702,24 +768,33 @@ export function createInsightsSyncLock(): InsightsSyncLock {
   }
 }
 
+export type InsightsSyncLockHelpers = {
+  renewLease: () => Promise<void>
+}
+
 /** Run sync under a lease; second concurrent caller gets InsightsSyncInProgressError. */
 export async function runInsightsSyncWithLock(
-  sync: () => Promise<SyncSummary>,
+  sync: (helpers: InsightsSyncLockHelpers) => Promise<SyncSummary>,
   lock: InsightsSyncLock,
   leaseSeconds = INSIGHTS_SYNC_LEASE_SECONDS,
 ): Promise<SyncSummary> {
   const runId = await lock.acquire(leaseSeconds)
   if (!runId) throw new InsightsSyncInProgressError()
   try {
-    return await sync()
+    return await sync({
+      renewLease: async () => {
+        await lock.renew(runId, leaseSeconds)
+      },
+    })
   } finally {
     await lock.release(runId)
   }
 }
 
 export async function runInsightsSync(): Promise<SyncSummary> {
-  return runInsightsSyncWithLock(
-    () => syncSocialPostInsights(createDefaultInsightsSyncDeps()),
-    createInsightsSyncLock(),
-  )
+  return runInsightsSyncWithLock(async ({ renewLease }) => {
+    const deps = createDefaultInsightsSyncDeps()
+    deps.renewLease = renewLease
+    return syncSocialPostInsights(deps)
+  }, createInsightsSyncLock())
 }

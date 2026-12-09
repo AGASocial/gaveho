@@ -10,7 +10,11 @@ const graphBase = (host: ApiHost) => `https://graph.${host}.com/${GRAPH_VERSION}
 type MetaError = { error?: { message?: string; code?: number }; error_message?: string }
 
 export class MetaApiError extends Error {
-  constructor(readonly code: number, message: string) {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly subcode?: number,
+  ) {
     super(`Meta API error ${code}: ${message}`)
     this.name = 'MetaApiError'
   }

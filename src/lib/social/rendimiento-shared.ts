@@ -5,11 +5,20 @@
 
 export const CHICAGO_TZ = 'America/Chicago'
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+/** Validate post UUID for lazy history GET (client + server). */
+export function isRendimientoPostId(id: string): boolean {
+  return UUID_RE.test(id)
+}
+
 export type InsightsErrorCode =
   | 'token_expired'
   | 'missing_permission'
   | 'media_not_found'
   | 'meta_error'
+  | 'rate_limited'
   | 'unsupported_platform'
 
 export type InsightSnapshot = {

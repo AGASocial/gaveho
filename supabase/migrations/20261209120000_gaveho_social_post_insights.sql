@@ -129,3 +129,31 @@ $$;
 
 revoke all on function public.gaveho_release_insights_sync_lock(uuid) from public, anon, authenticated;
 grant execute on function public.gaveho_release_insights_sync_lock(uuid) to service_role;
+
+-- Extend the lease for the run that currently holds it (between accounts during a long sync).
+create or replace function public.gaveho_renew_insights_sync_lock(
+  p_run_id uuid,
+  p_lease_seconds integer default 600
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  updated integer;
+begin
+  if p_run_id is null then
+    return false;
+  end if;
+  update public.gaveho_social_insights_sync_lock
+  set locked_until = now() + make_interval(secs => greatest(60, least(coalesce(p_lease_seconds, 600), 1800)))
+  where id = 'global'
+    and run_id = p_run_id;
+  get diagnostics updated = row_count;
+  return updated > 0;
+end;
+$$;
+
+revoke all on function public.gaveho_renew_insights_sync_lock(uuid, integer) from public, anon, authenticated;
+grant execute on function public.gaveho_renew_insights_sync_lock(uuid, integer) to service_role;

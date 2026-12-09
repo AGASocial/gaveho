@@ -7,7 +7,10 @@ const GRAPH_VERSION = process.env.META_GRAPH_API_VERSION || process.env.INSTAGRA
 const graphBase = (host: ApiHost) => `https://graph.${host}.com/${GRAPH_VERSION}`
 
 type Api = { token: string; host: ApiHost }
-type MetaErrorResponse = { error?: { message?: string; code?: number; type?: string; error_subcode?: number }; error_message?: string }
+type MetaErrorResponse = {
+  error?: { message?: string; code?: number; type?: string; error_subcode?: number }
+  error_message?: string
+}
 
 /** Shared media insights metrics (FEED + REELS). `impressions`/`plays` deprecated Apr 21 2025. */
 export const MEDIA_INSIGHTS_METRICS = [
@@ -18,6 +21,18 @@ export const MEDIA_INSIGHTS_METRICS = [
   'saved',
   'shares',
   'total_interactions',
+] as const
+
+/**
+ * Core metrics retry set when Meta rejects the full list (code 100 incompatible metric).
+ * Omits shares / total_interactions which historically fail on carousels / small accounts.
+ */
+export const CORE_MEDIA_INSIGHTS_METRICS = [
+  'views',
+  'reach',
+  'likes',
+  'comments',
+  'saved',
 ] as const
 
 /** REELS-only metrics valid on Instagram Login + Facebook Login insights. */
@@ -33,6 +48,15 @@ export function insightsMetricsForMediaType(mediaType: string): string[] {
   return [...MEDIA_INSIGHTS_METRICS]
 }
 
+/** True when Meta rejects the request because a requested metric is unsupported for that media. */
+export function isIncompatibleMetricError(error: unknown): boolean {
+  if (!(error instanceof MetaApiError)) return false
+  if (error.code !== 100) return false
+  return /incompatible\s+metric|metric[\s\S]*(?:incompatible|not (?:supported|available)|unsupported|invalid)|unsupported.*metric|non-?existing field|(?:tried to|cannot) (?:fetch|get|retrieve).*metric/i.test(
+    error.message,
+  )
+}
+
 async function metaRequest<T>(api: Api, path: string): Promise<T> {
   const response = await fetch(`${graphBase(api.host)}/${path}`, {
     headers: { Authorization: `Bearer ${api.token}` },
@@ -43,6 +67,7 @@ async function metaRequest<T>(api: Api, path: string): Promise<T> {
     throw new MetaApiError(
       data.error?.code ?? response.status,
       data.error?.message ?? data.error_message ?? 'Request failed',
+      data.error?.error_subcode,
     )
   }
   return data
@@ -94,9 +119,25 @@ export type InstagramInsights = {
     ig_reels_avg_watch_time?: number
     ig_reels_video_view_total_time?: number
   }
+  /** Present when a full metric list failed and the core set was used instead. */
+  metrics_fallback?: string[]
 }
 
 const INSIGHTS_PERMISSION = 'instagram_business_manage_insights'
+
+/** Wording / subcodes that clearly indicate insights permission loss (not per-media). */
+export function isClearInsightsPermissionLoss(message: string, subcode?: number): boolean {
+  // Known Graph permission / OAuth-style subcodes on codes 10 / 200.
+  if (subcode === 458 || subcode === 459 || subcode === 464 || subcode === 467) return true
+  return (
+    /instagram_business_manage_insights/i.test(message) ||
+    /does not have (?:the )?(?:permission|capability)/i.test(message) ||
+    /(?:^|[^\w])permission(?:s)?(?:[^\w]|$)/i.test(message) ||
+    /oauth/i.test(message) ||
+    /access (?:is )?(?:denied|blocked|restricted)/i.test(message) ||
+    /#(?:10|200)\b/.test(message)
+  )
+}
 
 /**
  * Map Meta / load errors to an HTTP response. Never leak raw Meta messages to the client.
@@ -119,8 +160,11 @@ export function mapInsightsError(error: unknown): { status: number; error: strin
     ) {
       return { status: 404, error: 'Published media is not available on Instagram.' }
     }
-    // Real permission loss: Graph codes 10 / 200 only (not bare /access/i).
-    if (error.code === 10 || error.code === 200) {
+    // Real permission loss: Graph 10 / 200 only when wording/subcode is clear.
+    if (
+      (error.code === 10 || error.code === 200) &&
+      isClearInsightsPermissionLoss(error.message, error.subcode)
+    ) {
       return {
         status: 403,
         error: `Missing or restricted Instagram insights access. Ensure the app has ${INSIGHTS_PERMISSION} and Advanced Access if needed.`,
@@ -132,26 +176,18 @@ export function mapInsightsError(error: unknown): { status: number; error: strin
   return { status: 502, error: 'Could not fetch insights.' }
 }
 
-/**
- * Fetch Instagram insights for a published media item given an already-resolved API client.
- *
- * Required permission (Instagram Login): instagram_business_manage_insights
- */
-export async function fetchInstagramMediaInsights(
-  api: Api,
+function parseInsightsResponse(
   mediaId: string,
   mediaType: string,
-): Promise<InstagramInsights> {
+  response: { data?: Array<{ name: string; values: Array<{ value: number }> }> },
+  metricsFallback?: string[],
+): InstagramInsights {
   const isReel = mediaType === 'reel'
-  const metrics = insightsMetricsForMediaType(mediaType)
-
-  const path = `${encodeURIComponent(mediaId)}/insights?metric=${metrics.join(',')}`
-  const response = await metaRequest<{ data?: Array<{ name: string; values: Array<{ value: number }> }> }>(api, path)
-
   const result: InstagramInsights = {
     media_id: mediaId,
     media_type: isReel ? 'reel' : 'image',
     metrics: {},
+    ...(metricsFallback ? { metrics_fallback: metricsFallback } : {}),
   }
 
   if (response.data) {
@@ -164,6 +200,44 @@ export async function fetchInstagramMediaInsights(
   }
 
   return result
+}
+
+async function requestMediaInsights(
+  api: Api,
+  mediaId: string,
+  metrics: string[],
+): Promise<{ data?: Array<{ name: string; values: Array<{ value: number }> }> }> {
+  const path = `${encodeURIComponent(mediaId)}/insights?metric=${metrics.join(',')}`
+  return metaRequest(api, path)
+}
+
+/**
+ * Fetch Instagram insights for a published media item given an already-resolved API client.
+ *
+ * Required permission (Instagram Login): instagram_business_manage_insights
+ * On code 100 incompatible-metric, retries with CORE_MEDIA_INSIGHTS_METRICS.
+ */
+export async function fetchInstagramMediaInsights(
+  api: Api,
+  mediaId: string,
+  mediaType: string,
+): Promise<InstagramInsights> {
+  const metrics = insightsMetricsForMediaType(mediaType)
+  const core = [...CORE_MEDIA_INSIGHTS_METRICS]
+
+  try {
+    const response = await requestMediaInsights(api, mediaId, metrics)
+    return parseInsightsResponse(mediaId, mediaType, response)
+  } catch (err) {
+    if (!isIncompatibleMetricError(err)) throw err
+    // Avoid retrying the same set if the caller already asked for core-only.
+    const alreadyCore =
+      metrics.length === core.length && metrics.every((m, i) => m === core[i])
+    if (alreadyCore) throw err
+
+    const response = await requestMediaInsights(api, mediaId, core)
+    return parseInsightsResponse(mediaId, mediaType, response, core)
+  }
 }
 
 /**

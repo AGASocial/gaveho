@@ -4,6 +4,7 @@ import {
   chicagoDateKey,
   compareNullableNumber,
   formatChicago,
+  isRendimientoPostId,
 } from './rendimiento-shared'
 
 test('chicagoDateKey returns YYYY-MM-DD in America/Chicago', () => {
@@ -27,4 +28,10 @@ test('compareNullableNumber: nulls always last in both directions', () => {
 test('formatChicago does not throw on invalid input', () => {
   assert.equal(formatChicago(null), '—')
   assert.ok(typeof formatChicago('2026-01-15T18:00:00.000Z') === 'string')
+})
+
+test('isRendimientoPostId accepts UUID v4-ish and rejects junk', () => {
+  assert.equal(isRendimientoPostId('550e8400-e29b-41d4-a716-446655440000'), true)
+  assert.equal(isRendimientoPostId('not-a-uuid'), false)
+  assert.equal(isRendimientoPostId(''), false)
 })

@@ -9,7 +9,9 @@ import {
 } from './agent-post-edit'
 import { MetaApiError } from './instagram'
 import {
+  CORE_MEDIA_INSIGHTS_METRICS,
   insightsMetricsForMediaType,
+  isIncompatibleMetricError,
   mapInsightsError,
   MEDIA_INSIGHTS_METRICS,
   REEL_INSIGHTS_EXTRA_METRICS,
@@ -191,6 +193,9 @@ test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 50
   const blocked = mapInsightsError(new MetaApiError(200, 'API access blocked'))
   assert.equal(blocked.status, 403)
 
+  const ambiguous10 = mapInsightsError(new MetaApiError(10, 'An unexpected error has occurred'))
+  assert.equal(ambiguous10.status, 502)
+
   const deleted = mapInsightsError(
     new MetaApiError(
       100,
@@ -212,4 +217,32 @@ test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 50
   assert.equal(generic.status, 502)
   assert.equal(generic.error, 'Could not fetch insights.')
   assert.ok(!generic.error.includes('secret'))
+})
+
+test('isIncompatibleMetricError and CORE metrics list', () => {
+  assert.deepEqual([...CORE_MEDIA_INSIGHTS_METRICS], [
+    'views',
+    'reach',
+    'likes',
+    'comments',
+    'saved',
+  ])
+  assert.ok(MEDIA_INSIGHTS_METRICS.includes('total_interactions'))
+  assert.equal(
+    isIncompatibleMetricError(
+      new MetaApiError(100, '(#100) metric total_interactions is not available for this media'),
+    ),
+    true,
+  )
+  assert.equal(
+    isIncompatibleMetricError(
+      new MetaApiError(100, 'The metric total_interactions is incompatible with this media'),
+    ),
+    true,
+  )
+  assert.equal(
+    isIncompatibleMetricError(new MetaApiError(100, 'Object with ID does not exist')),
+    false,
+  )
+  assert.equal(isIncompatibleMetricError(new MetaApiError(1, 'incompatible metric')), false)
 })

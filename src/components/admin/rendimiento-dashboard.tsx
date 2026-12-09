@@ -13,6 +13,7 @@ import {
   displayMediaType,
   formatChicago,
   formatWatchSeconds,
+  type InsightSnapshot,
   type RendimientoPayload,
   type RendimientoPost,
 } from '@/lib/social/rendimiento-shared'
@@ -95,6 +96,36 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   const [sortKey, setSortKey] = useState<SortKey>('views')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
   const [expanded, setExpanded] = useState<string | null>(null)
+  const [historyByPost, setHistoryByPost] = useState<Record<string, InsightSnapshot[]>>({})
+  const [historyLoading, setHistoryLoading] = useState<string | null>(null)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+
+  async function toggleExpand(postId: string) {
+    if (expanded === postId) {
+      setExpanded(null)
+      setHistoryError(null)
+      return
+    }
+    setExpanded(postId)
+    setHistoryError(null)
+    if (historyByPost[postId]) return
+    setHistoryLoading(postId)
+    try {
+      const res = await fetch(
+        `/api/admin/social/insights-history?post_id=${encodeURIComponent(postId)}`,
+      )
+      const body = (await res.json().catch(() => ({}))) as {
+        history?: InsightSnapshot[]
+        error?: string
+      }
+      if (!res.ok) throw new Error(body.error ?? 'Error al cargar historial')
+      setHistoryByPost((prev) => ({ ...prev, [postId]: body.history ?? [] }))
+    } catch (e) {
+      setHistoryError(e instanceof Error ? e.message : 'Error al cargar historial')
+    } finally {
+      setHistoryLoading(null)
+    }
+  }
 
   async function syncNow() {
     setBusy(true)
@@ -328,11 +359,13 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
               const open = expanded === p.id
               const thumb = p.cover_url || p.media_urls[0]
               const type = displayMediaType(p.media_type, p.media_urls)
+              const history = historyByPost[p.id] ?? p.history
+              const loadingHistory = historyLoading === p.id
               return (
                 <Fragment key={p.id}>
                   <tr
                     className="border-t border-border/60 hover:bg-muted/20 cursor-pointer"
-                    onClick={() => setExpanded(open ? null : p.id)}
+                    onClick={() => void toggleExpand(p.id)}
                   >
                     <td className="p-2">
                       {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
@@ -383,11 +416,19 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                   {open && (
                     <tr className="bg-muted/10">
                       <td colSpan={16} className="p-3">
+                        {loadingHistory && (
+                          <p className="text-xs text-muted-foreground flex items-center gap-1.5 mb-2">
+                            <Loader2 className="size-3 animate-spin" /> Cargando historial…
+                          </p>
+                        )}
+                        {historyError && expanded === p.id && (
+                          <p className="text-xs text-red-400 mb-2">{historyError}</p>
+                        )}
                         <div className="flex flex-wrap gap-6 items-start">
                           <div>
                             <p className="text-xs text-muted-foreground mb-1">Historial de vistas</p>
                             <Sparkline
-                              values={[...p.history]
+                              values={[...history]
                                 .filter((h) => h.status === 'ok' && h.views != null)
                                 .reverse()
                                 .map((h) => h.views as number)}
@@ -406,14 +447,14 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                                 </tr>
                               </thead>
                               <tbody>
-                                {p.history.length === 0 && (
+                                {!loadingHistory && history.length === 0 && (
                                   <tr>
                                     <td colSpan={6} className="py-1 text-muted-foreground">
                                       Sin capturas todavía.
                                     </td>
                                   </tr>
                                 )}
-                                {p.history.map((h) => (
+                                {history.map((h) => (
                                   <tr key={h.id} className="border-t border-border/40">
                                     <td className="pr-3 py-1 whitespace-nowrap">{formatChicago(h.captured_at)}</td>
                                     <td className="pr-3 py-1">{h.status}{h.error_code ? ` (${h.error_code})` : ''}</td>

@@ -9,14 +9,16 @@ import {
   bannerMessageForAccountError,
   chunkIds,
   matchContentLog,
+  pickActionableAccountError,
   topByViews,
   type ContentLogRow,
 } from './insights-sync'
-import type {
-  AccountBanner,
-  InsightSnapshot,
-  RendimientoPayload,
-  RendimientoPost,
+import {
+  isRendimientoPostId,
+  type AccountBanner,
+  type InsightSnapshot,
+  type RendimientoPayload,
+  type RendimientoPost,
 } from './rendimiento-shared'
 
 export type {
@@ -31,6 +33,7 @@ export {
   displayMediaType,
   formatChicago,
   formatWatchSeconds,
+  isRendimientoPostId,
 } from './rendimiento-shared'
 
 /** Cap published posts shipped to the admin client (newest first). */
@@ -42,6 +45,27 @@ export const RENDIMIENTO_IN_CHUNK = 100
 
 const SNAPSHOT_COLS =
   'id,post_id,account_id,captured_at,status,error_code,error_message,views,reach,likes,comments,saved,shares,total_interactions,avg_watch_time_ms,video_view_total_time_ms'
+
+/**
+ * Lazy-load snapshot history for one post (admin expand row).
+ * Caps at RENDIMIENTO_MAX_HISTORY_PER_POST — avoids PostgREST max_rows truncation
+ * from bulk-loading all snapshots for 200 posts.
+ */
+export async function loadPostInsightHistory(postId: string): Promise<InsightSnapshot[]> {
+  if (!isRendimientoPostId(postId)) return []
+  const db = supabaseAdmin()
+  const { data, error } = await db
+    .from('gaveho_social_post_insights')
+    .select(SNAPSHOT_COLS)
+    .eq('post_id', postId)
+    .order('captured_at', { ascending: false })
+    .limit(RENDIMIENTO_MAX_HISTORY_PER_POST)
+  if (error) {
+    console.error('[rendimiento] post history:', error.message)
+    return []
+  }
+  return (data ?? []) as InsightSnapshot[]
+}
 
 export async function loadRendimientoData(): Promise<RendimientoPayload> {
   const db = supabaseAdmin()
@@ -63,7 +87,11 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
         .gte('published_at', lookbackIso)
         .order('published_at', { ascending: false })
         .limit(RENDIMIENTO_MAX_POSTS),
-      db.from('gaveho_content_log').select('id,topic,category,summary,notes,instagram_url,blog_url'),
+      // Only rows that can match a permalink — avoids unbounded full-table load.
+      db
+        .from('gaveho_content_log')
+        .select('id,topic,category,summary,notes,instagram_url,blog_url')
+        .not('instagram_url', 'is', null),
     ])
 
   if (accErr) console.error('[rendimiento] accounts:', accErr.message)
@@ -77,10 +105,9 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
 
   const postIds = postList.map((p) => p.id)
   const latestByPost = new Map<string, InsightSnapshot>()
-  const historyByPost = new Map<string, InsightSnapshot[]>()
 
   if (postIds.length) {
-    // Prefer the latest view; fall back to full table if the migration/view is missing.
+    // Latest snapshot only on page load; history is lazy-loaded per expanded row.
     try {
       for (const chunk of chunkIds(postIds, RENDIMIENTO_IN_CHUNK)) {
         const { data: latestRows, error: latestErr } = await db
@@ -95,25 +122,6 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
           latestByPost.set(row.post_id, row)
         }
       }
-
-      for (const chunk of chunkIds(postIds, RENDIMIENTO_IN_CHUNK)) {
-        const { data: histRows, error: histErr } = await db
-          .from('gaveho_social_post_insights')
-          .select(SNAPSHOT_COLS)
-          .in('post_id', chunk)
-          .gte('captured_at', lookbackIso)
-          .order('captured_at', { ascending: false })
-        if (histErr) {
-          console.error('[rendimiento] insights history:', histErr.message)
-          break
-        }
-        for (const row of (histRows ?? []) as InsightSnapshot[]) {
-          const list = historyByPost.get(row.post_id) ?? []
-          if (list.length >= RENDIMIENTO_MAX_HISTORY_PER_POST) continue
-          list.push(row)
-          historyByPost.set(row.post_id, list)
-        }
-      }
     } catch (err) {
       console.error('[rendimiento] insights load failed:', err instanceof Error ? err.message : err)
     }
@@ -122,8 +130,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
   const rendimientoPosts: RendimientoPost[] = postList.map((p) => {
     const acc = accountById.get(p.account_id)
     const log = matchContentLog(p.published_permalink, contentLogs)
-    const history = historyByPost.get(p.id) ?? []
-    const latest = latestByPost.get(p.id) ?? history[0] ?? null
+    const latest = latestByPost.get(p.id) ?? null
     return {
       id: p.id,
       account_id: p.account_id,
@@ -142,18 +149,17 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       notes: log?.notes ?? null,
       blog_url: log?.blog_url ?? null,
       latest,
-      history,
+      // History lazy-loaded via GET /api/admin/social/insights-history
+      history: [],
     }
   })
 
   const banners: AccountBanner[] = []
   for (const acc of accountList) {
     const accountPosts = rendimientoPosts.filter((p) => p.account_id === acc.id)
-    const latestErrors = accountPosts
-      .map((p) => p.latest)
-      .filter((s): s is InsightSnapshot => !!s && (s.status === 'error' || s.status === 'skipped'))
-    latestErrors.sort((a, b) => new Date(b.captured_at).getTime() - new Date(a.captured_at).getTime())
-    const sample = latestErrors[0]
+    const sample = pickActionableAccountError(
+      accountPosts.map((p) => p.latest).filter((s): s is InsightSnapshot => !!s),
+    )
     if (!sample?.error_code) continue
     const username = acc.username ? `@${acc.username}` : acc.label
     const message = bannerMessageForAccountError(username, sample.error_code)
