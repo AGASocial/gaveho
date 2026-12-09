@@ -3,6 +3,9 @@
 Lets AI assistants create and publish blog posts without the admin UI. Posts land in
 `gaveho_posts` (same table as `/admin` drafts) and render as Markdown/MDX on `/blog`.
 
+The unified agent guide (social + blog) is also served at `GET /admin/agent.md` (**key-only**:
+`Authorization: Bearer gsk_…`; an admin session cookie alone does not grant access).
+
 ## Auth
 
 Every request needs `Authorization: Bearer <key>`.
@@ -21,8 +24,8 @@ With a valid key that lacks the required scope → **403**.
 The legacy `SOCIAL_AGENT_API_KEY` env var does **not** grant blog scopes.
 
 ```bash
-export GAVEHO_BLOG_AGENT_KEY="$(cat ~/.config/gaveho/blog-agent-key)"   # or paste once from admin UI
-export GAVEHO=https://gaveho.com
+export GAVEHO_BLOG_AGENT_KEY="<your gsk_ key>"
+export GAVEHO=https://www.gaveho.com
 ```
 
 Never paste the key into chats or commits.
@@ -71,7 +74,8 @@ Responses:
 - **409** slug already used by another post / different content
 - **422** validation error
 - **401** / **403** auth
-- **429** rate limit (Upstash when configured; 60 req/key/hour)
+- **429** rate limit (60 req/key/hour; Upstash when configured, otherwise in-memory)
+- **503** when Upstash is configured but unavailable (fail-closed)
 
 `url` is the public absolute URL (`$NEXT_PUBLIC_SITE_URL/blog/<slug>`). Drafts are not listed publicly until published.
 
@@ -132,6 +136,10 @@ Apply `supabase/migrations/20261114020000_gaveho_agent_blog_scopes.sql` before u
 
 ## Rate limit
 
-When Upstash Redis env vars are set, blog agent routes share a per-key sliding window of
-**60 requests / hour**. Responses include `X-RateLimit-*`; `429` includes `Retry-After`.
-Without Upstash, rate limiting is skipped (same pattern as the blog chat route).
+Blog agent routes share a per-key sliding window of **60 requests / hour**. Responses
+include `X-RateLimit-*`; `429` includes `Retry-After`.
+
+When Upstash Redis env vars are set, limiting uses Upstash. If Upstash is configured but
+unavailable (init or runtime failure), requests fail closed with **503**. Without Upstash,
+an **in-memory** limiter applies (process-local; not shared across serverless instances).
+This differs from the public blog chat route, which skips limiting when Upstash is unset.
