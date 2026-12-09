@@ -1,0 +1,528 @@
+'use client'
+
+import { Fragment, useMemo, useRef, useState, useTransition, type ReactNode } from 'react'
+import { useRouter } from 'next/navigation'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Badge } from '@/components/ui/badge'
+import { Loader2, RefreshCw, ExternalLink, ChevronDown, ChevronRight } from 'lucide-react'
+import { isHttpsUrl, isSafeHttpUrl } from '@/lib/blog/sanitize'
+import {
+  chicagoDateKey,
+  compareNullableNumber,
+  displayMediaType,
+  formatChicago,
+  formatWatchSeconds,
+  type InsightSnapshot,
+  type RendimientoPayload,
+  type RendimientoPost,
+} from '@/lib/social/rendimiento-shared'
+
+type SortKey =
+  | 'published_at'
+  | 'views'
+  | 'reach'
+  | 'likes'
+  | 'comments'
+  | 'saved'
+  | 'shares'
+  | 'avg_watch_time_ms'
+  | 'captured_at'
+
+function SafeExternalLink({ href, children }: { href: string; children: ReactNode }) {
+  if (!isSafeHttpUrl(href)) {
+    return <span className="text-muted-foreground">{children}</span>
+  }
+  return (
+    <a href={href} target="_blank" rel="noreferrer" className="text-green-500 hover:underline inline-flex items-center gap-0.5">
+      {children}
+    </a>
+  )
+}
+
+function Sparkline({ values }: { values: number[] }) {
+  if (values.length < 2) {
+    return <span className="text-xs text-muted-foreground">Sin historial</span>
+  }
+  const w = 120
+  const h = 32
+  const min = Math.min(...values)
+  const max = Math.max(...values)
+  const span = max - min || 1
+  const pts = values
+    .map((v, i) => {
+      const x = (i / (values.length - 1)) * w
+      const y = h - ((v - min) / span) * (h - 4) - 2
+      return `${x},${y}`
+    })
+    .join(' ')
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="text-green-500" aria-hidden>
+      <polyline fill="none" stroke="currentColor" strokeWidth="1.5" points={pts} />
+    </svg>
+  )
+}
+
+function MetricCell({ value }: { value: number | null | undefined }) {
+  if (value == null) return <span className="text-muted-foreground">—</span>
+  return <span>{value.toLocaleString('es-MX')}</span>
+}
+
+function ExpandableText({ text, label }: { text: string; label: string }) {
+  const [open, setOpen] = useState(false)
+  if (!text) return <span className="text-muted-foreground">—</span>
+  const short = text.length > 80 && !open
+  return (
+    <div className="max-w-xs">
+      <p className="text-xs whitespace-pre-wrap">{short ? `${text.slice(0, 80)}…` : text}</p>
+      {text.length > 80 && (
+        <button type="button" className="text-xs text-green-500 hover:underline mt-0.5" onClick={() => setOpen((o) => !o)}>
+          {open ? `Ocultar ${label}` : `Ver ${label}`}
+        </button>
+      )}
+    </div>
+  )
+}
+
+export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
+  const router = useRouter()
+  const [pending, startTransition] = useTransition()
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+  const [accountFilter, setAccountFilter] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState('')
+  const [fromDate, setFromDate] = useState('')
+  const [toDate, setToDate] = useState('')
+  const [sortKey, setSortKey] = useState<SortKey>('views')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
+  const [expanded, setExpanded] = useState<string | null>(null)
+  const [historyByPost, setHistoryByPost] = useState<Record<string, InsightSnapshot[]>>({})
+  const [historyLoading, setHistoryLoading] = useState<string | null>(null)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  /** Generation + AbortController so a fast A→B expand does not clear B's loading or set A's error. */
+  const historyFetchGen = useRef(0)
+  const historyAbortRef = useRef<AbortController | null>(null)
+
+  async function toggleExpand(postId: string) {
+    if (expanded === postId) {
+      historyAbortRef.current?.abort()
+      historyFetchGen.current += 1
+      setExpanded(null)
+      setHistoryError(null)
+      setHistoryLoading(null)
+      return
+    }
+    setExpanded(postId)
+    setHistoryError(null)
+    if (historyByPost[postId]) return
+
+    historyAbortRef.current?.abort()
+    const ac = new AbortController()
+    historyAbortRef.current = ac
+    const gen = ++historyFetchGen.current
+    setHistoryLoading(postId)
+    try {
+      const res = await fetch(
+        `/api/admin/social/insights-history?post_id=${encodeURIComponent(postId)}`,
+        { signal: ac.signal },
+      )
+      const body = (await res.json().catch(() => ({}))) as {
+        history?: InsightSnapshot[]
+        error?: string
+      }
+      if (gen !== historyFetchGen.current) return
+      if (!res.ok) throw new Error(body.error ?? 'Error al cargar historial')
+      setHistoryByPost((prev) => ({ ...prev, [postId]: body.history ?? [] }))
+    } catch (e) {
+      if (gen !== historyFetchGen.current) return
+      if (e instanceof DOMException && e.name === 'AbortError') return
+      setHistoryError(e instanceof Error ? e.message : 'Error al cargar historial')
+    } finally {
+      if (gen === historyFetchGen.current) {
+        setHistoryLoading(null)
+      }
+    }
+  }
+
+  async function syncNow() {
+    setBusy(true)
+    setMessage(null)
+    try {
+      const res = await fetch('/api/admin/social/insights-sync', { method: 'POST' })
+      const body = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error((body as { error?: string }).error ?? 'Error al sincronizar')
+      const s = body as {
+        inserted: number
+        accounts: Array<{ username: string; ok: number; errors: number; skipped: number }>
+        partial?: boolean
+        stop_reason?: string
+      }
+      const parts = s.accounts.map((a) => `${a.username}: ${a.ok} ok / ${a.errors} err / ${a.skipped} skip`)
+      const partialNote = s.partial
+        ? ` (parcial${s.stop_reason === 'time_budget' ? ': límite de tiempo' : s.stop_reason === 'lease_lost' ? ': lease' : ''})`
+        : ''
+      setMessage(`Actualizado: ${s.inserted} capturas${partialNote}. ${parts.join(' · ')}`)
+      startTransition(() => router.refresh())
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : 'Error al sincronizar')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function toggleSort(key: SortKey) {
+    if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else {
+      setSortKey(key)
+      setSortDir(key === 'published_at' || key === 'captured_at' ? 'desc' : 'desc')
+    }
+  }
+
+  const filtered = useMemo(() => {
+    let rows = data.posts
+    if (accountFilter) rows = rows.filter((p) => p.account_id === accountFilter)
+    if (categoryFilter) rows = rows.filter((p) => p.category === categoryFilter)
+    if (fromDate) {
+      rows = rows.filter((p) => {
+        const key = chicagoDateKey(p.published_at)
+        return key != null && key >= fromDate
+      })
+    }
+    if (toDate) {
+      rows = rows.filter((p) => {
+        const key = chicagoDateKey(p.published_at)
+        return key != null && key <= toDate
+      })
+    }
+    const dir: 1 | -1 = sortDir === 'asc' ? 1 : -1
+    const sorted = [...rows].sort((a, b) => {
+      const metric = (p: RendimientoPost): number | null => {
+        switch (sortKey) {
+          case 'published_at':
+            return p.published_at ? new Date(p.published_at).getTime() : null
+          case 'captured_at':
+            return p.latest?.captured_at ? new Date(p.latest.captured_at).getTime() : null
+          case 'avg_watch_time_ms':
+            return p.latest?.avg_watch_time_ms ?? null
+          default:
+            return p.latest?.[sortKey] ?? null
+        }
+      }
+      return compareNullableNumber(metric(a), metric(b), dir)
+    })
+    return sorted
+  }, [data.posts, accountFilter, categoryFilter, fromDate, toDate, sortKey, sortDir])
+
+  const sortLabel = (key: SortKey, label: string) => (
+    <button type="button" className="hover:underline inline-flex items-center gap-0.5" onClick={() => toggleSort(key)}>
+      {label}
+      {sortKey === key ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}
+    </button>
+  )
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center gap-3">
+        <h1 className="text-2xl font-bold">Rendimiento</h1>
+        <Button type="button" size="sm" onClick={syncNow} disabled={busy || pending}>
+          {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+          Actualizar ahora
+        </Button>
+        {message && <p className="text-sm text-muted-foreground flex-1 min-w-[12rem]">{message}</p>}
+      </div>
+
+      {data.banners.length > 0 && (
+        <div className="space-y-2">
+          {data.banners.map((b) => (
+            <div
+              key={b.accountId + b.errorCode}
+              className="border border-yellow-700/50 bg-yellow-950/30 text-yellow-200 text-sm px-3 py-2 rounded-lg"
+              role="status"
+            >
+              {b.message}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium">Promedios por categoría</CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs space-y-1">
+            {data.byCategory.length === 0 && <p className="text-muted-foreground">Sin datos aún.</p>}
+            {data.byCategory.map((r) => (
+              <div key={r.key} className="flex justify-between gap-2 border-b border-border/40 py-1">
+                <span>{r.key} <span className="text-muted-foreground">({r.count})</span></span>
+                <span>
+                  {r.views?.toLocaleString('es-MX') ?? '—'} vistas · {r.reach?.toLocaleString('es-MX') ?? '—'} alcance ·{' '}
+                  {r.likes?.toLocaleString('es-MX') ?? '—'} likes
+                </span>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium">Promedios por cuenta</CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs space-y-1">
+            {data.byAccount.length === 0 && <p className="text-muted-foreground">Sin datos aún.</p>}
+            {data.byAccount.map((r) => (
+              <div key={r.key} className="flex justify-between gap-2 border-b border-border/40 py-1">
+                <span>{r.key} <span className="text-muted-foreground">({r.count})</span></span>
+                <span>
+                  {r.views?.toLocaleString('es-MX') ?? '—'} vistas · {r.reach?.toLocaleString('es-MX') ?? '—'} alcance ·{' '}
+                  {r.likes?.toLocaleString('es-MX') ?? '—'} likes
+                </span>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm font-medium">Top 5 por vistas</CardTitle>
+        </CardHeader>
+        <CardContent className="text-sm space-y-1">
+          {data.top5.length === 0 && <p className="text-muted-foreground text-xs">Sin datos aún.</p>}
+          <ol className="list-decimal list-inside space-y-1">
+            {data.top5.map((t) => (
+              <li key={t.id} className="flex flex-wrap gap-2 items-baseline">
+                <span className="font-medium">{t.views?.toLocaleString('es-MX')} vistas</span>
+                <span className="text-muted-foreground">{t.account}</span>
+                {t.topic && <span>— {t.topic}</span>}
+                {t.permalink && (
+                  <SafeExternalLink href={t.permalink}>
+                    ver <ExternalLink className="size-3" />
+                  </SafeExternalLink>
+                )}
+              </li>
+            ))}
+          </ol>
+        </CardContent>
+      </Card>
+
+      <div className="flex flex-wrap gap-3 items-end text-sm">
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Cuenta</span>
+          <select
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={accountFilter}
+            onChange={(e) => setAccountFilter(e.target.value)}
+          >
+            <option value="">Todas</option>
+            {data.accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.username ? `@${a.username}` : a.label} ({a.platform})
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Categoría</span>
+          <select
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+          >
+            <option value="">Todas</option>
+            {data.categories.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Desde</span>
+          <input
+            type="date"
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={fromDate}
+            onChange={(e) => setFromDate(e.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Hasta</span>
+          <input
+            type="date"
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={toDate}
+            onChange={(e) => setToDate(e.target.value)}
+          />
+        </label>
+        <span className="text-xs text-muted-foreground pb-2">{filtered.length} posts</span>
+      </div>
+
+      <div className="overflow-x-auto border border-border rounded-lg">
+        <table className="w-full text-xs">
+          <thead className="bg-muted/40 text-left">
+            <tr>
+              <th className="p-2 w-8" />
+              <th className="p-2">Cuenta</th>
+              <th className="p-2">{sortLabel('published_at', 'Fecha')}</th>
+              <th className="p-2">Tipo</th>
+              <th className="p-2">Miniatura</th>
+              <th className="p-2">Categoría</th>
+              <th className="p-2">Tema / idea</th>
+              <th className="p-2">Enlaces</th>
+              <th className="p-2">{sortLabel('views', 'Vistas')}</th>
+              <th className="p-2">{sortLabel('reach', 'Alcance')}</th>
+              <th className="p-2">{sortLabel('likes', 'Likes')}</th>
+              <th className="p-2">{sortLabel('comments', 'Coment.')}</th>
+              <th className="p-2">{sortLabel('saved', 'Guardados')}</th>
+              <th className="p-2">{sortLabel('shares', 'Shares')}</th>
+              <th className="p-2">{sortLabel('avg_watch_time_ms', 'Watch')}</th>
+              <th className="p-2">{sortLabel('captured_at', 'Capturado')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.map((p) => {
+              const open = expanded === p.id
+              const thumb = p.cover_url || p.media_urls[0]
+              const type = displayMediaType(p.media_type, p.media_urls)
+              const history = historyByPost[p.id] ?? p.history
+              const loadingHistory = historyLoading === p.id
+              return (
+                <Fragment key={p.id}>
+                  <tr
+                    className="border-t border-border/60 hover:bg-muted/20 cursor-pointer"
+                    onClick={() => void toggleExpand(p.id)}
+                  >
+                    <td className="p-2">
+                      {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                    </td>
+                    <td className="p-2 whitespace-nowrap">
+                      {p.account_username ? `@${p.account_username}` : p.account_label}
+                    </td>
+                    <td className="p-2 whitespace-nowrap">{formatChicago(p.published_at)}</td>
+                    <td className="p-2">
+                      <Badge variant="secondary" className="text-[0.65rem]">
+                        {type}
+                      </Badge>
+                    </td>
+                    <td className="p-2">
+                      {thumb && isHttpsUrl(thumb) ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={thumb} alt="" className="size-10 object-cover rounded" />
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
+                    <td className="p-2">{p.category ?? '—'}</td>
+                    <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                      <div className="font-medium">{p.topic ?? '—'}</div>
+                      <ExpandableText text={p.summary ?? ''} label="idea" />
+                      {p.notes && <ExpandableText text={p.notes} label="notas" />}
+                      <ExpandableText text={p.caption} label="caption" />
+                    </td>
+                    <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                      <div className="flex flex-col gap-0.5">
+                        {p.published_permalink && (
+                          <SafeExternalLink href={p.published_permalink}>IG</SafeExternalLink>
+                        )}
+                        {p.blog_url && (
+                          <SafeExternalLink href={p.blog_url}>Blog</SafeExternalLink>
+                        )}
+                      </div>
+                    </td>
+                    <td className="p-2"><MetricCell value={p.latest?.views} /></td>
+                    <td className="p-2"><MetricCell value={p.latest?.reach} /></td>
+                    <td className="p-2"><MetricCell value={p.latest?.likes} /></td>
+                    <td className="p-2"><MetricCell value={p.latest?.comments} /></td>
+                    <td className="p-2"><MetricCell value={p.latest?.saved} /></td>
+                    <td className="p-2"><MetricCell value={p.latest?.shares} /></td>
+                    <td className="p-2 whitespace-nowrap">{formatWatchSeconds(p.latest?.avg_watch_time_ms)}</td>
+                    <td className="p-2 whitespace-nowrap">
+                      <div className="flex flex-col gap-0.5 items-start">
+                        <span>{formatChicago(p.latest?.captured_at)}</span>
+                        {p.latest && p.latest.status !== 'ok' && (
+                          <Badge
+                            variant="destructive"
+                            className="text-[0.65rem]"
+                            title={p.latest.error_message ?? undefined}
+                          >
+                            {p.latest.status}
+                            {p.latest.error_code ? ` · ${p.latest.error_code}` : ''}
+                          </Badge>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                  {open && (
+                    <tr className="bg-muted/10">
+                      <td colSpan={16} className="p-3">
+                        {loadingHistory && (
+                          <p className="text-xs text-muted-foreground flex items-center gap-1.5 mb-2">
+                            <Loader2 className="size-3 animate-spin" /> Cargando historial…
+                          </p>
+                        )}
+                        {historyError && expanded === p.id && (
+                          <p className="text-xs text-red-400 mb-2">{historyError}</p>
+                        )}
+                        <div className="flex flex-wrap gap-6 items-start">
+                          <div>
+                            <p className="text-xs text-muted-foreground mb-1">Historial de vistas</p>
+                            <Sparkline
+                              values={[...history]
+                                .filter((h) => h.status === 'ok' && h.views != null)
+                                .reverse()
+                                .map((h) => h.views as number)}
+                            />
+                          </div>
+                          <div className="overflow-x-auto flex-1 min-w-[16rem]">
+                            <table className="text-xs w-full max-w-xl">
+                              <thead>
+                                <tr className="text-muted-foreground text-left">
+                                  <th className="pr-3 py-1">Capturado</th>
+                                  <th className="pr-3 py-1">Estado</th>
+                                  <th className="pr-3 py-1">Vistas</th>
+                                  <th className="pr-3 py-1">Alcance</th>
+                                  <th className="pr-3 py-1">Likes</th>
+                                  <th className="pr-3 py-1">Watch</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {!loadingHistory && history.length === 0 && (
+                                  <tr>
+                                    <td colSpan={6} className="py-1 text-muted-foreground">
+                                      Sin capturas todavía.
+                                    </td>
+                                  </tr>
+                                )}
+                                {history.map((h) => (
+                                  <tr key={h.id} className="border-t border-border/40">
+                                    <td className="pr-3 py-1 whitespace-nowrap">{formatChicago(h.captured_at)}</td>
+                                    <td className="pr-3 py-1">{h.status}{h.error_code ? ` (${h.error_code})` : ''}</td>
+                                    <td className="pr-3 py-1"><MetricCell value={h.views} /></td>
+                                    <td className="pr-3 py-1"><MetricCell value={h.reach} /></td>
+                                    <td className="pr-3 py-1"><MetricCell value={h.likes} /></td>
+                                    <td className="pr-3 py-1">{formatWatchSeconds(h.avg_watch_time_ms)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              )
+            })}
+            {filtered.length === 0 && (
+              <tr>
+                <td colSpan={16} className="p-6 text-center text-muted-foreground">
+                  No hay posts publicados con estos filtros.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}

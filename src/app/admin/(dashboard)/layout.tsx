@@ -15,6 +15,7 @@ export default async function AdminDashboardLayout({ children }: { children: Rea
           <nav className="flex gap-4">
             <Link href="/admin/ideas" className="hover:underline">ideas</Link>
             <Link href="/admin/social" className="hover:underline">social</Link>
+            <Link href="/admin/rendimiento" className="hover:underline">rendimiento</Link>
           </nav>
           <span className="ml-auto text-muted-foreground">{admin.displayName}</span>
           <form action="/api/admin/auth/logout" method="post">

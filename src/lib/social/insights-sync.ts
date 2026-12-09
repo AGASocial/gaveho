@@ -1,0 +1,974 @@
+/**
+ * Sync Instagram media insights into gaveho_social_post_insights.
+ *
+ * Selection (documented choice):
+ * - Published posts with a published_media_id
+ * - Published in the last LOOKBACK_DAYS (90), OR never captured yet (no snapshot row)
+ * - Never-captured preferred over lookback refresh when capping at MAX_POSTS_PER_ACCOUNT
+ * - Latest snapshot `media_not_found` (Meta 24 or tight code-100 wording) is terminal:
+ *   skip daily lookback re-fetch
+ * - listPublishedPosts merges lookback + uncaptured RPC backfill (NOT EXISTS snapshot)
+ * - Per-account concurrency capped at CONCURRENCY; Meta is not called again for an
+ *   account after a fatal auth/permission error in that run (no placeholders for unattempted)
+ * - Soft time budget (INSIGHTS_SYNC_TIME_BUDGET_MS) stops starting new Meta calls; partial summary
+ * - Lease renew mid-batches; renew failure stops Meta so the lock can expire cleanly
+ * - After each run: purge snapshots older than INSIGHTS_RETENTION_DAYS (keep latest per post);
+ *   purge failures are logged and non-fatal
+ * - TikTok accounts: no API calls; insert skipped snapshots (token lacks video.list)
+ */
+import { MetaApiError, type ApiHost } from './instagram'
+import { decryptToken } from './crypto'
+import {
+  fetchInstagramMediaInsights,
+  isClearInsightsPermissionLoss,
+  isMetaMediaNotFoundMessage,
+  type InstagramInsights,
+} from './instagram-insights'
+import { supabaseAdmin } from '@/lib/supabase'
+
+export { isMetaMediaNotFoundMessage }
+
+export const LOOKBACK_DAYS = 90
+export const CONCURRENCY = 3
+export const MAX_POSTS_PER_ACCOUNT = 80
+/** Soft ceiling under route maxDuration=300: stop starting new Meta calls after this. */
+export const INSIGHTS_SYNC_TIME_BUDGET_MS = 240_000
+/** Renew the sync lease every N Meta batches inside a single account run. */
+export const LEASE_RENEW_EVERY_BATCHES = 3
+/** Keep snapshots newer than this; always retain the latest row per post. */
+export const INSIGHTS_RETENTION_DAYS = 365
+
+export type InsightsErrorCode =
+  | 'token_expired'
+  | 'missing_permission'
+  | 'media_not_found'
+  | 'meta_error'
+  | 'rate_limited'
+  | 'unsupported_platform'
+
+/** Latest-snapshot error codes that must not burn Meta quota on daily lookback refresh. */
+export const TERMINAL_INSIGHTS_ERROR_CODES: ReadonlySet<InsightsErrorCode> = new Set([
+  'media_not_found',
+])
+
+/** Presence of prior snapshots for selection (captured + terminal skip set). */
+export type SnapshotPresence = {
+  captured: Set<string>
+  /** Latest snapshot is terminal (e.g. media_not_found) — skip lookback re-fetch. */
+  terminal: Set<string>
+}
+
+export type InsightsSnapshotInsert = {
+  post_id: string
+  account_id: string
+  status: 'ok' | 'error' | 'skipped'
+  error_code: InsightsErrorCode | null
+  error_message: string | null
+  views: number | null
+  reach: number | null
+  likes: number | null
+  comments: number | null
+  saved: number | null
+  shares: number | null
+  total_interactions: number | null
+  avg_watch_time_ms: number | null
+  video_view_total_time_ms: number | null
+  raw: InstagramInsights['metrics'] | null
+}
+
+export type AccountSyncSummary = {
+  username: string
+  ok: number
+  errors: number
+  skipped: number
+  error_code?: InsightsErrorCode
+}
+
+export type SyncSummary = {
+  accounts: AccountSyncSummary[]
+  inserted: number
+  /** True when the run stopped early (time budget or lease lost) with partial results. */
+  partial?: boolean
+  stop_reason?: 'time_budget' | 'lease_lost'
+}
+
+export type SyncAccount = {
+  id: string
+  platform: string
+  username: string | null
+  label: string
+  api_host: ApiHost | 'tiktok'
+  access_token_encrypted: string
+  is_active: boolean
+}
+
+export type SyncPost = {
+  id: string
+  account_id: string
+  platform: string
+  media_type: string
+  published_media_id: string | null
+  published_at: string | null
+  published_permalink: string | null
+}
+
+export type ContentLogRow = {
+  id: string
+  topic: string | null
+  category: string | null
+  summary: string | null
+  notes: string | null
+  instagram_url: string | null
+  blog_url: string | null
+}
+
+export type ClassifiedInsightsError = {
+  error_code: InsightsErrorCode
+  error_message: string
+  /** Stop further Meta calls for this account in the current run. */
+  fatal: boolean
+}
+
+/** Meta rate-limit / throttle codes — stop further calls for this account in the run. */
+const META_RATE_LIMIT_CODES = new Set([4, 17, 32, 613])
+
+/** True when fetch was aborted / timed out (AbortSignal.timeout). Non-fatal per post. */
+export function isAbortOrTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return error.name === 'TimeoutError' || error.name === 'AbortError'
+}
+
+/** Sanitize Meta / load errors into stable codes. Never includes raw secrets or tokens. */
+export function classifyInsightsError(error: unknown): ClassifiedInsightsError {
+  if (isAbortOrTimeoutError(error)) {
+    return {
+      error_code: 'meta_error',
+      error_message: 'La solicitud de insights a Instagram agotó el tiempo de espera.',
+      fatal: false,
+    }
+  }
+  if (error instanceof MetaApiError) {
+    if (error.code === 190) {
+      return {
+        error_code: 'token_expired',
+        error_message: 'El token de acceso de Instagram expiró o no es válido.',
+        fatal: true,
+      }
+    }
+    // Rate limits: stop hammering Meta for the rest of this account run.
+    if (META_RATE_LIMIT_CODES.has(error.code)) {
+      return {
+        error_code: 'rate_limited',
+        error_message: 'Límite de solicitudes de Instagram alcanzado; se pausó esta cuenta.',
+        fatal: true,
+      }
+    }
+    // Graph 10 / 200 first: clear permission loss is fatal; never media_not_found.
+    if (error.code === 10 || error.code === 200) {
+      if (isClearInsightsPermissionLoss(error.message, error.subcode)) {
+        return {
+          error_code: 'missing_permission',
+          error_message:
+            'Falta el permiso de insights (instagram_business_manage_insights).',
+          fatal: true,
+        }
+      }
+      return {
+        error_code: 'meta_error',
+        error_message: 'La solicitud de insights a Instagram falló.',
+        fatal: false,
+      }
+    }
+    // media_not_found only for Meta 24 / tight 100 (never 1/10/200 or bare "object with id").
+    if (
+      error.code === 24 ||
+      (error.code === 100 && isMetaMediaNotFoundMessage(error.message))
+    ) {
+      return {
+        error_code: 'media_not_found',
+        error_message: 'El medio publicado no está disponible en Instagram.',
+        fatal: false,
+      }
+    }
+    return {
+      error_code: 'meta_error',
+      error_message: 'La solicitud de insights a Instagram falló.',
+      fatal: false,
+    }
+  }
+  return {
+    error_code: 'meta_error',
+    error_message: 'No se pudieron obtener los insights.',
+    fatal: false,
+  }
+}
+
+export function mapMetricsToSnapshot(
+  postId: string,
+  accountId: string,
+  insights: InstagramInsights,
+): InsightsSnapshotInsert {
+  const m = insights.metrics
+  return {
+    post_id: postId,
+    account_id: accountId,
+    status: 'ok',
+    error_code: null,
+    error_message: null,
+    views: m.views ?? null,
+    reach: m.reach ?? null,
+    likes: m.likes ?? null,
+    comments: m.comments ?? null,
+    saved: m.saved ?? null,
+    shares: m.shares ?? null,
+    total_interactions: m.total_interactions ?? null,
+    avg_watch_time_ms: m.ig_reels_avg_watch_time ?? null,
+    video_view_total_time_ms: m.ig_reels_video_view_total_time ?? null,
+    raw: m,
+  }
+}
+
+export function errorSnapshot(
+  postId: string,
+  accountId: string,
+  classified: ClassifiedInsightsError,
+): InsightsSnapshotInsert {
+  return {
+    post_id: postId,
+    account_id: accountId,
+    status: 'error',
+    error_code: classified.error_code,
+    error_message: classified.error_message,
+    views: null,
+    reach: null,
+    likes: null,
+    comments: null,
+    saved: null,
+    shares: null,
+    total_interactions: null,
+    avg_watch_time_ms: null,
+    video_view_total_time_ms: null,
+    raw: null,
+  }
+}
+
+export function skippedTikTokSnapshot(postId: string, accountId: string): InsightsSnapshotInsert {
+  return {
+    post_id: postId,
+    account_id: accountId,
+    status: 'skipped',
+    error_code: 'unsupported_platform',
+    error_message:
+      'Estadísticas de TikTok no disponibles (el token no incluye el permiso video.list).',
+    views: null,
+    reach: null,
+    likes: null,
+    comments: null,
+    saved: null,
+    shares: null,
+    total_interactions: null,
+    avg_watch_time_ms: null,
+    video_view_total_time_ms: null,
+    raw: null,
+  }
+}
+
+/** Strip www, trailing slash, and query/hash so permalinks match content-log URLs.
+ * Host is lowercased; path case is preserved (Instagram shortcodes are case-sensitive). */
+export function normalizePermalink(url: string | null | undefined): string | null {
+  if (!url) return null
+  try {
+    const u = new URL(url.trim())
+    u.hash = ''
+    u.search = ''
+    let host = u.hostname.toLowerCase()
+    if (host.startsWith('www.')) host = host.slice(4)
+    let path = u.pathname
+    if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1)
+    // Instagram: join on host + short-code path only (/reel|/p|/tv|/stories/…).
+    if (host === 'instagram.com' || host.endsWith('.instagram.com')) {
+      return `https://instagram.com${path}`
+    }
+    const port = u.port ? `:${u.port}` : ''
+    return `${u.protocol}//${host}${port}${path}`
+  } catch {
+    // Fallback: drop query/hash/trailing slash; lowercase scheme+host only when recognizable.
+    const trimmed = url.trim().replace(/\/+$/, '').split('?')[0].split('#')[0]
+    const m = trimmed.match(/^(https?:\/\/)(www\.)?([^/]+)(.*)$/i)
+    if (!m) return trimmed || null
+    const host = m[3].toLowerCase()
+    return `https://${host}${m[4] ?? ''}` || null
+  }
+}
+
+export function matchContentLog(
+  permalink: string | null | undefined,
+  logs: ContentLogRow[],
+): ContentLogRow | null {
+  const key = normalizePermalink(permalink)
+  if (!key) return null
+  for (const log of logs) {
+    if (normalizePermalink(log.instagram_url) === key) return log
+  }
+  return null
+}
+
+export type MetricAverages = {
+  key: string
+  count: number
+  views: number | null
+  reach: number | null
+  likes: number | null
+  comments: number | null
+  saved: number | null
+  shares: number | null
+  total_interactions: number | null
+}
+
+type Aggregateable = {
+  key: string
+  views: number | null
+  reach: number | null
+  likes: number | null
+  comments: number | null
+  saved: number | null
+  shares: number | null
+  total_interactions: number | null
+}
+
+function avg(nums: number[]): number | null {
+  if (!nums.length) return null
+  return Math.round(nums.reduce((a, b) => a + b, 0) / nums.length)
+}
+
+export function averageMetricsByKey(rows: Aggregateable[]): MetricAverages[] {
+  const groups = new Map<string, Aggregateable[]>()
+  for (const row of rows) {
+    const list = groups.get(row.key) ?? []
+    list.push(row)
+    groups.set(row.key, list)
+  }
+  return [...groups.entries()]
+    .map(([key, list]) => ({
+      key,
+      count: list.length,
+      views: avg(list.map((r) => r.views).filter((n): n is number => n != null)),
+      reach: avg(list.map((r) => r.reach).filter((n): n is number => n != null)),
+      likes: avg(list.map((r) => r.likes).filter((n): n is number => n != null)),
+      comments: avg(list.map((r) => r.comments).filter((n): n is number => n != null)),
+      saved: avg(list.map((r) => r.saved).filter((n): n is number => n != null)),
+      shares: avg(list.map((r) => r.shares).filter((n): n is number => n != null)),
+      total_interactions: avg(
+        list.map((r) => r.total_interactions).filter((n): n is number => n != null),
+      ),
+    }))
+    .sort((a, b) => a.key.localeCompare(b.key))
+}
+
+export function topByViews<T extends { views: number | null }>(rows: T[], limit = 5): T[] {
+  return [...rows]
+    .filter((r) => r.views != null)
+    .sort((a, b) => (b.views ?? 0) - (a.views ?? 0))
+    .slice(0, limit)
+}
+
+export function accountDisplayName(account: Pick<SyncAccount, 'username' | 'label'>): string {
+  return account.username ? `@${account.username}` : account.label
+}
+
+export function bannerMessageForAccountError(
+  username: string,
+  errorCode: InsightsErrorCode | null | undefined,
+): string | null {
+  const handle = username.startsWith('@') ? username : `@${username}`
+  switch (errorCode) {
+    case 'token_expired':
+      return `El token de ${handle} expiró`
+    case 'missing_permission':
+      return `Falta el permiso de insights (instagram_business_manage_insights) en ${handle}`
+    case 'rate_limited':
+      return `Límite de solicitudes de Instagram en ${handle}; se pausó la sincronización`
+    case 'unsupported_platform':
+      return 'TikTok: estadísticas no disponibles (falta el permiso video.list)'
+    default:
+      return null
+  }
+}
+
+/** Prefer actionable account-level codes over chronologically latest noise. */
+export const BANNER_ERROR_PRIORITY: InsightsErrorCode[] = [
+  'token_expired',
+  'missing_permission',
+  'rate_limited',
+  'unsupported_platform',
+]
+
+export function pickActionableAccountError<
+  T extends { captured_at: string; status: string; error_code: InsightsErrorCode | null },
+>(snapshots: T[]): T | null {
+  const errors = snapshots.filter((s) => s.status === 'error' || s.status === 'skipped')
+  if (!errors.length) return null
+  const byTimeDesc = (a: T, b: T) =>
+    new Date(b.captured_at).getTime() - new Date(a.captured_at).getTime()
+  for (const code of BANNER_ERROR_PRIORITY) {
+    const matches = errors.filter((s) => s.error_code === code)
+    if (matches.length) {
+      matches.sort(byTimeDesc)
+      return matches[0]
+    }
+  }
+  errors.sort(byTimeDesc)
+  return errors[0]
+}
+
+/** Run async work over items with a fixed concurrency limit. */
+export async function mapPool<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(concurrency, items.length) || 0 }, async () => {
+    while (true) {
+      const i = next++
+      if (i >= items.length) return
+      results[i] = await fn(items[i], i)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+export type InsightsSyncDeps = {
+  listActiveAccounts: () => Promise<SyncAccount[]>
+  listPublishedPosts: (accountId: string) => Promise<SyncPost[]>
+  listPostIdsWithSnapshots: (postIds: string[]) => Promise<SnapshotPresence>
+  insertSnapshots: (rows: InsightsSnapshotInsert[]) => Promise<number>
+  fetchInsights: (
+    account: SyncAccount,
+    token: string,
+    post: SyncPost,
+  ) => Promise<InstagramInsights>
+  decrypt: (encrypted: string) => string
+  /**
+   * Extend the sync lease (between accounts and mid-batches).
+   * Must throw (or reject) when renew fails so the run can stop cleanly.
+   */
+  renewLease?: () => Promise<void>
+  /**
+   * Delete snapshots older than INSIGHTS_RETENTION_DAYS except the latest per post.
+   * Called once at end of sync; failures must not fail the run.
+   */
+  purgeOldSnapshots?: () => Promise<number>
+  now?: () => Date
+  /** Absolute deadline; defaults to now + INSIGHTS_SYNC_TIME_BUDGET_MS. */
+  deadlineAt?: Date
+  lookbackDays?: number
+  concurrency?: number
+  maxPostsPerAccount?: number
+}
+
+/** Thrown inside an account sync when the lease cannot be renewed. */
+export class InsightsSyncLeaseLostError extends Error {
+  constructor(message = 'insights sync lease lost') {
+    super(message)
+    this.name = 'InsightsSyncLeaseLostError'
+  }
+}
+
+/**
+ * Posts eligible for a sync pass.
+ * Instagram: never-captured OR published within lookback (time series).
+ * Never-captured sorts ahead of lookback refresh so the cap cannot starve backfill.
+ * TikTok (`onlyUncaptured`): only posts with no snapshot yet (avoid daily skipped re-inserts).
+ */
+export function selectPostsForSync(
+  posts: SyncPost[],
+  alreadyCaptured: Set<string>,
+  now: Date,
+  lookbackDays: number,
+  maxPosts: number,
+  opts?: { onlyUncaptured?: boolean; terminalErrorPostIds?: Set<string> },
+): SyncPost[] {
+  const cutoff = now.getTime() - lookbackDays * 24 * 60 * 60 * 1000
+  const onlyUncaptured = opts?.onlyUncaptured === true
+  const terminal = opts?.terminalErrorPostIds
+  const eligible = posts.filter((p) => {
+    if (!p.published_media_id && p.platform === 'instagram') return false
+    if (!alreadyCaptured.has(p.id)) return true
+    if (onlyUncaptured) return false
+    // Deleted / gone media: keep the terminal snapshot; do not re-hit Meta daily.
+    if (terminal?.has(p.id)) return false
+    // Already-captured posts with null published_at must not stay eligible forever.
+    if (!p.published_at) return false
+    return new Date(p.published_at).getTime() >= cutoff
+  })
+  eligible.sort((a, b) => {
+    const aCaptured = alreadyCaptured.has(a.id) ? 1 : 0
+    const bCaptured = alreadyCaptured.has(b.id) ? 1 : 0
+    if (aCaptured !== bCaptured) return aCaptured - bCaptured
+    const ta = a.published_at ? new Date(a.published_at).getTime() : 0
+    const tb = b.published_at ? new Date(b.published_at).getTime() : 0
+    return tb - ta
+  })
+  return eligible.slice(0, maxPosts)
+}
+
+async function syncInstagramAccount(
+  account: SyncAccount,
+  deps: InsightsSyncDeps,
+  opts: {
+    lookbackDays: number
+    concurrency: number
+    maxPosts: number
+    now: Date
+    deadlineAt: Date
+    renewEveryBatches: number
+  },
+): Promise<{
+  summary: AccountSyncSummary
+  rows: InsightsSnapshotInsert[]
+  stoppedEarly?: 'time_budget' | 'lease_lost'
+}> {
+  const username = accountDisplayName(account)
+  const posts = await deps.listPublishedPosts(account.id)
+  const presence = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
+  const selected = selectPostsForSync(
+    posts,
+    presence.captured,
+    opts.now,
+    opts.lookbackDays,
+    opts.maxPosts,
+    { terminalErrorPostIds: presence.terminal },
+  )
+
+  if (!selected.length) {
+    return { summary: { username, ok: 0, errors: 0, skipped: 0 }, rows: [] }
+  }
+
+  let token: string
+  try {
+    token = deps.decrypt(account.access_token_encrypted)
+  } catch {
+    const classified: ClassifiedInsightsError = {
+      error_code: 'token_expired',
+      error_message: 'El token de acceso de Instagram expiró o no es válido.',
+      fatal: true,
+    }
+    // One row surfaces the account error for banners; do not retire unattempted posts.
+    const rows = selected.length
+      ? [errorSnapshot(selected[0].id, account.id, classified)]
+      : []
+    return {
+      summary: {
+        username,
+        ok: 0,
+        errors: rows.length,
+        skipped: 0,
+        error_code: 'token_expired',
+      },
+      rows,
+    }
+  }
+
+  const rows: InsightsSnapshotInsert[] = []
+  let ok = 0
+  let errors = 0
+  let fatalCode: InsightsErrorCode | undefined
+  let stop = false
+  let stoppedEarly: 'time_budget' | 'lease_lost' | undefined
+  let batchesCompleted = 0
+
+  // Process in chunks of concurrency so we can stop the account after a fatal error
+  // without starting more Meta calls. Unattempted posts get no placeholder rows.
+  for (let i = 0; i < selected.length && !stop; i += opts.concurrency) {
+    const clock = deps.now?.() ?? new Date()
+    if (clock.getTime() >= opts.deadlineAt.getTime()) {
+      stoppedEarly = 'time_budget'
+      break
+    }
+
+    const batch = selected.slice(i, i + opts.concurrency)
+    const batchResults = await mapPool(batch, opts.concurrency, async (post) => {
+      if (stop) {
+        // Skip unattempted posts in this batch — do not insert error placeholders.
+        return null
+      }
+      try {
+        if (!post.published_media_id) {
+          return errorSnapshot(post.id, account.id, {
+            error_code: 'media_not_found',
+            error_message: 'El medio publicado no está disponible en Instagram.',
+            fatal: false,
+          })
+        }
+        const insights = await deps.fetchInsights(account, token, post)
+        return mapMetricsToSnapshot(post.id, account.id, insights)
+      } catch (err) {
+        const classified = classifyInsightsError(err)
+        if (classified.fatal) {
+          stop = true
+          fatalCode = classified.error_code
+        }
+        return errorSnapshot(post.id, account.id, classified)
+      }
+    })
+
+    for (const row of batchResults) {
+      if (!row) continue
+      rows.push(row)
+      if (row.status === 'ok') ok++
+      else errors++
+    }
+    batchesCompleted++
+
+    // Fatal: stop further Meta calls; leave remaining posts without snapshots.
+    if (stop) break
+
+    // Renew lease every N batches so long single-account runs stay under the lease.
+    if (deps.renewLease && batchesCompleted % opts.renewEveryBatches === 0 && i + opts.concurrency < selected.length) {
+      try {
+        await deps.renewLease()
+      } catch {
+        stoppedEarly = 'lease_lost'
+        break
+      }
+    }
+  }
+
+  return {
+    summary: {
+      username,
+      ok,
+      errors,
+      skipped: 0,
+      ...(fatalCode ? { error_code: fatalCode } : {}),
+    },
+    rows,
+    ...(stoppedEarly ? { stoppedEarly } : {}),
+  }
+}
+
+async function syncTikTokAccount(
+  account: SyncAccount,
+  deps: InsightsSyncDeps,
+  opts: { lookbackDays: number; maxPosts: number; now: Date },
+): Promise<{ summary: AccountSyncSummary; rows: InsightsSnapshotInsert[] }> {
+  const username = accountDisplayName(account)
+  const posts = await deps.listPublishedPosts(account.id)
+  const presence = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
+  // Only insert skipped once per post — never call the TikTok API
+  // (current tokens lack video.list). Re-including lookback posts would spam daily rows.
+  const selected = selectPostsForSync(
+    posts,
+    presence.captured,
+    opts.now,
+    opts.lookbackDays,
+    opts.maxPosts,
+    { onlyUncaptured: true },
+  )
+  const rows = selected.map((p) => skippedTikTokSnapshot(p.id, account.id))
+  return {
+    summary: {
+      username,
+      ok: 0,
+      errors: 0,
+      skipped: rows.length,
+      ...(rows.length ? { error_code: 'unsupported_platform' as const } : {}),
+    },
+    rows,
+  }
+}
+
+/** Orchestrator: per-account isolation; continues after one account fails.
+ * Snapshots are inserted after each account so a mid-run timeout keeps completed work.
+ * Stops starting new Meta work after the time budget or when lease renew fails.
+ */
+export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<SyncSummary> {
+  const lookbackDays = deps.lookbackDays ?? LOOKBACK_DAYS
+  const concurrency = deps.concurrency ?? CONCURRENCY
+  const maxPosts = deps.maxPostsPerAccount ?? MAX_POSTS_PER_ACCOUNT
+  const now = deps.now?.() ?? new Date()
+  const deadlineAt =
+    deps.deadlineAt ?? new Date(now.getTime() + INSIGHTS_SYNC_TIME_BUDGET_MS)
+
+  const accounts = await deps.listActiveAccounts()
+  const summaries: AccountSyncSummary[] = []
+  let inserted = 0
+  let partial = false
+  let stopReason: SyncSummary['stop_reason']
+
+  for (const account of accounts) {
+    const clock = deps.now?.() ?? new Date()
+    if (clock.getTime() >= deadlineAt.getTime()) {
+      partial = true
+      stopReason = 'time_budget'
+      break
+    }
+
+    try {
+      if (account.platform === 'tiktok' || account.api_host === 'tiktok') {
+        const result = await syncTikTokAccount(account, deps, { lookbackDays, maxPosts, now })
+        summaries.push(result.summary)
+        if (result.rows.length) {
+          inserted += await deps.insertSnapshots(result.rows)
+        }
+      } else {
+        const result = await syncInstagramAccount(account, deps, {
+          lookbackDays,
+          concurrency,
+          maxPosts,
+          now,
+          deadlineAt,
+          renewEveryBatches: LEASE_RENEW_EVERY_BATCHES,
+        })
+        summaries.push(result.summary)
+        if (result.rows.length) {
+          inserted += await deps.insertSnapshots(result.rows)
+        }
+        if (result.stoppedEarly) {
+          partial = true
+          stopReason = result.stoppedEarly
+          break
+        }
+      }
+      try {
+        await deps.renewLease?.()
+      } catch {
+        partial = true
+        stopReason = 'lease_lost'
+        break
+      }
+    } catch (err) {
+      console.error(
+        '[insights-sync] account failed unexpectedly:',
+        account.id,
+        err instanceof Error ? err.message : err,
+      )
+      summaries.push({
+        username: accountDisplayName(account),
+        ok: 0,
+        errors: 1,
+        skipped: 0,
+        error_code: 'meta_error',
+      })
+      try {
+        await deps.renewLease?.()
+      } catch {
+        partial = true
+        stopReason = 'lease_lost'
+        break
+      }
+    }
+  }
+
+  // Retention: drop old history but always keep the latest snapshot per post.
+  // Non-fatal — a purge failure must not fail an otherwise successful sync.
+  if (deps.purgeOldSnapshots) {
+    try {
+      await deps.purgeOldSnapshots()
+    } catch (err) {
+      console.error(
+        '[insights-sync] retention purge failed:',
+        err instanceof Error ? err.message : err,
+      )
+    }
+  }
+
+  return {
+    accounts: summaries,
+    inserted,
+    ...(partial ? { partial: true, stop_reason: stopReason } : {}),
+  }
+}
+
+/** Chunk ids for PostgREST `.in(...)` filters (URL / request size). */
+export function chunkIds<T>(ids: T[], size = 100): T[][] {
+  if (size <= 0) return [ids]
+  const out: T[][] = []
+  for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size))
+  return out
+}
+
+/** Default deps wired to Supabase + Meta. Used by cron and admin sync. */
+export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
+  return {
+    async listActiveAccounts() {
+      const { data, error } = await supabaseAdmin()
+        .from('gaveho_social_accounts')
+        .select('id,platform,username,label,api_host,access_token_encrypted,is_active')
+        .eq('is_active', true)
+      if (error) throw new Error('Could not load social accounts.')
+      return (data ?? []) as SyncAccount[]
+    },
+    async listPublishedPosts(accountId) {
+      const lookbackIso = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString()
+      const cols =
+        'id,account_id,platform,media_type,published_media_id,published_at,published_permalink'
+      const db = supabaseAdmin()
+      // Lookback refresh + RPC anti-join so never-captured older posts stay reachable
+      // even after the newest N already have snapshots (PostgREST-safe, capped).
+      const [{ data: lookback, error: lookbackErr }, { data: uncaptured, error: uncapturedErr }] =
+        await Promise.all([
+          db
+            .from('gaveho_social_posts')
+            .select(cols)
+            .eq('account_id', accountId)
+            .eq('status', 'published')
+            .or(`published_at.gte.${lookbackIso},published_at.is.null`)
+            .order('published_at', { ascending: false, nullsFirst: false })
+            .limit(MAX_POSTS_PER_ACCOUNT * 2),
+          db.rpc('gaveho_list_uncaptured_published_posts', {
+            p_account_id: accountId,
+            p_limit: MAX_POSTS_PER_ACCOUNT * 4,
+          }),
+        ])
+      if (lookbackErr || uncapturedErr) throw new Error('Could not load published posts.')
+      const byId = new Map<string, SyncPost>()
+      for (const row of [...(lookback ?? []), ...((uncaptured as SyncPost[] | null) ?? [])]) {
+        byId.set(row.id, row)
+      }
+      return [...byId.values()]
+    },
+    async listPostIdsWithSnapshots(postIds) {
+      if (!postIds.length) return { captured: new Set(), terminal: new Set() }
+      const captured = new Set<string>()
+      const terminal = new Set<string>()
+      // Latest view: one row per post — avoids PostgREST max_rows truncating
+      // duplicate snapshot rows as the table grows (daily inserts).
+      for (const chunk of chunkIds(postIds, 100)) {
+        const { data, error } = await supabaseAdmin()
+          .from('gaveho_social_post_insights_latest')
+          .select('post_id, error_code')
+          .in('post_id', chunk)
+        if (error) throw new Error('Could not load existing insights.')
+        for (const r of data ?? []) {
+          const row = r as { post_id: string; error_code: string | null }
+          captured.add(row.post_id)
+          if (
+            row.error_code &&
+            TERMINAL_INSIGHTS_ERROR_CODES.has(row.error_code as InsightsErrorCode)
+          ) {
+            terminal.add(row.post_id)
+          }
+        }
+      }
+      return { captured, terminal }
+    },
+    async insertSnapshots(rows) {
+      const { data, error } = await supabaseAdmin()
+        .from('gaveho_social_post_insights')
+        .insert(rows)
+        .select('id')
+      if (error) {
+        console.error('[insights-sync] insert failed:', error.message)
+        throw new Error('Could not insert insight snapshots.')
+      }
+      return data?.length ?? 0
+    },
+    async purgeOldSnapshots() {
+      const { data, error } = await supabaseAdmin().rpc('gaveho_purge_old_insights_snapshots', {
+        p_retain_days: INSIGHTS_RETENTION_DAYS,
+      })
+      if (error) {
+        console.error('[insights-sync] retention purge failed:', error.message)
+        throw new Error('Could not purge old insight snapshots.')
+      }
+      return typeof data === 'number' ? data : 0
+    },
+    async fetchInsights(account, token, post) {
+      if (account.api_host === 'tiktok') {
+        throw new MetaApiError(10, 'unsupported')
+      }
+      return fetchInstagramMediaInsights(
+        { token, host: account.api_host },
+        post.published_media_id!,
+        post.media_type,
+      )
+    },
+    decrypt: decryptToken,
+  }
+}
+
+export const INSIGHTS_SYNC_LEASE_SECONDS = 600
+
+export class InsightsSyncInProgressError extends Error {
+  constructor(message = 'sincronización en curso') {
+    super(message)
+    this.name = 'InsightsSyncInProgressError'
+  }
+}
+
+export type InsightsSyncLock = {
+  acquire: (leaseSeconds?: number) => Promise<string | null>
+  renew: (runId: string, leaseSeconds?: number) => Promise<boolean>
+  release: (runId: string) => Promise<void>
+}
+
+/** Postgres lease-row lock (RPC). Not a session advisory lock — survives separate PostgREST txs. */
+export function createInsightsSyncLock(): InsightsSyncLock {
+  return {
+    async acquire(leaseSeconds = INSIGHTS_SYNC_LEASE_SECONDS) {
+      const { data, error } = await supabaseAdmin().rpc('gaveho_acquire_insights_sync_lock', {
+        p_lease_seconds: leaseSeconds,
+      })
+      if (error) {
+        console.error('[insights-sync] acquire lock failed:', error.message)
+        throw new Error('Could not acquire insights sync lock.')
+      }
+      return (data as string | null) ?? null
+    },
+    async renew(runId, leaseSeconds = INSIGHTS_SYNC_LEASE_SECONDS) {
+      const { data, error } = await supabaseAdmin().rpc('gaveho_renew_insights_sync_lock', {
+        p_run_id: runId,
+        p_lease_seconds: leaseSeconds,
+      })
+      if (error) {
+        console.error('[insights-sync] renew lock failed:', error.message)
+        return false
+      }
+      return data === true
+    },
+    async release(runId) {
+      const { error } = await supabaseAdmin().rpc('gaveho_release_insights_sync_lock', {
+        p_run_id: runId,
+      })
+      if (error) {
+        console.error('[insights-sync] release lock failed:', error.message)
+      }
+    },
+  }
+}
+
+export type InsightsSyncLockHelpers = {
+  renewLease: () => Promise<void>
+}
+
+/** Run sync under a lease; second concurrent caller gets InsightsSyncInProgressError. */
+export async function runInsightsSyncWithLock(
+  sync: (helpers: InsightsSyncLockHelpers) => Promise<SyncSummary>,
+  lock: InsightsSyncLock,
+  leaseSeconds = INSIGHTS_SYNC_LEASE_SECONDS,
+): Promise<SyncSummary> {
+  const runId = await lock.acquire(leaseSeconds)
+  if (!runId) throw new InsightsSyncInProgressError()
+  try {
+    return await sync({
+      renewLease: async () => {
+        const ok = await lock.renew(runId, leaseSeconds)
+        if (!ok) throw new InsightsSyncLeaseLostError()
+      },
+    })
+  } finally {
+    await lock.release(runId)
+  }
+}
+
+export async function runInsightsSync(): Promise<SyncSummary> {
+  return runInsightsSyncWithLock(async ({ renewLease }) => {
+    const deps = createDefaultInsightsSyncDeps()
+    deps.renewLease = renewLease
+    return syncSocialPostInsights(deps)
+  }, createInsightsSyncLock())
+}

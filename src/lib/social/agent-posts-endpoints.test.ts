@@ -9,7 +9,9 @@ import {
 } from './agent-post-edit'
 import { MetaApiError } from './instagram'
 import {
+  CORE_MEDIA_INSIGHTS_METRICS,
   insightsMetricsForMediaType,
+  isIncompatibleMetricError,
   mapInsightsError,
   MEDIA_INSIGHTS_METRICS,
   REEL_INSIGHTS_EXTRA_METRICS,
@@ -178,18 +180,63 @@ test('insights metric list uses views (not impressions/plays) and reel extras', 
 })
 
 test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 502; never leaks raw message', () => {
-  const expired = mapInsightsError(new MetaApiError(190, 'Error validating access token: Session has expired'))
+  const expired = mapInsightsError(
+    new MetaApiError(190, 'Error validating access token: Session has expired'),
+  )
   assert.equal(expired.status, 401)
   assert.match(expired.error, /token/i)
   assert.ok(!expired.error.includes('Session has expired'))
 
-  const perm = mapInsightsError(new MetaApiError(10, 'Application does not have permission for this action'))
+  const perm = mapInsightsError(
+    new MetaApiError(10, '(#10) Application does not have permission for this action'),
+  )
   assert.equal(perm.status, 403)
   assert.match(perm.error, /instagram_business_manage_insights/)
   assert.ok(!perm.error.includes('Application does not have'))
 
-  const blocked = mapInsightsError(new MetaApiError(200, 'API access blocked'))
+  const blocked = mapInsightsError(new MetaApiError(200, 'API access is blocked'))
   assert.equal(blocked.status, 403)
+
+  // Realistic Graph body: (#10) alone must NOT become 403 (false permission loss).
+  const realistic10 = new MetaApiError(10, '(#10) An unexpected error has occurred')
+  assert.match(realistic10.message, /Meta API error 10:.*\(#10\) An unexpected error/)
+  const ambiguous10 = mapInsightsError(realistic10)
+  assert.equal(ambiguous10.status, 502)
+
+  const oauthNoise = mapInsightsError(new MetaApiError(200, 'OAuthException'))
+  assert.equal(oauthNoise.status, 502)
+
+  const tempPerm = mapInsightsError(
+    new MetaApiError(10, '(#10) Temporary permissions glitch, try again'),
+  )
+  assert.equal(tempPerm.status, 502)
+
+  const deleted = mapInsightsError(
+    new MetaApiError(
+      100,
+      "Unsupported get request. Object with ID '123' does not exist, cannot be loaded due to missing permissions, or does not support this operation",
+    ),
+  )
+  assert.equal(deleted.status, 404)
+  assert.ok(!deleted.error.toLowerCase().includes('missing permissions'))
+
+  // Loose "media …" on 1/10/200 must not become 404; bare object-with-id on 100 neither.
+  assert.equal(mapInsightsError(new MetaApiError(1, 'media is invalid')).status, 502)
+  assert.equal(mapInsightsError(new MetaApiError(10, 'media unavailable')).status, 502)
+  assert.equal(mapInsightsError(new MetaApiError(200, 'media not found')).status, 502)
+  assert.equal(
+    mapInsightsError(new MetaApiError(100, "Object with ID 'x' invalid parameter")).status,
+    502,
+  )
+  assert.equal(
+    mapInsightsError(
+      new MetaApiError(100, 'Unsupported get request. Object with ID does not exist'),
+    ).status,
+    404,
+  )
+
+  const tempAccess = mapInsightsError(new MetaApiError(1, 'Cannot access this resource temporarily'))
+  assert.equal(tempAccess.status, 502)
 
   const upstream = mapInsightsError(new MetaApiError(1, 'An unknown error occurred'))
   assert.equal(upstream.status, 502)
@@ -200,4 +247,32 @@ test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 50
   assert.equal(generic.status, 502)
   assert.equal(generic.error, 'Could not fetch insights.')
   assert.ok(!generic.error.includes('secret'))
+})
+
+test('isIncompatibleMetricError and CORE metrics list', () => {
+  assert.deepEqual([...CORE_MEDIA_INSIGHTS_METRICS], [
+    'views',
+    'reach',
+    'likes',
+    'comments',
+    'saved',
+  ])
+  assert.ok(MEDIA_INSIGHTS_METRICS.includes('total_interactions'))
+  assert.equal(
+    isIncompatibleMetricError(
+      new MetaApiError(100, '(#100) metric total_interactions is not available for this media'),
+    ),
+    true,
+  )
+  assert.equal(
+    isIncompatibleMetricError(
+      new MetaApiError(100, 'The metric total_interactions is incompatible with this media'),
+    ),
+    true,
+  )
+  assert.equal(
+    isIncompatibleMetricError(new MetaApiError(100, 'Object with ID does not exist')),
+    false,
+  )
+  assert.equal(isIncompatibleMetricError(new MetaApiError(1, 'incompatible metric')), false)
 })

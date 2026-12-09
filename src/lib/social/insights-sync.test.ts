@@ -1,0 +1,850 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { MetaApiError } from './instagram'
+import {
+  averageMetricsByKey,
+  bannerMessageForAccountError,
+  chunkIds,
+  classifyInsightsError,
+  errorSnapshot,
+  InsightsSyncInProgressError,
+  InsightsSyncLeaseLostError,
+  isAbortOrTimeoutError,
+  LEASE_RENEW_EVERY_BATCHES,
+  mapMetricsToSnapshot,
+  matchContentLog,
+  normalizePermalink,
+  pickActionableAccountError,
+  runInsightsSyncWithLock,
+  selectPostsForSync,
+  skippedTikTokSnapshot,
+  syncSocialPostInsights,
+  topByViews,
+  type InsightsSyncDeps,
+  type SnapshotPresence,
+  type SyncAccount,
+  type SyncPost,
+} from './insights-sync'
+
+const emptyPresence = (): SnapshotPresence => ({ captured: new Set(), terminal: new Set() })
+const capturedPresence = (...ids: string[]): SnapshotPresence => ({
+  captured: new Set(ids),
+  terminal: new Set(),
+})
+import {
+  escapeIlikePattern,
+  permalinkPathNeedle,
+  permalinkUrlCandidates,
+} from './rendimiento-data'
+import type { InstagramInsights } from './instagram-insights'
+
+const igAccount = (over: Partial<SyncAccount> = {}): SyncAccount => ({
+  id: 'acc-ig-1',
+  platform: 'instagram',
+  username: 'gaveho_ai',
+  label: 'GAVEHO AI',
+  api_host: 'facebook',
+  access_token_encrypted: 'enc-token',
+  is_active: true,
+  ...over,
+})
+
+const cadenza = (): SyncAccount =>
+  igAccount({ id: 'acc-ig-2', username: 'cadenza.ops', label: 'Cadenza' })
+
+const tiktokAccount = (): SyncAccount => ({
+  id: 'acc-tt-1',
+  platform: 'tiktok',
+  username: 'gaveho.ai',
+  label: 'TikTok',
+  api_host: 'tiktok',
+  access_token_encrypted: 'enc-tt',
+  is_active: true,
+})
+
+const post = (over: Partial<SyncPost> & Pick<SyncPost, 'id' | 'account_id'>): SyncPost => ({
+  platform: 'instagram',
+  media_type: 'reel',
+  published_media_id: 'media-1',
+  published_at: new Date().toISOString(),
+  published_permalink: 'https://www.instagram.com/reel/ABC/',
+  ...over,
+})
+
+test('mapMetricsToSnapshot: maps shared metrics and reel watch times', () => {
+  const insights: InstagramInsights = {
+    media_id: 'm1',
+    media_type: 'reel',
+    metrics: {
+      views: 100,
+      reach: 80,
+      likes: 10,
+      comments: 2,
+      saved: 3,
+      shares: 1,
+      total_interactions: 16,
+      ig_reels_avg_watch_time: 4500,
+      ig_reels_video_view_total_time: 90000,
+    },
+  }
+  const row = mapMetricsToSnapshot('post-1', 'acc-1', insights)
+  assert.equal(row.status, 'ok')
+  assert.equal(row.views, 100)
+  assert.equal(row.avg_watch_time_ms, 4500)
+  assert.equal(row.video_view_total_time_ms, 90000)
+  assert.equal(row.error_code, null)
+})
+
+test('mapMetricsToSnapshot: images omit reel fields; missing metrics stay null', () => {
+  const insights: InstagramInsights = {
+    media_id: 'm2',
+    media_type: 'image',
+    metrics: { views: 50, likes: 5 },
+  }
+  const row = mapMetricsToSnapshot('post-2', 'acc-1', insights)
+  assert.equal(row.views, 50)
+  assert.equal(row.reach, null)
+  assert.equal(row.avg_watch_time_ms, null)
+  assert.equal(row.video_view_total_time_ms, null)
+})
+
+test('classifyInsightsError: token 190 → token_expired fatal; permission → missing_permission', () => {
+  const expired = classifyInsightsError(
+    new MetaApiError(190, 'Error validating access token: Session has expired'),
+  )
+  assert.equal(expired.error_code, 'token_expired')
+  assert.equal(expired.fatal, true)
+  assert.ok(!expired.error_message.includes('Session has expired'))
+
+  const perm = classifyInsightsError(
+    new MetaApiError(10, '(#10) Application does not have permission for this action'),
+  )
+  assert.equal(perm.error_code, 'missing_permission')
+  assert.equal(perm.fatal, true)
+  assert.match(perm.error_message, /instagram_business_manage_insights/)
+
+  const media = classifyInsightsError(new MetaApiError(24, '(#24) Media not found'))
+  assert.equal(media.error_code, 'media_not_found')
+  assert.equal(media.fatal, false)
+
+  const other = classifyInsightsError(new MetaApiError(1, 'An unknown error occurred secret-token'))
+  assert.equal(other.error_code, 'meta_error')
+  assert.equal(other.fatal, false)
+  assert.ok(!other.error_message.includes('secret-token'))
+})
+
+test('classifyInsightsError: Meta object "missing permissions" (code 100) is media_not_found, not fatal', () => {
+  const msg =
+    "Unsupported get request. Object with ID '123' does not exist, cannot be loaded due to missing permissions, or does not support this operation"
+  const classified = classifyInsightsError(new MetaApiError(100, msg))
+  assert.equal(classified.error_code, 'media_not_found')
+  assert.equal(classified.fatal, false)
+  assert.ok(!classified.error_message.toLowerCase().includes('missing permissions'))
+})
+
+test('classifyInsightsError: loose media wording on 1/10/200 is NOT media_not_found', () => {
+  const code1 = classifyInsightsError(new MetaApiError(1, 'media is invalid for this request'))
+  assert.equal(code1.error_code, 'meta_error')
+  assert.equal(code1.fatal, false)
+
+  const code10 = classifyInsightsError(new MetaApiError(10, 'media unavailable for insights'))
+  assert.equal(code10.error_code, 'meta_error')
+  assert.equal(code10.fatal, false)
+
+  const code200 = classifyInsightsError(new MetaApiError(200, 'Published media not found for this app'))
+  assert.equal(code200.error_code, 'meta_error')
+  assert.equal(code200.fatal, false)
+})
+
+test('classifyInsightsError: code 100 bare "Object with ID … invalid parameter" is NOT media_not_found', () => {
+  const classified = classifyInsightsError(
+    new MetaApiError(100, "Object with ID '123' invalid parameter"),
+  )
+  assert.equal(classified.error_code, 'meta_error')
+  assert.equal(classified.fatal, false)
+})
+
+test('classifyInsightsError: code 100 "Unsupported get request… does not exist" IS media_not_found', () => {
+  const classified = classifyInsightsError(
+    new MetaApiError(100, 'Unsupported get request. Object with ID does not exist'),
+  )
+  assert.equal(classified.error_code, 'media_not_found')
+  assert.equal(classified.fatal, false)
+})
+
+test('classifyInsightsError: temporary "Cannot access" is non-fatal meta_error (not permission)', () => {
+  const classified = classifyInsightsError(
+    new MetaApiError(1, 'Cannot access this resource temporarily'),
+  )
+  assert.equal(classified.error_code, 'meta_error')
+  assert.equal(classified.fatal, false)
+})
+
+test('classifyInsightsError: rate-limit codes 4/17 are rate_limited fatal for the account run', () => {
+  for (const code of [4, 17, 32, 613]) {
+    const classified = classifyInsightsError(
+      new MetaApiError(code, '(#4) Application request limit reached'),
+    )
+    assert.equal(classified.error_code, 'rate_limited', `code ${code}`)
+    assert.equal(classified.fatal, true, `code ${code}`)
+  }
+})
+
+test('classifyInsightsError: ambiguous Graph (#10)/(#200) are non-fatal meta_error; clear wording/subcode is fatal', () => {
+  // Realistic MetaApiError.message includes "Meta API error N: " + Graph body with (#N).
+  const realistic10 = new MetaApiError(10, '(#10) An unexpected error has occurred')
+  assert.match(realistic10.message, /Meta API error 10:.*\(#10\)/)
+  const ambiguous = classifyInsightsError(realistic10)
+  assert.equal(ambiguous.error_code, 'meta_error')
+  assert.equal(ambiguous.fatal, false)
+
+  const ambiguous200 = classifyInsightsError(
+    new MetaApiError(200, '(#200) An unexpected error has occurred'),
+  )
+  assert.equal(ambiguous200.error_code, 'meta_error')
+  assert.equal(ambiguous200.fatal, false)
+
+  // Bare "permissions" / "OAuth" noise must not be account-fatal.
+  const tempPerm = classifyInsightsError(
+    new MetaApiError(10, '(#10) Temporary permissions glitch, try again'),
+  )
+  assert.equal(tempPerm.error_code, 'meta_error')
+  assert.equal(tempPerm.fatal, false)
+
+  const oauthNoise = classifyInsightsError(new MetaApiError(200, 'OAuthException'))
+  assert.equal(oauthNoise.error_code, 'meta_error')
+  assert.equal(oauthNoise.fatal, false)
+
+  const clear = classifyInsightsError(
+    new MetaApiError(10, '(#10) Application does not have permission for this action'),
+  )
+  assert.equal(clear.error_code, 'missing_permission')
+  assert.equal(clear.fatal, true)
+
+  const byScope = classifyInsightsError(
+    new MetaApiError(10, 'Requires instagram_business_manage_insights'),
+  )
+  assert.equal(byScope.error_code, 'missing_permission')
+  assert.equal(byScope.fatal, true)
+
+  const bySubcode = classifyInsightsError(new MetaApiError(200, '(#200) Denied', 458))
+  assert.equal(bySubcode.error_code, 'missing_permission')
+  assert.equal(bySubcode.fatal, true)
+})
+
+test('normalizePermalink / matchContentLog: www vs bare host and igsh query; path case preserved', () => {
+  assert.equal(
+    normalizePermalink('https://www.instagram.com/reel/ABC/'),
+    normalizePermalink('https://instagram.com/reel/ABC'),
+  )
+  assert.equal(
+    normalizePermalink('https://www.instagram.com/reel/ABC/?utm=1'),
+    normalizePermalink('https://www.instagram.com/reel/ABC'),
+  )
+  assert.equal(normalizePermalink('https://instagram.com/reel/AbC123'), 'https://instagram.com/reel/AbC123')
+  assert.notEqual(
+    normalizePermalink('https://instagram.com/reel/AbC'),
+    normalizePermalink('https://instagram.com/reel/abc'),
+  )
+
+  const logs = [
+    {
+      id: 'log-1',
+      topic: 'Tema',
+      category: 'tech',
+      summary: '¿Y si…?',
+      notes: null,
+      instagram_url: 'https://instagram.com/reel/ABC/',
+      blog_url: 'https://gaveho.com/blog/x',
+    },
+  ]
+  assert.equal(matchContentLog('https://www.instagram.com/reel/ABC', logs)?.id, 'log-1')
+  assert.equal(matchContentLog('https://www.instagram.com/reel/ABC/?igsh=1', logs)?.id, 'log-1')
+  assert.equal(matchContentLog('https://instagram.com/reel/ABC/', logs)?.id, 'log-1')
+  assert.equal(matchContentLog('https://www.instagram.com/reel/OTHER', logs), null)
+})
+
+test('averageMetricsByKey and topByViews', () => {
+  const rows = [
+    { key: 'tech', views: 100, reach: 80, likes: 10, comments: 1, saved: 2, shares: 0, total_interactions: 13 },
+    { key: 'tech', views: 50, reach: 40, likes: 4, comments: 1, saved: null, shares: 1, total_interactions: 6 },
+    { key: 'life', views: 200, reach: 150, likes: 20, comments: 5, saved: 8, shares: 2, total_interactions: 35 },
+  ]
+  const byCat = averageMetricsByKey(rows)
+  const tech = byCat.find((r) => r.key === 'tech')!
+  assert.equal(tech.count, 2)
+  assert.equal(tech.views, 75)
+  assert.equal(tech.saved, 2) // only one non-null
+
+  const top = topByViews(rows, 2)
+  assert.equal(top.length, 2)
+  assert.equal(top[0].views, 200)
+  assert.equal(top[1].views, 100)
+})
+
+test('bannerMessageForAccountError messages in Spanish', () => {
+  assert.match(bannerMessageForAccountError('cadenza.ops', 'missing_permission')!, /instagram_business_manage_insights/)
+  assert.match(bannerMessageForAccountError('@x', 'token_expired')!, /expiró/)
+  assert.match(bannerMessageForAccountError('gaveho.ai', 'unsupported_platform')!, /video\.list/)
+  assert.match(bannerMessageForAccountError('cadenza.ops', 'rate_limited')!, /Límite de solicitudes/)
+})
+
+test('pickActionableAccountError: prefers token_expired over newer media_not_found', () => {
+  const sample = pickActionableAccountError([
+    {
+      captured_at: '2026-12-09T10:00:00Z',
+      status: 'error' as const,
+      error_code: 'token_expired' as const,
+    },
+    {
+      captured_at: '2026-12-09T12:00:00Z',
+      status: 'error' as const,
+      error_code: 'media_not_found' as const,
+    },
+    {
+      captured_at: '2026-12-09T11:00:00Z',
+      status: 'error' as const,
+      error_code: 'meta_error' as const,
+    },
+  ])
+  assert.equal(sample?.error_code, 'token_expired')
+
+  const rate = pickActionableAccountError([
+    {
+      captured_at: '2026-12-09T12:00:00Z',
+      status: 'error' as const,
+      error_code: 'rate_limited' as const,
+    },
+    {
+      captured_at: '2026-12-09T13:00:00Z',
+      status: 'error' as const,
+      error_code: 'media_not_found' as const,
+    },
+  ])
+  assert.equal(rate?.error_code, 'rate_limited')
+})
+
+test('selectPostsForSync: onlyUncaptured skips lookback re-select for TikTok', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const posts = [
+    post({ id: 'fresh', account_id: 'acc-tt-1', platform: 'tiktok', published_at: now.toISOString() }),
+    post({
+      id: 'old-captured',
+      account_id: 'acc-tt-1',
+      platform: 'tiktok',
+      published_at: new Date('2026-11-01T12:00:00Z').toISOString(),
+    }),
+  ]
+  const already = new Set(['old-captured'])
+  const again = selectPostsForSync(posts, already, now, 90, 80)
+  assert.ok(again.some((p) => p.id === 'old-captured'))
+
+  const once = selectPostsForSync(posts, already, now, 90, 80, { onlyUncaptured: true })
+  assert.deepEqual(
+    once.map((p) => p.id),
+    ['fresh'],
+  )
+})
+
+test('selectPostsForSync: already-captured with null published_at is not re-selected', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const posts = [
+    post({ id: 'null-date', account_id: 'acc-ig-1', published_at: null }),
+    post({ id: 'fresh', account_id: 'acc-ig-1', published_at: now.toISOString() }),
+  ]
+  const already = new Set(['null-date'])
+  const selected = selectPostsForSync(posts, already, now, 90, 80)
+  assert.deepEqual(
+    selected.map((p) => p.id),
+    ['fresh'],
+  )
+  // Never-captured null published_at remains eligible once
+  const first = selectPostsForSync(posts, new Set(), now, 90, 80)
+  assert.ok(first.some((p) => p.id === 'null-date'))
+})
+
+test('chunkIds splits into fixed-size batches', () => {
+  assert.deepEqual(chunkIds([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])
+  assert.deepEqual(chunkIds([], 10), [])
+})
+
+test('syncSocialPostInsights: per-account isolation, TikTok skipped, stop after fatal', async () => {
+  const accounts = [igAccount(), cadenza(), tiktokAccount()]
+  const postsByAccount: Record<string, SyncPost[]> = {
+    'acc-ig-1': [
+      post({ id: 'p1', account_id: 'acc-ig-1', published_media_id: 'm1' }),
+      post({ id: 'p2', account_id: 'acc-ig-1', published_media_id: 'm2' }),
+    ],
+    'acc-ig-2': [
+      post({ id: 'p3', account_id: 'acc-ig-2', published_media_id: 'm3' }),
+      post({ id: 'p4', account_id: 'acc-ig-2', published_media_id: 'm4' }),
+      post({ id: 'p5', account_id: 'acc-ig-2', published_media_id: 'm5' }),
+    ],
+    'acc-tt-1': [
+      post({
+        id: 'p6',
+        account_id: 'acc-tt-1',
+        platform: 'tiktok',
+        published_media_id: null,
+        published_permalink: 'https://www.tiktok.com/@gaveho.ai/video/1',
+      }),
+    ],
+  }
+
+  let gavehoCalls = 0
+  let cadenzaCalls = 0
+  const insertBatches: number[] = []
+  let renewCount = 0
+
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => accounts,
+    listPublishedPosts: async (id) => postsByAccount[id] ?? [],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => {
+      insertBatches.push(rows.length)
+      return rows.length
+    },
+    renewLease: async () => {
+      renewCount++
+    },
+    decrypt: () => 'plain-token',
+    concurrency: 2,
+    fetchInsights: async (account) => {
+      if (account.id === 'acc-ig-1') gavehoCalls++
+      if (account.id === 'acc-ig-2') cadenzaCalls++
+      if (account.id === 'acc-ig-2') {
+        throw new MetaApiError(10, '(#10) Application does not have permission for this action')
+      }
+      return {
+        media_id: 'm',
+        media_type: 'reel',
+        metrics: { views: 10, likes: 1 },
+      }
+    },
+  }
+
+  const summary = await syncSocialPostInsights(deps)
+
+  const ig = summary.accounts.find((a) => a.username === '@gaveho_ai')!
+  assert.equal(ig.ok, 2)
+  assert.equal(ig.errors, 0)
+
+  const cad = summary.accounts.find((a) => a.username === '@cadenza.ops')!
+  assert.equal(cad.error_code, 'missing_permission')
+  assert.equal(cad.ok, 0)
+  // Fatal batch (concurrency 2): only attempted posts get rows; p5 is not placeholder-retired
+  assert.equal(cad.errors, 2)
+  // Exact Meta call counts: gaveho 2 posts; cadenza stops after first fatal batch (concurrency 2)
+  assert.equal(gavehoCalls, 2)
+  assert.equal(cadenzaCalls, 2)
+
+  const tt = summary.accounts.find((a) => a.username === '@gaveho.ai')!
+  assert.equal(tt.skipped, 1)
+  assert.equal(tt.error_code, 'unsupported_platform')
+
+  assert.equal(summary.inserted, 5)
+  // Insert after each account (3 accounts with rows)
+  assert.deepEqual(insertBatches, [2, 2, 1])
+  assert.equal(renewCount, 3)
+})
+
+test('syncSocialPostInsights: TikTok does not re-insert skipped for already-captured posts', async () => {
+  const ttPost = post({
+    id: 'tt-1',
+    account_id: 'acc-tt-1',
+    platform: 'tiktok',
+    published_media_id: null,
+    published_permalink: 'https://www.tiktok.com/@gaveho.ai/video/1',
+  })
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [tiktokAccount()],
+    listPublishedPosts: async () => [ttPost],
+    listPostIdsWithSnapshots: async () => capturedPresence('tt-1'),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'x',
+    fetchInsights: async () => {
+      throw new Error('should not call Meta for TikTok')
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.inserted, 0)
+  assert.equal(summary.accounts[0].skipped, 0)
+})
+
+test('syncSocialPostInsights: rate limit stops further Meta calls for the account', async () => {
+  let metaCalls = 0
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({ id: 'r1', account_id: 'acc-ig-1', published_media_id: 'm1' }),
+      post({ id: 'r2', account_id: 'acc-ig-1', published_media_id: 'm2' }),
+      post({ id: 'r3', account_id: 'acc-ig-1', published_media_id: 'm3' }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    fetchInsights: async () => {
+      metaCalls++
+      throw new MetaApiError(4, 'Application request limit reached')
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  // Only the attempted post is inserted; remaining stay uncaptured for a later run
+  assert.equal(summary.accounts[0].errors, 1)
+  assert.equal(summary.accounts[0].error_code, 'rate_limited')
+  assert.equal(summary.inserted, 1)
+  assert.ok(metaCalls <= 1)
+})
+
+test('syncSocialPostInsights: inserts after each account even if a later account fails', async () => {
+  const insertBatches: number[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount(), cadenza()],
+    listPublishedPosts: async (id) => [
+      post({ id: `p-${id}`, account_id: id, published_media_id: 'm' }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => {
+      insertBatches.push(rows.length)
+      return rows.length
+    },
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    fetchInsights: async (account) => {
+      if (account.id === 'acc-ig-2') throw new Error('boom mid-run')
+      return { media_id: 'm', media_type: 'reel', metrics: { views: 1 } }
+    },
+  }
+  // syncInstagramAccount catches Meta errors; unexpected throw from fetchInsights is classified.
+  // Use listPublishedPosts throw for true unexpected account failure after first insert:
+  let listed = 0
+  const deps2: InsightsSyncDeps = {
+    ...deps,
+    listPublishedPosts: async (id) => {
+      listed++
+      if (id === 'acc-ig-2') throw new Error('account listing boom')
+      return [post({ id: 'p1', account_id: id, published_media_id: 'm' })]
+    },
+  }
+  const summary = await syncSocialPostInsights(deps2)
+  assert.equal(insertBatches.length, 1)
+  assert.equal(insertBatches[0], 1)
+  assert.equal(summary.inserted, 1)
+  assert.equal(summary.accounts.length, 2)
+  assert.equal(summary.accounts[1].error_code, 'meta_error')
+  assert.equal(listed, 2)
+})
+
+test('runInsightsSyncWithLock: second caller gets InsightsSyncInProgressError; release always runs', async () => {
+  let held: string | null = null
+  let releaseCount = 0
+  let renewCount = 0
+  const lock = {
+    async acquire() {
+      if (held) return null
+      held = 'run-1'
+      return held
+    },
+    async renew() {
+      renewCount++
+      return true
+    },
+    async release(runId: string) {
+      releaseCount++
+      if (held === runId) held = null
+    },
+  }
+
+  const first = await runInsightsSyncWithLock(async () => ({ accounts: [], inserted: 0 }), lock)
+  assert.equal(first.inserted, 0)
+  assert.equal(releaseCount, 1)
+
+  held = 'busy'
+  await assert.rejects(
+    () => runInsightsSyncWithLock(async () => ({ accounts: [], inserted: 1 }), lock),
+    (err: unknown) => err instanceof InsightsSyncInProgressError && err.message === 'sincronización en curso',
+  )
+  assert.equal(releaseCount, 1)
+
+  held = null
+  await assert.rejects(
+    () =>
+      runInsightsSyncWithLock(async () => {
+        throw new Error('boom')
+      }, lock),
+    /boom/,
+  )
+  assert.equal(releaseCount, 2)
+  assert.equal(held, null)
+
+  held = null
+  await runInsightsSyncWithLock(async ({ renewLease }) => {
+    await renewLease()
+    return { accounts: [], inserted: 0 }
+  }, lock)
+  assert.equal(renewCount, 1)
+})
+
+test('errorSnapshot and skippedTikTokSnapshot shapes', () => {
+  const err = errorSnapshot('p', 'a', classifyInsightsError(new MetaApiError(190, 'expired')))
+  assert.equal(err.status, 'error')
+  assert.equal(err.views, null)
+  const skip = skippedTikTokSnapshot('p', 'a')
+  assert.equal(skip.status, 'skipped')
+  assert.equal(skip.error_code, 'unsupported_platform')
+})
+
+test('selectPostsForSync: never-captured outside lookback stays eligible when listed', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const oldUncaptured = post({
+    id: 'old-uncaptured',
+    account_id: 'acc-ig-1',
+    published_at: new Date('2025-01-01T12:00:00Z').toISOString(),
+  })
+  const fresh = post({ id: 'fresh', account_id: 'acc-ig-1', published_at: now.toISOString() })
+  const selected = selectPostsForSync([oldUncaptured, fresh], new Set(), now, 90, 80)
+  assert.ok(selected.some((p) => p.id === 'old-uncaptured'))
+  assert.ok(selected.some((p) => p.id === 'fresh'))
+})
+
+test('selectPostsForSync: prefers uncaptured over lookback when cap is full (80 captured + 1 old)', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const lookbackCaptured = Array.from({ length: 80 }, (_, i) =>
+    post({
+      id: `cap-${i}`,
+      account_id: 'acc-ig-1',
+      published_at: new Date(now.getTime() - i * 60 * 60 * 1000).toISOString(),
+    }),
+  )
+  const oldUncaptured = post({
+    id: 'old-uncaptured',
+    account_id: 'acc-ig-1',
+    published_at: new Date('2025-01-01T12:00:00Z').toISOString(),
+  })
+  const already = new Set(lookbackCaptured.map((p) => p.id))
+  const selected = selectPostsForSync(
+    [...lookbackCaptured, oldUncaptured],
+    already,
+    now,
+    90,
+    80,
+  )
+  assert.equal(selected.length, 80)
+  const selectedHasOld = selected.some((p) => p.id === 'old-uncaptured')
+  assert.equal(selectedHasOld, true)
+  assert.equal(selected[0]?.id, 'old-uncaptured')
+})
+
+test('selectPostsForSync: skips lookback re-fetch when latest snapshot is media_not_found', () => {
+  const now = new Date('2026-12-09T12:00:00Z')
+  const gone = post({ id: 'gone', account_id: 'acc-ig-1', published_at: now.toISOString() })
+  const okPost = post({ id: 'ok-post', account_id: 'acc-ig-1', published_at: now.toISOString() })
+  const already = new Set(['gone', 'ok-post'])
+  const selected = selectPostsForSync([gone, okPost], already, now, 90, 80, {
+    terminalErrorPostIds: new Set(['gone']),
+  })
+  assert.deepEqual(
+    selected.map((p) => p.id),
+    ['ok-post'],
+  )
+})
+
+test('permalinkUrlCandidates: www / bare / trailing slash variants for content_log .in', () => {
+  const c = permalinkUrlCandidates('https://www.instagram.com/reel/ABC/')
+  assert.ok(c.includes('https://www.instagram.com/reel/ABC/'))
+  assert.ok(c.includes('https://instagram.com/reel/ABC'))
+  assert.ok(c.includes('https://www.instagram.com/reel/ABC'))
+  assert.ok(c.includes('https://instagram.com/reel/ABC/'))
+  assert.deepEqual(permalinkUrlCandidates(null), [])
+})
+
+test('permalinkPathNeedle / escapeIlikePattern: path for ilike; rejects bare hosts', () => {
+  assert.equal(permalinkPathNeedle('https://www.instagram.com/reel/ABC/?igsh=xyz'), '/reel/ABC')
+  assert.equal(permalinkPathNeedle('http://instagram.com/p/Short/#frag'), '/p/Short')
+  assert.equal(permalinkPathNeedle('https://instagram.com/'), null)
+  assert.equal(permalinkPathNeedle(null), null)
+  // Reject PostgREST `.or()` separators / non-shortcode chars; matched segment only.
+  assert.equal(permalinkPathNeedle('https://instagram.com/reel/AB,C'), null)
+  assert.equal(permalinkPathNeedle('https://instagram.com/reel/AB.C'), null)
+  assert.equal(permalinkPathNeedle('https://instagram.com/reel/AB(C)'), null)
+  assert.equal(permalinkPathNeedle('https://instagram.com/reel/ABC/extra'), null)
+  assert.equal(escapeIlikePattern('a%b_c\\d'), 'a\\%b\\_c\\\\d')
+
+  // Path-loaded content_log row with query string still matches via normalizePermalink
+  const logWithQuery = {
+    id: 'log-q',
+    topic: 'Tema',
+    category: 'tech',
+    summary: null,
+    notes: null,
+    instagram_url: 'https://www.instagram.com/reel/ABC/?igsh=share_token',
+    blog_url: null,
+  }
+  assert.equal(
+    matchContentLog('https://instagram.com/reel/ABC/', [logWithQuery])?.id,
+    'log-q',
+  )
+})
+
+test('classifyInsightsError: AbortSignal timeout/abort is non-fatal meta_error', () => {
+  const timeout = Object.assign(new Error('The operation was aborted due to timeout'), {
+    name: 'TimeoutError',
+  })
+  const aborted = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' })
+  assert.equal(isAbortOrTimeoutError(timeout), true)
+  assert.equal(isAbortOrTimeoutError(aborted), true)
+  assert.equal(isAbortOrTimeoutError(new Error('other')), false)
+
+  const classified = classifyInsightsError(timeout)
+  assert.equal(classified.error_code, 'meta_error')
+  assert.equal(classified.fatal, false)
+  assert.match(classified.error_message, /tiempo de espera/)
+})
+
+test('syncSocialPostInsights: fatal auth does not insert placeholders for unattempted posts', async () => {
+  const insertedIds: string[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({ id: 'attempted', account_id: 'acc-ig-1', published_media_id: 'm1' }),
+      post({ id: 'outside-lookback-uncaptured', account_id: 'acc-ig-1', published_media_id: 'm2' }),
+      post({ id: 'also-unattempted', account_id: 'acc-ig-1', published_media_id: 'm3' }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => {
+      for (const r of rows) insertedIds.push(r.post_id)
+      return rows.length
+    },
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    fetchInsights: async () => {
+      throw new MetaApiError(190, 'Error validating access token: Session has expired')
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.accounts[0].error_code, 'token_expired')
+  assert.equal(summary.accounts[0].errors, 1)
+  assert.deepEqual(insertedIds, ['attempted'])
+  assert.ok(!insertedIds.includes('outside-lookback-uncaptured'))
+  assert.ok(!insertedIds.includes('also-unattempted'))
+})
+
+test('syncSocialPostInsights: time budget stops before starting more Meta calls; partial summary', async () => {
+  let metaCalls = 0
+  let t = new Date('2026-12-09T12:00:00.000Z').getTime()
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount(), cadenza()],
+    listPublishedPosts: async (id) => [
+      post({ id: `p-${id}-1`, account_id: id, published_media_id: 'm1' }),
+      post({ id: `p-${id}-2`, account_id: id, published_media_id: 'm2' }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    now: () => new Date(t),
+    deadlineAt: new Date('2026-12-09T12:00:00.100Z'),
+    fetchInsights: async () => {
+      metaCalls++
+      t += 200 // push clock past deadline after first Meta call
+      return { media_id: 'm', media_type: 'reel', metrics: { views: 1 } }
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.partial, true)
+  assert.equal(summary.stop_reason, 'time_budget')
+  // First account may finish or stop mid-batches; second account must not start Meta.
+  assert.ok(metaCalls >= 1)
+  assert.ok(metaCalls <= 2)
+  assert.ok(summary.accounts.length >= 1)
+  assert.ok(summary.accounts.length <= 2)
+})
+
+test('syncSocialPostInsights: lease renew failure mid-account stops Meta and reports partial', async () => {
+  let metaCalls = 0
+  let renewCalls = 0
+  const posts = Array.from({ length: 12 }, (_, i) =>
+    post({ id: `p${i}`, account_id: 'acc-ig-1', published_media_id: `m${i}` }),
+  )
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount(), cadenza()],
+    listPublishedPosts: async (id) =>
+      id === 'acc-ig-1'
+        ? posts
+        : [post({ id: 'cad-1', account_id: id, published_media_id: 'mc' })],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    renewLease: async () => {
+      renewCalls++
+      // Fail on the first mid-batch renew (every LEASE_RENEW_EVERY_BATCHES batches).
+      if (renewCalls >= 1) throw new InsightsSyncLeaseLostError()
+    },
+    fetchInsights: async () => {
+      metaCalls++
+      return { media_id: 'm', media_type: 'reel', metrics: { views: 1 } }
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(summary.partial, true)
+  assert.equal(summary.stop_reason, 'lease_lost')
+  assert.ok(metaCalls < posts.length)
+  assert.ok(metaCalls >= LEASE_RENEW_EVERY_BATCHES)
+  // Second account must not run Meta after lease lost.
+  assert.equal(summary.accounts.length, 1)
+})
+
+test('runInsightsSyncWithLock: renewLease throws InsightsSyncLeaseLostError when renew returns false', async () => {
+  const lock = {
+    async acquire() {
+      return 'run-lease'
+    },
+    async renew() {
+      return false
+    },
+    async release() {},
+  }
+  await assert.rejects(
+    () =>
+      runInsightsSyncWithLock(async ({ renewLease }) => {
+        await renewLease()
+        return { accounts: [], inserted: 0 }
+      }, lock),
+    (err: unknown) => err instanceof InsightsSyncLeaseLostError,
+  )
+})
+
+test('syncSocialPostInsights: retention purge runs after sync and is non-fatal on error', async () => {
+  let purged = false
+  const depsOk: InsightsSyncDeps = {
+    listActiveAccounts: async () => [],
+    listPublishedPosts: async () => [],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => rows.length,
+    decrypt: () => 'x',
+    fetchInsights: async () => {
+      throw new Error('unused')
+    },
+    purgeOldSnapshots: async () => {
+      purged = true
+      return 3
+    },
+  }
+  const summary = await syncSocialPostInsights(depsOk)
+  assert.equal(purged, true)
+  assert.equal(summary.inserted, 0)
+
+  let purgeCalls = 0
+  const depsFail: InsightsSyncDeps = {
+    ...depsOk,
+    purgeOldSnapshots: async () => {
+      purgeCalls++
+      throw new Error('purge boom')
+    },
+  }
+  const summary2 = await syncSocialPostInsights(depsFail)
+  assert.equal(purgeCalls, 1)
+  assert.equal(summary2.inserted, 0)
+})

@@ -7,10 +7,17 @@
 const GRAPH_VERSION = process.env.META_GRAPH_API_VERSION || process.env.INSTAGRAM_GRAPH_API_VERSION || 'v23.0'
 export type ApiHost = 'instagram' | 'facebook'
 const graphBase = (host: ApiHost) => `https://graph.${host}.com/${GRAPH_VERSION}`
-type MetaError = { error?: { message?: string; code?: number }; error_message?: string }
+type MetaError = {
+  error?: { message?: string; code?: number; error_subcode?: number }
+  error_message?: string
+}
 
 export class MetaApiError extends Error {
-  constructor(readonly code: number, message: string) {
+  constructor(
+    readonly code: number,
+    message: string,
+    readonly subcode?: number,
+  ) {
     super(`Meta API error ${code}: ${message}`)
     this.name = 'MetaApiError'
   }
@@ -19,7 +26,11 @@ export class MetaApiError extends Error {
 async function parse<T>(response: Response): Promise<T> {
   const data = (await response.json().catch(() => ({}))) as T & MetaError
   if (!response.ok) {
-    throw new MetaApiError(data.error?.code ?? response.status, data.error?.message ?? data.error_message ?? 'Request failed')
+    throw new MetaApiError(
+      data.error?.code ?? response.status,
+      data.error?.message ?? data.error_message ?? 'Request failed',
+      data.error?.error_subcode,
+    )
   }
   return data
 }

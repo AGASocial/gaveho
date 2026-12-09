@@ -1,0 +1,312 @@
+/**
+ * Server-only data loading for the admin Rendimiento view.
+ * Reads via service-role client (RLS has no policies on gaveho_* tables).
+ */
+import { supabaseAdmin } from '@/lib/supabase'
+import {
+  LOOKBACK_DAYS,
+  averageMetricsByKey,
+  bannerMessageForAccountError,
+  chunkIds,
+  matchContentLog,
+  normalizePermalink,
+  pickActionableAccountError,
+  topByViews,
+  type ContentLogRow,
+} from './insights-sync'
+import {
+  isRendimientoPostId,
+  type AccountBanner,
+  type InsightSnapshot,
+  type RendimientoPayload,
+  type RendimientoPost,
+} from './rendimiento-shared'
+
+export type {
+  AccountBanner,
+  InsightSnapshot,
+  MetricAverages,
+  RendimientoPayload,
+  RendimientoPost,
+} from './rendimiento-shared'
+
+export {
+  displayMediaType,
+  formatChicago,
+  formatWatchSeconds,
+  isRendimientoPostId,
+} from './rendimiento-shared'
+
+/** Cap published posts shipped to the admin client (newest first). */
+export const RENDIMIENTO_MAX_POSTS = 200
+/** Cap per-post snapshot history (newest first after filter). */
+export const RENDIMIENTO_MAX_HISTORY_PER_POST = 30
+/** PostgREST `.in` chunk size. */
+export const RENDIMIENTO_IN_CHUNK = 100
+
+const SNAPSHOT_COLS =
+  'id,post_id,account_id,captured_at,status,error_code,error_message,views,reach,likes,comments,saved,shares,total_interactions,avg_watch_time_ms,video_view_total_time_ms'
+
+const CONTENT_LOG_COLS = 'id,topic,category,summary,notes,instagram_url,blog_url'
+
+/**
+ * Candidate `instagram_url` values for a post permalink (www / bare, ± trailing slash).
+ * Prefer {@link permalinkPathNeedle} + ilike for DB loads — exact `.in` misses query/hash variants.
+ */
+export function permalinkUrlCandidates(permalink: string | null | undefined): string[] {
+  const raw = permalink?.trim()
+  if (!raw) return []
+  const out = new Set<string>([raw])
+  const norm = normalizePermalink(raw)
+  if (norm) {
+    try {
+      const u = new URL(norm)
+      const pathNoSlash =
+        u.pathname.length > 1 && u.pathname.endsWith('/') ? u.pathname.slice(0, -1) : u.pathname
+      const pathSlash = pathNoSlash.endsWith('/') ? pathNoSlash : `${pathNoSlash}/`
+      for (const host of ['instagram.com', 'www.instagram.com']) {
+        out.add(`https://${host}${pathNoSlash}`)
+        out.add(`https://${host}${pathSlash}`)
+      }
+    } catch {
+      out.add(norm)
+    }
+  }
+  return [...out]
+}
+
+/**
+ * Instagram path used for bounded content_log `ilike` (e.g. `/reel/ABC`).
+ * Matches DB rows that store raw URLs with query/hash or http schemes.
+ */
+export function permalinkPathNeedle(permalink: string | null | undefined): string | null {
+  const norm = normalizePermalink(permalink)
+  if (!norm) return null
+  try {
+    const path = new URL(norm).pathname
+    if (!path || path === '/') return null
+    const trimmed =
+      path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
+    // Strict shortcode only — rejects `,().` and other PostgREST `.or()` separators.
+    const match = trimmed.match(/^\/(reel|p|tv|stories)\/[A-Za-z0-9_-]+$/)
+    return match ? match[0] : null
+  } catch {
+    return null
+  }
+}
+
+/** Escape `%`, `_`, and `\` for PostgREST/Postgres ILIKE patterns. */
+export function escapeIlikePattern(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')
+}
+
+/**
+ * Lazy-load snapshot history for one post (admin expand row).
+ * Caps at RENDIMIENTO_MAX_HISTORY_PER_POST — avoids PostgREST max_rows truncation
+ * from bulk-loading all snapshots for 200 posts.
+ */
+export async function loadPostInsightHistory(postId: string): Promise<InsightSnapshot[]> {
+  if (!isRendimientoPostId(postId)) return []
+  const db = supabaseAdmin()
+  const { data, error } = await db
+    .from('gaveho_social_post_insights')
+    .select(SNAPSHOT_COLS)
+    .eq('post_id', postId)
+    .order('captured_at', { ascending: false })
+    .limit(RENDIMIENTO_MAX_HISTORY_PER_POST)
+  if (error) {
+    console.error('[rendimiento] post history:', error.message)
+    return []
+  }
+  return (data ?? []) as InsightSnapshot[]
+}
+
+/**
+ * Fetch content_log rows for on-screen permalinks via path `ilike` (bounded).
+ * Catches DB URLs with query/hash / http / www that exact `.in` candidates miss;
+ * {@link matchContentLog} still normalizes both sides in memory.
+ */
+export async function loadContentLogsForPermalinks(
+  permalinks: Array<string | null | undefined>,
+): Promise<ContentLogRow[]> {
+  const needles = new Set<string>()
+  for (const p of permalinks) {
+    const needle = permalinkPathNeedle(p)
+    if (needle) needles.add(needle)
+  }
+  if (!needles.size) return []
+
+  const db = supabaseAdmin()
+  const logs: ContentLogRow[] = []
+  const seen = new Set<string>()
+  // Smaller chunks: each needle becomes an `or` ilike clause (URL length).
+  for (const chunk of chunkIds([...needles], 25)) {
+    const orFilter = chunk
+      .map((path) => `instagram_url.ilike.%${escapeIlikePattern(path)}%`)
+      .join(',')
+    const { data, error } = await db
+      .from('gaveho_content_log')
+      .select(CONTENT_LOG_COLS)
+      .or(orFilter)
+      .not('instagram_url', 'is', null)
+      .limit(RENDIMIENTO_IN_CHUNK)
+    if (error) {
+      console.error('[rendimiento] content_log:', error.message)
+      break
+    }
+    for (const row of (data ?? []) as ContentLogRow[]) {
+      if (seen.has(row.id)) continue
+      seen.add(row.id)
+      logs.push(row)
+    }
+  }
+  return logs
+}
+
+export async function loadRendimientoData(): Promise<RendimientoPayload> {
+  const db = supabaseAdmin()
+  const lookbackIso = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString()
+
+  const [{ data: accounts, error: accErr }, { data: posts, error: postsErr }] = await Promise.all([
+    db
+      .from('gaveho_social_accounts')
+      .select('id,username,label,platform,is_active')
+      .eq('is_active', true)
+      .order('username'),
+    db
+      .from('gaveho_social_posts')
+      .select(
+        'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,status',
+      )
+      .eq('status', 'published')
+      // Include null published_at (sync can capture them); newest non-null first.
+      .or(`published_at.gte.${lookbackIso},published_at.is.null`)
+      .order('published_at', { ascending: false, nullsFirst: false })
+      .limit(RENDIMIENTO_MAX_POSTS),
+  ])
+
+  if (accErr) console.error('[rendimiento] accounts:', accErr.message)
+  if (postsErr) console.error('[rendimiento] posts:', postsErr.message)
+
+  const accountList = accounts ?? []
+  const postList = posts ?? []
+  // Bound to loaded posts only — never an unbounded content_log scan (PostgREST max_rows).
+  const contentLogs = await loadContentLogsForPermalinks(postList.map((p) => p.published_permalink))
+  const accountById = new Map(accountList.map((a) => [a.id, a]))
+
+  const postIds = postList.map((p) => p.id)
+  const latestByPost = new Map<string, InsightSnapshot>()
+
+  if (postIds.length) {
+    // Latest snapshot only on page load; history is lazy-loaded per expanded row.
+    try {
+      for (const chunk of chunkIds(postIds, RENDIMIENTO_IN_CHUNK)) {
+        const { data: latestRows, error: latestErr } = await db
+          .from('gaveho_social_post_insights_latest')
+          .select(SNAPSHOT_COLS)
+          .in('post_id', chunk)
+        if (latestErr) {
+          console.error('[rendimiento] insights latest:', latestErr.message)
+          break
+        }
+        for (const row of (latestRows ?? []) as InsightSnapshot[]) {
+          latestByPost.set(row.post_id, row)
+        }
+      }
+    } catch (err) {
+      console.error('[rendimiento] insights load failed:', err instanceof Error ? err.message : err)
+    }
+  }
+
+  const rendimientoPosts: RendimientoPost[] = postList.map((p) => {
+    const acc = accountById.get(p.account_id)
+    const log = matchContentLog(p.published_permalink, contentLogs)
+    const latest = latestByPost.get(p.id) ?? null
+    return {
+      id: p.id,
+      account_id: p.account_id,
+      account_username: acc?.username ?? null,
+      account_label: acc?.label ?? '—',
+      platform: p.platform,
+      media_type: p.media_type,
+      media_urls: p.media_urls ?? [],
+      cover_url: p.cover_url,
+      caption: p.caption ?? '',
+      published_at: p.published_at,
+      published_permalink: p.published_permalink,
+      category: log?.category ?? null,
+      topic: log?.topic ?? null,
+      summary: log?.summary ?? null,
+      notes: log?.notes ?? null,
+      blog_url: log?.blog_url ?? null,
+      latest,
+      // History lazy-loaded via GET /api/admin/social/insights-history
+      history: [],
+    }
+  })
+
+  const banners: AccountBanner[] = []
+  for (const acc of accountList) {
+    const accountPosts = rendimientoPosts.filter((p) => p.account_id === acc.id)
+    const sample = pickActionableAccountError(
+      accountPosts.map((p) => p.latest).filter((s): s is InsightSnapshot => !!s),
+    )
+    if (!sample?.error_code) continue
+    const username = acc.username ? `@${acc.username}` : acc.label
+    const message = bannerMessageForAccountError(username, sample.error_code)
+    if (!message) continue
+    banners.push({
+      accountId: acc.id,
+      username,
+      message,
+      errorCode: sample.error_code,
+    })
+  }
+
+  const okRows = rendimientoPosts
+    .filter((p) => p.latest?.status === 'ok')
+    .map((p) => ({
+      id: p.id,
+      account: p.account_username ? `@${p.account_username}` : p.account_label,
+      topic: p.topic,
+      permalink: p.published_permalink,
+      categoryKey: p.category ?? '(sin categoría)',
+      accountKey: p.account_username ? `@${p.account_username}` : p.account_label,
+      views: p.latest!.views,
+      reach: p.latest!.reach,
+      likes: p.latest!.likes,
+      comments: p.latest!.comments,
+      saved: p.latest!.saved,
+      shares: p.latest!.shares,
+      total_interactions: p.latest!.total_interactions,
+    }))
+
+  const byCategory = averageMetricsByKey(okRows.map((r) => ({ ...r, key: r.categoryKey })))
+  const byAccount = averageMetricsByKey(okRows.map((r) => ({ ...r, key: r.accountKey })))
+  const top5 = topByViews(okRows, 5).map((r) => ({
+    id: r.id,
+    account: r.account,
+    topic: r.topic,
+    views: r.views,
+    permalink: r.permalink,
+  }))
+
+  const categories = [
+    ...new Set(rendimientoPosts.map((p) => p.category).filter((c): c is string => !!c)),
+  ].sort()
+
+  return {
+    posts: rendimientoPosts,
+    banners,
+    byCategory,
+    byAccount,
+    top5,
+    accounts: accountList.map((a) => ({
+      id: a.id,
+      username: a.username,
+      label: a.label,
+      platform: a.platform,
+    })),
+    categories,
+  }
+}
