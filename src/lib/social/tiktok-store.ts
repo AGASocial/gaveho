@@ -62,7 +62,7 @@ export async function refreshTikTokAccount(accountId: string, force = true): Pro
   const row = await loadTikTokAccount(accountId)
   if (!row.is_active) throw new Error('Social account is disabled.')
   if (!force && isFresh(row)) return current(row)
-  if (!row.refresh_token_encrypted) throw new Error('TikTok account has no refresh token; reconnect it in /admin/social.')
+  if (!row.refresh_token_encrypted) throw new Error('TikTok account has no refresh token; reconnect it in /admin/social/settings.')
 
   const { data: locked, error: lockError } = await db.rpc('gaveho_try_lock_social_token_refresh', { p_account_id: accountId, p_lease_seconds: 30 })
   if (lockError) throw new Error('Could not lock the TikTok token for refresh (is the TikTok migration applied?).')

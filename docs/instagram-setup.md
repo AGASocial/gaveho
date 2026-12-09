@@ -1,6 +1,6 @@
 # Conectar una cuenta de Instagram a GAVEHO
 
-Guía paso a paso para agregar una cuenta nueva al publicador de `gaveho.com/admin/social`.
+Guía paso a paso para agregar una cuenta nueva en `gaveho.com/admin/social/settings`.
 Nunca pegues tokens ni secretos en este repo, en issues o en chats.
 
 ## 1. La cuenta de Instagram debe ser Profesional
@@ -31,7 +31,7 @@ En **Casos de uso → Administrar mensajes y contenido en Instagram → API setu
 
 ## 5. Pegarlo en GAVEHO
 
-1. Abre <https://gaveho.com/admin/social> (sesión de admin).
+1. Abre <https://gaveho.com/admin/social/settings> (sesión de admin).
 2. En **Accounts → Agregar cuenta**, escribe un nombre opcional y pega el token. Si la cuenta no se detecta
    automáticamente (p. ej. tokens de usuario del sistema sin página de Facebook), escribe también el
    **Instagram account ID** (numérico, `1784…`, visible en Meta Business Suite o en la configuración de la API).

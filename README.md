@@ -261,9 +261,10 @@ select id, 'Gabriel Vega', true from auth.users where email = 'YOUR_EMAIL'
 on conflict (user_id) do update set is_active = true;
 ```
 
-## Social publisher (`/admin/social`)
+## Social publisher (`/admin/social`, settings at `/admin/social/settings`)
 
-Multi-account Instagram publishing. Accounts are added by pasting an access token (Meta →
+Multi-account Instagram publishing. Day-to-day compose/posts live at `/admin/social`; accounts and
+Agent API keys are managed at `/admin/social/settings`. Accounts are added by pasting an access token (Meta →
 Instagram API → "Generar tokens de acceso"); both Instagram-login (`graph.instagram.com`, `IG…`)
 and Facebook-login (`graph.facebook.com`, `EA…`) tokens work, and the host is stored per account
 (`api_host`). Tokens are stored
@@ -276,6 +277,6 @@ Cron (`vercel.json`): `/api/internal/social-publisher` every 15 min and
 The token-refresh cron only refreshes Instagram-login tokens with a known expiry; non-expiring
 tokens are skipped.
 
-Env vars: `SOCIAL_TOKEN_ENCRYPTION_KEY`, `CRON_SECRET`, `SOCIAL_AGENT_API_KEY` (deprecated all-accounts agent key; prefer scoped keys from `/admin/social`, see `docs/agent-social-api.md`), `META_GRAPH_API_VERSION` (optional, default `v23.0`).
+Env vars: `SOCIAL_TOKEN_ENCRYPTION_KEY`, `CRON_SECRET`, `SOCIAL_AGENT_API_KEY` (deprecated all-accounts agent key; prefer scoped keys from `/admin/social/settings`, see `docs/agent-social-api.md`), `META_GRAPH_API_VERSION` (optional, default `v23.0`).
 
 Tests: `npm test` (node:test via tsx).

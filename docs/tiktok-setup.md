@@ -20,8 +20,9 @@ their own or together with Instagram (one upload, one post row per account).
    (the server streams the video to TikTok in 10 MB chunks) — slower, but it works.
 7. While the app is in sandbox, add the TikTok account(s) as **target users**.
 8. **Audit**: unaudited apps can only post `SELF_ONLY` (private) videos and have a low daily creator cap. Submit the
-   app for audit (Content Posting API → *Apply for audit*) with a screen recording of /admin/social: connecting the
-   account, the privacy selector (populated from `creator_info`), the interaction toggles and the publish confirmation.
+   app for audit (Content Posting API → *Apply for audit*) with a screen recording of /admin/social/settings (connect)
+   and /admin/social (compose): connecting the account, the privacy selector (populated from `creator_info`), the
+   interaction toggles and the publish confirmation.
    After approval set `TIKTOK_DEFAULT_PRIVACY_LEVEL` or choose the privacy per post.
 
 ## 2. Environment variables (Vercel, team agasocial)

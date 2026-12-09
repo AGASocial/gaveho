@@ -239,7 +239,10 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
               className="border border-yellow-700/50 bg-yellow-950/30 text-yellow-200 text-sm px-3 py-2 rounded-lg"
               role="status"
             >
-              {b.message}
+              {b.message}{' '}
+              <a href="/admin/social/settings" className="underline hover:no-underline">
+                Ir a Configuración
+              </a>
             </div>
           ))}
         </div>
