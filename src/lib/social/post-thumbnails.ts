@@ -12,6 +12,28 @@ export const MAX_THUMBNAIL_BACKFILL_PER_ACCOUNT = 40
 /** Storage object prefix — must NOT be under agent/ (orphan cleanup deletes agent/). */
 export const THUMBNAIL_STORAGE_PREFIX = 'thumbnails/'
 
+/**
+ * Persisted when Graph returns no thumbnail_url so backfill does not retry forever.
+ * Not a real media URL — UI must treat as absent (see isThumbnailUnavailableMarker).
+ */
+export const THUMBNAIL_UNAVAILABLE_MARKER = 'skipped:graph_unavailable'
+
+/** Meta CDN host suffixes allowed for Graph thumbnail_url downloads (https only). */
+const META_THUMBNAIL_HOST_SUFFIXES = ['.cdninstagram.com', '.fbcdn.net'] as const
+const META_THUMBNAIL_HOST_EXACT = new Set(['cdninstagram.com', 'fbcdn.net'])
+
+/** JPEG UUID post ids only (blocks path traversal via postId). */
+const POST_ID_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+const ALLOWED_THUMBNAIL_CONTENT_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+])
+
 const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v)(?:$|[?#])/i
 
 /** True when the URL path looks like a video file (never safe for <img src>). */
@@ -27,11 +49,40 @@ export function isVideoMediaUrl(url: string | null | undefined): boolean {
   }
 }
 
-/** True for image/* content types (parameter-stripped, lowercased). */
+/** True for Meta Graph thumbnail content types we will re-encode (no SVG). */
 export function isAcceptableThumbnailContentType(contentType: string | null | undefined): boolean {
   if (!contentType) return false
   const ct = contentType.split(';')[0].trim().toLowerCase()
-  return ct.startsWith('image/')
+  return ALLOWED_THUMBNAIL_CONTENT_TYPES.has(ct)
+}
+
+/** True when thumbnail_url is a terminal skip marker (not a downloadable/displayable URL). */
+export function isThumbnailUnavailableMarker(url: string | null | undefined): boolean {
+  return typeof url === 'string' && url.startsWith('skipped:')
+}
+
+/**
+ * Hostname allowlist for Instagram Graph thumbnail CDN hosts.
+ * Accepts apex and any subdomain of cdninstagram.com / fbcdn.net.
+ */
+export function isAllowedMetaThumbnailHost(hostname: string | null | undefined): boolean {
+  if (!hostname || typeof hostname !== 'string') return false
+  const h = hostname.trim().toLowerCase().replace(/\.$/, '')
+  if (!h || h.includes(':')) return false // reject host:port / IPv6 literals here
+  if (META_THUMBNAIL_HOST_EXACT.has(h)) return true
+  return META_THUMBNAIL_HOST_SUFFIXES.some((suffix) => h.endsWith(suffix) && h.length > suffix.length)
+}
+
+/** https Meta CDN URL suitable for safeDownload of a reel thumbnail. */
+export function isAllowedMetaThumbnailUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false
+  try {
+    const u = new URL(rawUrl.trim())
+    if (u.protocol !== 'https:' || u.username || u.password) return false
+    return isAllowedMetaThumbnailHost(u.hostname)
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -40,7 +91,7 @@ export function isAcceptableThumbnailContentType(contentType: string | null | un
  */
 export function thumbnailStoragePath(postId: string): string {
   const id = postId.trim().toLowerCase()
-  if (!id) throw new Error('post id required')
+  if (!POST_ID_UUID_RE.test(id)) throw new Error('post id must be a UUID')
   return `${THUMBNAIL_STORAGE_PREFIX}${id}.jpg`
 }
 
@@ -86,12 +137,17 @@ function firstVideoUrl(urls: string[]): string | null {
  * Reels → cover_url, else stored thumbnail_url, else video first-frame fallback.
  * Never returns a .mp4/.mov URL as kind=image.
  */
+function isDisplayableImageCandidate(url: string | null | undefined): boolean {
+  if (!url || isThumbnailUnavailableMarker(url) || isVideoMediaUrl(url)) return false
+  return true
+}
+
 export function selectRendimientoThumb(p: RendimientoThumbInput): RendimientoThumbChoice {
   const videoUrl = firstVideoUrl(p.media_urls ?? [])
   if (p.media_type === 'reel') {
     for (const candidate of [p.cover_url, p.thumbnail_url]) {
-      if (candidate && !isVideoMediaUrl(candidate)) {
-        return { kind: 'image', url: candidate, videoUrl }
+      if (isDisplayableImageCandidate(candidate)) {
+        return { kind: 'image', url: candidate!, videoUrl }
       }
     }
     if (videoUrl) return { kind: 'video', url: videoUrl, videoUrl }
@@ -124,6 +180,7 @@ export function selectPostsForThumbnailBackfill(
       p.platform === 'instagram' &&
       p.media_type === 'reel' &&
       !!p.published_media_id &&
+      // Any non-null value (stored URL or skip marker) means do not re-fetch.
       !p.thumbnail_url,
   )
   eligible.sort((a, b) => {

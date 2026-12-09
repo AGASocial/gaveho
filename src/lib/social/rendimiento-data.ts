@@ -2,6 +2,7 @@
  * Server-only data loading for the admin Rendimiento view.
  * Reads via service-role client (RLS has no policies on gaveho_* tables).
  */
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { supabaseAdmin } from '@/lib/supabase'
 import {
   LOOKBACK_DAYS,
@@ -163,33 +164,62 @@ export async function loadContentLogsForPermalinks(
   return logs
 }
 
+const RENDIMIENTO_POST_COLS_WITH_THUMB =
+  'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,status'
+const RENDIMIENTO_POST_COLS_NO_THUMB =
+  'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,status'
+
 export async function loadRendimientoData(): Promise<RendimientoPayload> {
   const db = supabaseAdmin()
   const lookbackIso = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString()
 
-  const [{ data: accounts, error: accErr }, { data: posts, error: postsErr }] = await Promise.all([
+  const postsQuery = (cols: string) =>
+    db
+      .from('gaveho_social_posts')
+      .select(cols)
+      .eq('status', 'published')
+      // Include null published_at (sync can capture them); newest non-null first.
+      .or(`published_at.gte.${lookbackIso},published_at.is.null`)
+      .order('published_at', { ascending: false, nullsFirst: false })
+      .limit(RENDIMIENTO_MAX_POSTS)
+
+  const [{ data: accounts, error: accErr }, postsPrimary] = await Promise.all([
     db
       .from('gaveho_social_accounts')
       .select('id,username,label,platform,is_active')
       .eq('is_active', true)
       .order('username'),
-    db
-      .from('gaveho_social_posts')
-      .select(
-        'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,status',
-      )
-      .eq('status', 'published')
-      // Include null published_at (sync can capture them); newest non-null first.
-      .or(`published_at.gte.${lookbackIso},published_at.is.null`)
-      .order('published_at', { ascending: false, nullsFirst: false })
-      .limit(RENDIMIENTO_MAX_POSTS),
+    postsQuery(RENDIMIENTO_POST_COLS_WITH_THUMB),
   ])
+
+  let posts = postsPrimary.data
+  let postsErr = postsPrimary.error
+  // Additive column race: retry without thumbnail_url so the dashboard does not go blank.
+  if (postsErr && isUndefinedColumnError(postsErr)) {
+    console.warn('[rendimiento] thumbnail_url column missing; loading posts without it')
+    const retry = await postsQuery(RENDIMIENTO_POST_COLS_NO_THUMB)
+    posts = retry.data
+    postsErr = retry.error
+  }
 
   if (accErr) console.error('[rendimiento] accounts:', accErr.message)
   if (postsErr) console.error('[rendimiento] posts:', postsErr.message)
 
+  type RendimientoPostRow = {
+    id: string
+    account_id: string
+    platform: string
+    media_type: string
+    media_urls: string[] | null
+    cover_url: string | null
+    thumbnail_url?: string | null
+    caption: string | null
+    published_at: string | null
+    published_permalink: string | null
+    status: string
+  }
   const accountList = accounts ?? []
-  const postList = posts ?? []
+  const postList = (posts ?? []) as unknown as RendimientoPostRow[]
   // Bound to loaded posts only — never an unbounded content_log scan (PostgREST max_rows).
   const contentLogs = await loadContentLogsForPermalinks(postList.map((p) => p.published_permalink))
   const accountById = new Map(accountList.map((a) => [a.id, a]))

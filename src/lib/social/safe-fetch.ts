@@ -73,6 +73,11 @@ export type SafeDownloadOptions = {
   label: string
   /** Called with the lowercased media type (no parameters); return false to reject. */
   acceptContentType: (contentType: string) => boolean
+  /**
+   * Optional host allowlist checked on the initial URL and every redirect hop
+   * (after https / public-IP checks). Use for Meta CDN-only downloads.
+   */
+  acceptHostname?: (hostname: string) => boolean
   maxRedirects?: number
 }
 
@@ -81,6 +86,7 @@ export async function safeDownload(rawUrl: string, opts: SafeDownloadOptions): P
   const { maxBytes, timeoutMs, label } = opts
   const tooBig = `${label} must be under ${Math.round(maxBytes / 1024 / 1024)} MB.`
   const notPublic = `${label} URLs must be public https URLs.`
+  const hostDenied = `${label} URL host is not allowed.`
   let url: URL
   try {
     url = new URL(rawUrl)
@@ -90,6 +96,7 @@ export async function safeDownload(rawUrl: string, opts: SafeDownloadOptions): P
   const signal = AbortSignal.timeout(timeoutMs)
   for (let hop = 0; ; hop++) {
     if (url.protocol !== 'https:' || url.username || url.password || blockedHostname(url.hostname)) throw new SafeFetchError(notPublic)
+    if (opts.acceptHostname && !opts.acceptHostname(url.hostname)) throw new SafeFetchError(hostDenied)
     let res: IncomingMessage
     try {
       res = await get(url, signal)
@@ -102,6 +109,7 @@ export async function safeDownload(rawUrl: string, opts: SafeDownloadOptions): P
     if (status >= 300 && status < 400 && res.headers.location) {
       res.resume()
       if (hop >= (opts.maxRedirects ?? 3)) throw new SafeFetchError(`Too many redirects for the ${label.toLowerCase()} URL.`)
+      // Re-validate the next hop (https / public / acceptHostname) at the top of the loop.
       url = new URL(res.headers.location, url)
       continue
     }

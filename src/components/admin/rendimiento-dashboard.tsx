@@ -1,6 +1,6 @@
 'use client'
 
-import { Fragment, useMemo, useRef, useState, useTransition, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from 'react'
 import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -80,9 +80,13 @@ function ThumbPlaceholder() {
   )
 }
 
+/** Fall through to placeholder when iOS/Safari never paints a video frame. */
+const VIDEO_FRAME_TIMEOUT_MS = 2000
+
 /**
  * Miniatura cell: never puts .mp4/.mov into <img>.
- * Image → onError → video first frame → neutral placeholder (never broken-image icon).
+ * Prefer stored thumbnail_url; video path uses preload=auto and times out to placeholder
+ * if no frame arrives (iOS metadata/#t often stays blank without firing onError).
  */
 function RendimientoThumb({
   post,
@@ -101,6 +105,24 @@ function RendimientoThumb({
     if (videoUrl) return 'video'
     return 'empty'
   })
+  const frameOkRef = useRef(false)
+
+  useEffect(() => {
+    if (phase !== 'video') return
+    frameOkRef.current = false
+    const timer = window.setTimeout(() => {
+      if (!frameOkRef.current) setPhase('empty')
+    }, VIDEO_FRAME_TIMEOUT_MS)
+    return () => window.clearTimeout(timer)
+  }, [phase, videoUrl])
+
+  const noteVideoFrame = (el: HTMLVideoElement) => {
+    if (el.videoWidth > 0) {
+      frameOkRef.current = true
+      return
+    }
+    setPhase('empty')
+  }
 
   if (phase === 'image' && imageUrl) {
     return (
@@ -116,12 +138,14 @@ function RendimientoThumb({
   if (phase === 'video' && videoUrl) {
     return (
       <video
-        src={`${videoUrl}#t=0.1`}
+        src={videoUrl}
         muted
         playsInline
-        preload="metadata"
+        preload="auto"
         className="size-10 object-cover rounded bg-muted/40"
         onError={() => setPhase('empty')}
+        onLoadedData={(e) => noteVideoFrame(e.currentTarget)}
+        onSeeked={(e) => noteVideoFrame(e.currentTarget)}
         onLoadedMetadata={(e) => {
           const el = e.currentTarget
           try {
@@ -129,6 +153,8 @@ function RendimientoThumb({
           } catch {
             /* ignore seek failures */
           }
+          // Some engines expose dimensions at metadata; others wait for loadeddata.
+          if (el.videoWidth > 0) frameOkRef.current = true
         }}
       />
     )

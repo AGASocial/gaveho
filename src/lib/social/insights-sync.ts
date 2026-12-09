@@ -31,10 +31,54 @@ import {
 import { storeReelThumbnailFromUrl } from './media'
 import {
   MAX_THUMBNAIL_BACKFILL_PER_ACCOUNT,
+  THUMBNAIL_UNAVAILABLE_MARKER,
   selectPostsForThumbnailBackfill,
   type ThumbnailBackfillPost,
 } from './post-thumbnails'
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { supabaseAdmin } from '@/lib/supabase'
+
+/** Post columns including thumbnail_url (migration may not be applied yet). */
+export const SYNC_POST_COLS_WITH_THUMB =
+  'id,account_id,platform,media_type,published_media_id,published_at,published_permalink,thumbnail_url'
+/** Fallback select when thumbnail_url column is missing. */
+export const SYNC_POST_COLS_NO_THUMB =
+  'id,account_id,platform,media_type,published_media_id,published_at,published_permalink'
+
+/**
+ * Merge lookback / uncaptured / missing-thumbs rows by id.
+ * Prefer a non-null thumbnail_url so the uncaptured RPC (no thumb field) cannot
+ * clobber a lookback row that already has a stored thumb.
+ */
+export function mergePublishedPostRows(
+  rows: Array<Partial<SyncPost> & Pick<SyncPost, 'id'>>,
+): SyncPost[] {
+  const byId = new Map<string, SyncPost>()
+  for (const row of rows) {
+    const next: SyncPost = {
+      id: row.id,
+      account_id: row.account_id ?? '',
+      platform: row.platform ?? 'instagram',
+      media_type: row.media_type ?? 'reel',
+      published_media_id: row.published_media_id ?? null,
+      published_at: row.published_at ?? null,
+      published_permalink: row.published_permalink ?? null,
+      thumbnail_url: row.thumbnail_url ?? null,
+    }
+    const prev = byId.get(row.id)
+    if (!prev) {
+      byId.set(row.id, next)
+      continue
+    }
+    byId.set(row.id, {
+      ...prev,
+      ...next,
+      // Keep whichever side already has a durable thumb / skip marker.
+      thumbnail_url: next.thumbnail_url ?? prev.thumbnail_url ?? null,
+    })
+  }
+  return [...byId.values()]
+}
 
 export { isMetaMediaNotFoundMessage }
 
@@ -477,6 +521,11 @@ export type InsightsSyncDeps = {
    */
   storePostThumbnail?: (postId: string, sourceUrl: string) => Promise<string>
   /**
+   * Persist a terminal skip when Graph returns no thumbnail_url (avoid infinite retries).
+   * Optional; failures are soft.
+   */
+  markThumbnailSkipped?: (postId: string) => Promise<void>
+  /**
    * Extend the sync lease (between accounts and mid-batches).
    * Must throw (or reject) when renew fails so the run can stop cleanly.
    */
@@ -558,10 +607,11 @@ async function backfillReelThumbnails(
     concurrency: number
     maxThumbnails: number
     deadlineAt: Date
+    renewEveryBatches: number
     /** When true, skip Meta entirely (account already hit a fatal insights error). */
     skipMeta: boolean
   },
-): Promise<{ fatalCode?: InsightsErrorCode; stoppedEarly?: 'time_budget' }> {
+): Promise<{ fatalCode?: InsightsErrorCode; stoppedEarly?: 'time_budget' | 'lease_lost' }> {
   if (opts.skipMeta || !deps.fetchMediaThumbnailUrl || !deps.storePostThumbnail) {
     return {}
   }
@@ -573,7 +623,8 @@ async function backfillReelThumbnails(
 
   let stop = false
   let fatalCode: InsightsErrorCode | undefined
-  let stoppedEarly: 'time_budget' | undefined
+  let stoppedEarly: 'time_budget' | 'lease_lost' | undefined
+  let batchesCompleted = 0
 
   for (let i = 0; i < selected.length && !stop; i += opts.concurrency) {
     const clock = deps.now?.() ?? new Date()
@@ -588,7 +639,19 @@ async function backfillReelThumbnails(
         const mediaId = post.published_media_id
         if (!mediaId) return
         const remoteUrl = await deps.fetchMediaThumbnailUrl!(account, token, mediaId)
-        if (!remoteUrl) return
+        if (!remoteUrl) {
+          // Graph permanently/currently has no thumb — mark so we do not retry every run.
+          try {
+            await deps.markThumbnailSkipped?.(post.id)
+          } catch (markErr) {
+            console.error(
+              '[insights-sync] thumbnail skip marker failed:',
+              post.id,
+              markErr instanceof Error ? markErr.message : markErr,
+            )
+          }
+          return
+        }
         await deps.storePostThumbnail!(post.id, remoteUrl)
       } catch (err) {
         const classified = classifyInsightsError(err)
@@ -605,6 +668,21 @@ async function backfillReelThumbnails(
         )
       }
     })
+    batchesCompleted++
+    if (stop) break
+    // Same cadence as insights batches so long CDN downloads keep the lease alive.
+    if (
+      deps.renewLease &&
+      batchesCompleted % opts.renewEveryBatches === 0 &&
+      i + opts.concurrency < selected.length
+    ) {
+      try {
+        await deps.renewLease()
+      } catch {
+        stoppedEarly = 'lease_lost'
+        break
+      }
+    }
   }
 
   return {
@@ -748,6 +826,7 @@ async function syncInstagramAccount(
       concurrency: opts.concurrency,
       maxThumbnails: opts.maxThumbnails,
       deadlineAt: opts.deadlineAt,
+      renewEveryBatches: opts.renewEveryBatches,
       skipMeta: !!fatalCode,
     })
     if (thumbResult.fatalCode && !fatalCode) fatalCode = thumbResult.fatalCode
@@ -923,17 +1002,11 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
     },
     async listPublishedPosts(accountId) {
       const lookbackIso = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString()
-      const cols =
-        'id,account_id,platform,media_type,published_media_id,published_at,published_permalink,thumbnail_url'
       const db = supabaseAdmin()
       // Lookback refresh + RPC anti-join so never-captured older posts stay reachable
       // even after the newest N already have snapshots (PostgREST-safe, capped).
       // Plus reels missing thumbnail_url (may already have insights outside lookback).
-      const [
-        { data: lookback, error: lookbackErr },
-        { data: uncaptured, error: uncapturedErr },
-        { data: missingThumbs, error: missingThumbsErr },
-      ] = await Promise.all([
+      const lookbackQuery = (cols: string) =>
         db
           .from('gaveho_social_posts')
           .select(cols)
@@ -941,11 +1014,8 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
           .eq('status', 'published')
           .or(`published_at.gte.${lookbackIso},published_at.is.null`)
           .order('published_at', { ascending: false, nullsFirst: false })
-          .limit(MAX_POSTS_PER_ACCOUNT * 2),
-        db.rpc('gaveho_list_uncaptured_published_posts', {
-          p_account_id: accountId,
-          p_limit: MAX_POSTS_PER_ACCOUNT * 4,
-        }),
+          .limit(MAX_POSTS_PER_ACCOUNT * 2)
+      const missingThumbsQuery = (cols: string) =>
         db
           .from('gaveho_social_posts')
           .select(cols)
@@ -956,24 +1026,55 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
           .is('thumbnail_url', null)
           .not('published_media_id', 'is', null)
           .order('published_at', { ascending: false, nullsFirst: false })
-          .limit(MAX_THUMBNAIL_BACKFILL_PER_ACCOUNT * 2),
+          .limit(MAX_THUMBNAIL_BACKFILL_PER_ACCOUNT * 2)
+
+      let lookback: unknown[] | null = null
+      let uncaptured: unknown[] | null = null
+      let missingThumbs: unknown[] | null = null
+
+      {
+        const [
+          { data: lb, error: lookbackErr },
+          { data: uc, error: uncapturedErr },
+          { data: mt, error: missingThumbsErr },
+        ] = await Promise.all([
+          lookbackQuery(SYNC_POST_COLS_WITH_THUMB),
+          db.rpc('gaveho_list_uncaptured_published_posts', {
+            p_account_id: accountId,
+            p_limit: MAX_POSTS_PER_ACCOUNT * 4,
+          }),
+          missingThumbsQuery(SYNC_POST_COLS_WITH_THUMB),
+        ])
+
+        // Additive column not migrated yet: soft-degrade (skip thumb query; posts still sync).
+        if (
+          (lookbackErr && isUndefinedColumnError(lookbackErr)) ||
+          (missingThumbsErr && isUndefinedColumnError(missingThumbsErr))
+        ) {
+          console.warn(
+            '[insights-sync] thumbnail_url column missing; continuing without thumbnail backfill select',
+          )
+          const retry = await lookbackQuery(SYNC_POST_COLS_NO_THUMB)
+          if (retry.error) throw new Error('Could not load published posts.')
+          lookback = retry.data ?? []
+          if (uncapturedErr) throw new Error('Could not load published posts.')
+          uncaptured = (uc as unknown[] | null) ?? []
+          missingThumbs = []
+        } else {
+          if (lookbackErr || uncapturedErr || missingThumbsErr) {
+            throw new Error('Could not load published posts.')
+          }
+          lookback = lb ?? []
+          uncaptured = (uc as unknown[] | null) ?? []
+          missingThumbs = mt ?? []
+        }
+      }
+
+      return mergePublishedPostRows([
+        ...((lookback ?? []) as Array<Partial<SyncPost> & Pick<SyncPost, 'id'>>),
+        ...((uncaptured ?? []) as Array<Partial<SyncPost> & Pick<SyncPost, 'id'>>),
+        ...((missingThumbs ?? []) as Array<Partial<SyncPost> & Pick<SyncPost, 'id'>>),
       ])
-      if (lookbackErr || uncapturedErr || missingThumbsErr) {
-        throw new Error('Could not load published posts.')
-      }
-      const byId = new Map<string, SyncPost>()
-      const normalize = (row: SyncPost & { thumbnail_url?: string | null }): SyncPost => ({
-        ...row,
-        thumbnail_url: row.thumbnail_url ?? null,
-      })
-      for (const row of [
-        ...(lookback ?? []),
-        ...((uncaptured as SyncPost[] | null) ?? []),
-        ...(missingThumbs ?? []),
-      ]) {
-        byId.set(row.id, normalize(row as SyncPost))
-      }
-      return [...byId.values()]
     },
     async listPostIdsWithSnapshots(postIds) {
       if (!postIds.length) return { captured: new Set(), terminal: new Set() }
@@ -1042,10 +1143,28 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
         .update({ thumbnail_url: mediaUrl })
         .eq('id', postId)
       if (error) {
+        if (isUndefinedColumnError(error)) {
+          console.warn('[insights-sync] thumbnail_url column missing; skipping persist')
+          return mediaUrl
+        }
         console.error('[insights-sync] thumbnail_url update failed:', error.message)
         throw new Error('Could not save thumbnail URL.')
       }
       return mediaUrl
+    },
+    async markThumbnailSkipped(postId) {
+      const { error } = await supabaseAdmin()
+        .from('gaveho_social_posts')
+        .update({ thumbnail_url: THUMBNAIL_UNAVAILABLE_MARKER })
+        .eq('id', postId)
+      if (error) {
+        if (isUndefinedColumnError(error)) {
+          console.warn('[insights-sync] thumbnail_url column missing; skip marker not saved')
+          return
+        }
+        console.error('[insights-sync] thumbnail skip marker failed:', error.message)
+        throw new Error('Could not mark thumbnail skipped.')
+      }
     },
     decrypt: decryptToken,
   }

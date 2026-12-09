@@ -4,6 +4,8 @@ import { supabaseAdmin } from '@/lib/supabase'
 import { uploadTooOld } from './agent-uploads'
 import {
   isAcceptableThumbnailContentType,
+  isAllowedMetaThumbnailHost,
+  isAllowedMetaThumbnailUrl,
   MAX_THUMBNAIL_BYTES,
   thumbnailStoragePath,
 } from './post-thumbnails'
@@ -34,15 +36,22 @@ export async function storeJpeg(bytes: Buffer) {
 
 /**
  * Download an Instagram Graph thumbnail_url into gaveho-social/thumbnails/<post_id>.jpg.
- * Validates image/* + size; re-encodes to JPEG (bucket allows image/jpeg only).
+ * Meta CDN host allowlist (incl. redirects) + jpeg/png/webp/gif only; re-encodes to JPEG.
  * Path is outside agent/ so social-agent-cleanup cannot delete it.
  */
 export async function storeReelThumbnailFromUrl(postId: string, sourceUrl: string) {
+  // Validate path id before any network I/O (blocks traversal / non-UUID ids).
+  const mediaPath = thumbnailStoragePath(postId)
+  if (!isAllowedMetaThumbnailUrl(sourceUrl)) {
+    throw new Error('Thumbnail URL host is not an allowed Meta CDN.')
+  }
   const downloaded = await safeDownload(sourceUrl, {
     maxBytes: MAX_THUMBNAIL_BYTES,
     timeoutMs: 15_000,
     label: 'Thumbnail',
     acceptContentType: isAcceptableThumbnailContentType,
+    // Re-checked on every redirect hop inside safeDownload.
+    acceptHostname: isAllowedMetaThumbnailHost,
   })
   if (!isAcceptableThumbnailContentType(downloaded.contentType)) {
     throw new Error('Thumbnail URL returned an unsupported content type.')
@@ -58,7 +67,6 @@ export async function storeReelThumbnailFromUrl(postId: string, sourceUrl: strin
     throw new Error('Could not read the thumbnail image.')
   }
   if (jpeg.length > MAX_THUMBNAIL_BYTES) throw new Error('Thumbnail is still too large after optimizing.')
-  const mediaPath = thumbnailStoragePath(postId)
   const db = supabaseAdmin()
   const { error } = await db.storage.from(SOCIAL_BUCKET).upload(mediaPath, jpeg, {
     contentType: 'image/jpeg',
