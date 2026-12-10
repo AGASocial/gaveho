@@ -1,5 +1,6 @@
 import { supabaseAdmin } from '@/lib/supabase'
 import { type ClaimedPost, publishClaimedPost } from './store'
+import { defaultTikTokMode } from './tiktok'
 import type { CreatePostInput } from './validation'
 
 export const POST_LIST_COLUMNS =
@@ -40,7 +41,8 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
       thumb_offset: input.thumbOffset,
       share_to_feed: input.shareToFeed,
       // Only TikTok rows touch tiktok_options, so Instagram keeps working before the TikTok migration is applied.
-      ...(tiktok ? { tiktok_options: input.tiktok ?? {} } : {}),
+      // The delivery mode is resolved now (default: draft / inbox) so a scheduled post keeps it even if the default changes.
+      ...(tiktok ? { tiktok_options: { ...(input.tiktok ?? {}), mode: input.tiktok?.mode ?? defaultTikTokMode() } } : {}),
       status,
       scheduled_at: queued ? new Date().toISOString() : input.scheduledAt,
       created_by: createdBy,
@@ -102,11 +104,16 @@ export function multiStatus(codes: number[]) {
 
 export async function listSocialPosts(filter: { status?: string; accountId?: string; accountIds?: string[]; limit?: number } = {}) {
   if (filter.accountIds && filter.accountIds.length === 0) return []
-  let q = supabaseAdmin().from('gaveho_social_posts').select(POST_LIST_COLUMNS).order('created_at', { ascending: false }).limit(filter.limit ?? 50)
-  if (filter.status) q = q.eq('status', filter.status)
-  if (filter.accountId) q = q.eq('account_id', filter.accountId)
-  if (filter.accountIds) q = q.in('account_id', filter.accountIds)
-  const { data, error } = await q
+  const run = (columns: string) => {
+    let q = supabaseAdmin().from('gaveho_social_posts').select(columns).order('created_at', { ascending: false }).limit(filter.limit ?? 50)
+    if (filter.status) q = q.eq('status', filter.status)
+    if (filter.accountId) q = q.eq('account_id', filter.accountId)
+    if (filter.accountIds) q = q.in('account_id', filter.accountIds)
+    return q
+  }
+  // tiktok_options exists once the TikTok migration is applied; fall back so Instagram listing never breaks without it.
+  let { data, error } = await run(`${POST_LIST_COLUMNS},tiktok_options`)
+  if (error) ({ data, error } = await run(POST_LIST_COLUMNS))
   if (error) throw new PostError(500, 'Could not load posts.')
-  return data
+  return data as unknown as Record<string, unknown>[] | null
 }

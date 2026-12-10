@@ -6,6 +6,7 @@ import { checkAgentMediaPath, conflictingMediaSources, isOwnAgentUploadUrl, medi
 import { type ImageInput, ingestImage, ingestUploadedImage, ingestUploadedVideo, ingestVideo, removeAgentOriginals, type VideoInput } from '@/lib/social/media'
 import { type AccountOutcome, createSocialPosts, listSocialPosts, multiStatus, outcomeStatus, PostError } from '@/lib/social/posts'
 import { socialMediaPrefix } from '@/lib/social/store'
+import { tiktokAgentFields, type TikTokOptions } from '@/lib/social/tiktok'
 import { MAX_MEDIA, parseCreatePost } from '@/lib/social/validation'
 
 // Reel videos (≤ 300 MB) are downloaded and stored before the inline publish attempt.
@@ -32,7 +33,12 @@ export async function GET(request: Request) {
   }
   const limit = Math.min(Math.max(Number(params.get('limit')) || 20, 1), 100)
   try {
-    return NextResponse.json({ posts: await listSocialPosts({ status, accountId, accountIds: scope.accountIds ?? undefined, limit }) }, { headers: noStoreHeaders })
+    const rows = (await listSocialPosts({ status, accountId, accountIds: scope.accountIds ?? undefined, limit })) ?? []
+    // TikTok rows: expose the delivery mode (draft → inbox / direct) instead of the raw options.
+    const posts = rows.map(({ tiktok_options, ...post }) =>
+      post.platform === 'tiktok' ? { ...post, ...tiktokAgentFields(tiktok_options as TikTokOptions | null, String(post.status)) } : post
+    )
+    return NextResponse.json({ posts }, { headers: noStoreHeaders })
   } catch (e) {
     return err(e instanceof PostError ? e.status : 500, 'Could not load posts.')
   }
@@ -44,7 +50,8 @@ export async function GET(request: Request) {
 //        video | video_url: url | {data, contentType} | {media_path}, or media_path,
 //        cover? | cover_url? | cover_media_path?, thumb_offset?, share_to_feed?  (type 'reel'),
 //        also_accounts?: [username | id]   — same video also posted to these accounts (e.g. TikTok),
-//        tiktok?: { privacy_level, disable_comment, disable_duet, disable_stitch, is_aigc, brand_content_toggle, brand_organic_toggle } }
+//        tiktok?: { mode: 'draft' (default; upload to the TikTok inbox) | 'direct', privacy_level, disable_comment, disable_duet,
+//                   disable_stitch, is_aigc, brand_content_toggle, brand_organic_toggle }  (post_info fields only apply to 'direct') }
 // TikTok accounts only take videos; `type` defaults to 'reel' when `account` is a TikTok account.
 // media_path comes from POST /api/agent/social/uploads and must be under agent/<this account id>/.
 export async function POST(request: Request) {
@@ -183,6 +190,7 @@ export async function POST(request: Request) {
         platform: post.platform,
         type: post.media_type,
         status: result?.status ?? post.status,
+        ...(post.platform === 'tiktok' ? tiktokAgentFields(post.tiktok_options, result?.status ?? post.status) : {}),
         scheduled_at: post.scheduled_at,
         media_urls: post.media_urls,
         ...(reel ? { cover_url: post.cover_url, thumb_offset: post.thumb_offset, share_to_feed: post.share_to_feed } : {}),

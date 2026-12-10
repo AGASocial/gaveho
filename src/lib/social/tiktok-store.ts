@@ -5,6 +5,7 @@ import {
   initVideoPost,
   queryCreatorInfo,
   refreshTikTokToken,
+  resolveTikTokMode,
   type TikTokOptions,
   type TikTokTokens,
   tiktokPermalink,
@@ -115,8 +116,9 @@ export type TikTokClaimedPost = {
 const PUBLISH_TTL_MS = 23 * 60 * 60 * 1000
 
 /**
- * Direct Post for a claimed ('publishing') TikTok post. Stores the publish_id in container_id so the
- * publisher cron can resume polling. Throws on failure (the caller marks the post failed).
+ * Publishes a claimed ('publishing') TikTok post: Direct Post, or an inbox upload when its mode is 'draft'.
+ * Stores the publish_id in container_id (and the resolved mode in tiktok_options) so the publisher cron can
+ * resume polling with the same mode. Throws on failure (the caller marks the post failed).
  */
 export async function publishTikTokPost(post: TikTokClaimedPost, waitMs: number) {
   const db = supabaseAdmin()
@@ -125,21 +127,33 @@ export async function publishTikTokPost(post: TikTokClaimedPost, waitMs: number)
   if (publishId && post.container_created_at && Date.now() - new Date(post.container_created_at).getTime() > PUBLISH_TTL_MS) {
     throw new Error('TikTok did not finish processing the video within 23 h. Retry to upload again.')
   }
+  const mode = resolveTikTokMode(post.tiktok_options, publishId)
   if (!publishId) {
-    const creator = await queryCreatorInfo(token)
-    const postInfo = buildPostInfo({ caption: post.caption, options: post.tiktok_options ?? null, creator, coverTimestampMs: post.thumb_offset })
-    const init = await initVideoPost({ token, videoUrl: post.media_urls[0], postInfo })
+    // Draft (inbox) uploads carry no post_info: privacy, interactions and the caption are set by the creator in the app,
+    // and creator_info (privacy options, max duration) only constrains Direct Post.
+    let postInfo: object | undefined
+    if (mode === 'direct') {
+      const creator = await queryCreatorInfo(token)
+      postInfo = buildPostInfo({ caption: post.caption, options: post.tiktok_options ?? null, creator, coverTimestampMs: post.thumb_offset })
+    }
+    const init = await initVideoPost({ token, videoUrl: post.media_urls[0], mode, postInfo })
     publishId = init.publishId
     const { error } = await db
       .from('gaveho_social_posts')
-      .update({ container_id: publishId, container_created_at: new Date().toISOString() })
+      .update({ container_id: publishId, container_created_at: new Date().toISOString(), tiktok_options: { ...(post.tiktok_options ?? {}), mode } })
       .eq('id', post.id)
       .eq('status', 'publishing')
     if (error) throw error
   }
-  const result = await waitForTikTokPublish(token, publishId, waitMs)
-  if (result.state === 'in_progress') return { state: 'in_progress' as const, publishId }
+  const result = await waitForTikTokPublish(token, publishId, waitMs, undefined, mode)
+  if (result.state === 'in_progress') return { state: 'in_progress' as const, publishId, mode }
   const postId = result.postIds[0] ?? null
-  // Private (SELF_ONLY) posts never get a public post id; keep the publish_id as the media id.
-  return { state: 'complete' as const, mediaId: postId ?? publishId, permalink: postId ? tiktokPermalink(username, postId) : null }
+  // Private (SELF_ONLY) posts and inbox drafts have no public post id; keep the publish_id as the media id.
+  return {
+    state: 'complete' as const,
+    mode,
+    delivery: mode === 'draft' ? ('inbox' as const) : ('direct' as const),
+    mediaId: postId ?? publishId,
+    permalink: postId ? tiktokPermalink(username, postId) : null,
+  }
 }
