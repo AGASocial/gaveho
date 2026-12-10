@@ -1,6 +1,7 @@
-// TikTok Login Kit (OAuth v2) + Content Posting API (Direct Post). Server-only.
+// TikTok Login Kit (OAuth v2) + Content Posting API (Direct Post and Upload-to-inbox drafts). Server-only.
 // Docs: https://developers.tiktok.com/doc/login-kit-web, /doc/oauth-user-access-token-management,
-// /doc/content-posting-api-reference-direct-post, /doc/content-posting-api-reference-get-video-status.
+// /doc/content-posting-api-reference-direct-post, /doc/content-posting-api-reference-upload-video,
+// /doc/content-posting-api-reference-get-video-status, /doc/content-posting-api-media-transfer-guide.
 // Never log tokens: errors carry only TikTok's error code/message and log_id.
 
 export const TIKTOK_AUTHORIZE_URL = 'https://www.tiktok.com/v2/auth/authorize/'
@@ -18,8 +19,51 @@ export function defaultTikTokPrivacy(): TikTokPrivacyLevel {
   return isTikTokPrivacyLevel(v) ? v : 'SELF_ONLY'
 }
 
+/**
+ * 'draft'  = Upload to inbox (/post/publish/inbox/video/init/, scope video.upload): the video lands in the creator's
+ *            TikTok inbox and the creator finishes the post in the app. Works for unaudited apps on public accounts.
+ * 'direct' = Direct Post (/post/publish/video/init/, scope video.publish): posted straight away with post_info.
+ *            Unaudited apps can only do this for private accounts (otherwise unaudited_client_can_only_post_to_private_accounts).
+ */
+export const TIKTOK_MODES = ['draft', 'direct'] as const
+export type TikTokMode = (typeof TIKTOK_MODES)[number]
+export const isTikTokMode = (v: unknown): v is TikTokMode => typeof v === 'string' && (TIKTOK_MODES as readonly string[]).includes(v)
+
+/** Default delivery mode: 'draft' while the app is unaudited; set TIKTOK_DEFAULT_MODE=direct once it is audited. */
+export function defaultTikTokMode(): TikTokMode {
+  const v = process.env.TIKTOK_DEFAULT_MODE?.trim().toLowerCase()
+  return v === 'direct' ? 'direct' : 'draft'
+}
+
+/**
+ * Mode of a stored post. Rows created before the mode existed were always Direct Posts, so an in-flight one
+ * (publish_id stored) resumes as direct; inbox publish_ids start with `v_inbox`.
+ */
+export function resolveTikTokMode(options: TikTokOptions | null | undefined, publishId?: string | null): TikTokMode {
+  if (options?.mode && isTikTokMode(options.mode)) return options.mode
+  if (publishId) return publishId.startsWith('v_inbox') ? 'draft' : 'direct'
+  return defaultTikTokMode()
+}
+
+/** Extra fields the agent API adds to a TikTok post: the mode, where it is delivered and what to do next. */
+export function tiktokAgentFields(options: TikTokOptions | null | undefined, status: string) {
+  const mode: TikTokMode = options?.mode && isTikTokMode(options.mode) ? options.mode : status === 'draft' || status === 'scheduled' ? defaultTikTokMode() : 'direct'
+  if (mode !== 'draft') return { tiktok_mode: mode }
+  if (status === 'failed') return { tiktok_mode: mode }
+  return {
+    tiktok_mode: mode,
+    delivery: 'inbox' as const,
+    note: status === 'published' ? 'Open TikTok → inbox/notifications to finish posting.' : 'Draft mode: once delivered, open TikTok → inbox/notifications to finish posting.',
+  }
+}
+
 /** Per-post TikTok settings, stored in gaveho_social_posts.tiktok_options. */
 export type TikTokOptions = {
+  /** Draft (upload to the creator's inbox) or direct post. Draft ignores every post_info field below. */
+  mode?: TikTokMode
+  /** Set when an inbox upload reached the creator's inbox (status SEND_TO_USER_INBOX). */
+  delivery?: 'inbox'
+  inbox_sent_at?: string
   privacy_level?: TikTokPrivacyLevel
   disable_comment?: boolean
   disable_duet?: boolean
@@ -40,6 +84,11 @@ export function parseTikTokOptions(raw: unknown): { ok: true; value: TikTokOptio
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, error: 'tiktok must be an object.' }
   const r = raw as Record<string, unknown>
   const out: TikTokOptions = {}
+  const mode = r.mode
+  if (mode != null && mode !== '') {
+    if (!isTikTokMode(mode)) return { ok: false, error: `tiktok.mode must be one of ${TIKTOK_MODES.join(', ')}.` }
+    out.mode = mode
+  }
   const privacy = r.privacy_level ?? r.privacyLevel
   if (privacy != null && privacy !== '') {
     if (!isTikTokPrivacyLevel(privacy)) return { ok: false, error: `tiktok.privacy_level must be one of ${TIKTOK_PRIVACY_LEVELS.join(', ')}.` }
@@ -213,14 +262,31 @@ export function buildPostInfo(input: { caption: string; options: TikTokOptions |
   }
 }
 
-const MIN_CHUNK = 5 * 1024 * 1024
+// TikTok media transfer rules (content-posting-api-media-transfer-guide):
+// total_chunk_count = floor(video_size / chunk_size); every chunk is 5–64 MB except the last one, which absorbs
+// the remainder (up to 128 MB); videos < 5 MB go up whole; 1–1000 chunks. A single chunk must have chunk_size == video_size.
+export const TIKTOK_MIN_CHUNK = 5 * 1024 * 1024
+export const TIKTOK_MAX_CHUNK = 64 * 1024 * 1024
+export const TIKTOK_MAX_FINAL_CHUNK = 128 * 1024 * 1024
+export const TIKTOK_MAX_CHUNKS = 1000
 const CHUNK = 10 * 1024 * 1024
 
-/** FILE_UPLOAD chunk plan: chunks of 10 MB, the last chunk absorbs the remainder; files < 5 MB go in one chunk. */
+/**
+ * FILE_UPLOAD chunk plan: 10 MiB chunks, the last chunk absorbs the remainder. When that gives a single chunk
+ * (size < 20 MiB) the whole file is one chunk, so chunk_size == video_size.
+ */
 export function chunkPlan(size: number, chunkSize = CHUNK) {
-  if (size <= 0) throw new Error('Video is empty.')
-  if (size < MIN_CHUNK || size <= chunkSize) return { chunkSize: size, totalChunkCount: 1 }
-  return { chunkSize, totalChunkCount: Math.floor(size / chunkSize) }
+  if (!Number.isFinite(size) || size <= 0) throw new Error('Video is empty.')
+  if (chunkSize < TIKTOK_MIN_CHUNK || chunkSize > TIKTOK_MAX_CHUNK) throw new Error('TikTok chunk size must be between 5 MB and 64 MB.')
+  let chunk = chunkSize
+  // Very large files: grow the chunk (up to 64 MB) so the count stays within 1000.
+  if (Math.floor(size / chunk) > TIKTOK_MAX_CHUNKS) chunk = Math.min(Math.ceil(size / TIKTOK_MAX_CHUNKS), TIKTOK_MAX_CHUNK)
+  const count = Math.floor(size / chunk)
+  if (count > TIKTOK_MAX_CHUNKS) throw new Error('Video is too large for a TikTok upload.')
+  if (size < TIKTOK_MIN_CHUNK || (count <= 1 && size <= TIKTOK_MAX_CHUNK)) return { chunkSize: size, totalChunkCount: 1 }
+  // Only reachable with a custom chunkSize > 32 MB: videos over 64 MB must be split.
+  if (count <= 1) return { chunkSize: Math.floor(size / 2), totalChunkCount: 2 }
+  return { chunkSize: chunk, totalChunkCount: count }
 }
 
 export function chunkRanges(size: number, plan: { chunkSize: number; totalChunkCount: number }) {
@@ -243,14 +309,19 @@ export function tiktokUploadMode(): 'pull' | 'file' | 'auto' {
   return v === 'pull' || v === 'file' ? v : 'auto'
 }
 
-async function initFileUpload(token: string, postInfo: object, videoUrl: string) {
+/** Init endpoints: Direct Post vs. Upload to inbox (draft). The inbox body has no post_info. */
+const INIT_PATH: Record<TikTokMode, string> = { direct: '/post/publish/video/init/', draft: '/post/publish/inbox/video/init/' }
+const initBody = (mode: TikTokMode, postInfo: object | undefined, sourceInfo: object) =>
+  mode === 'draft' ? { source_info: sourceInfo } : { post_info: postInfo, source_info: sourceInfo }
+
+async function initFileUpload(token: string, mode: TikTokMode, postInfo: object | undefined, videoUrl: string) {
   const head = await fetch(videoUrl, { method: 'HEAD', cache: 'no-store', redirect: 'error' })
   const size = Number(head.headers.get('content-length'))
   if (!head.ok || !Number.isFinite(size) || size <= 0) throw new Error('Could not read the stored video size for TikTok upload.')
   const contentType = head.headers.get('content-type')?.startsWith('video/quicktime') ? 'video/quicktime' : 'video/mp4'
   const plan = chunkPlan(size)
-  const init = await api<InitResult>(token, '/post/publish/video/init/', {
-    body: { post_info: postInfo, source_info: { source: 'FILE_UPLOAD', video_size: size, chunk_size: plan.chunkSize, total_chunk_count: plan.totalChunkCount } },
+  const init = await api<InitResult>(token, INIT_PATH[mode], {
+    body: initBody(mode, postInfo, { source: 'FILE_UPLOAD', video_size: size, chunk_size: plan.chunkSize, total_chunk_count: plan.totalChunkCount }),
   })
   if (!init.upload_url) throw new Error('TikTok did not return an upload_url.')
   for (const { start, end } of chunkRanges(size, plan)) {
@@ -269,20 +340,24 @@ async function initFileUpload(token: string, postInfo: object, videoUrl: string)
   return init.publish_id
 }
 
-/** Starts a Direct Post. Returns TikTok's publish_id (track with fetchPublishStatus). */
-export async function initVideoPost(input: { token: string; videoUrl: string; postInfo: object }): Promise<{ publishId: string; transfer: TikTokTransfer }> {
-  const mode = tiktokUploadMode()
-  if (mode !== 'file') {
+/**
+ * Starts a Direct Post (mode 'direct', needs postInfo) or an inbox upload (mode 'draft', no post_info).
+ * Returns TikTok's publish_id (track with fetchPublishStatus). PULL_FROM_URL falls back to FILE_UPLOAD on url_ownership_unverified.
+ */
+export async function initVideoPost(input: { token: string; videoUrl: string; mode?: TikTokMode; postInfo?: object }): Promise<{ publishId: string; transfer: TikTokTransfer }> {
+  const mode = input.mode ?? 'direct'
+  const upload = tiktokUploadMode()
+  if (upload !== 'file') {
     try {
-      const init = await api<InitResult>(input.token, '/post/publish/video/init/', {
-        body: { post_info: input.postInfo, source_info: { source: 'PULL_FROM_URL', video_url: input.videoUrl } },
+      const init = await api<InitResult>(input.token, INIT_PATH[mode], {
+        body: initBody(mode, input.postInfo, { source: 'PULL_FROM_URL', video_url: input.videoUrl }),
       })
       return { publishId: init.publish_id, transfer: 'PULL_FROM_URL' }
     } catch (e) {
-      if (mode === 'pull' || !(e instanceof TikTokApiError) || e.code !== 'url_ownership_unverified') throw e
+      if (upload === 'pull' || !(e instanceof TikTokApiError) || e.code !== 'url_ownership_unverified') throw e
     }
   }
-  return { publishId: await initFileUpload(input.token, input.postInfo, input.videoUrl), transfer: 'FILE_UPLOAD' }
+  return { publishId: await initFileUpload(input.token, mode, input.postInfo, input.videoUrl), transfer: 'FILE_UPLOAD' }
 }
 
 export type PublishStatus = { status: string; failReason: string | null; postIds: string[] }
@@ -294,8 +369,22 @@ export async function fetchPublishStatus(token: string, publishId: string): Prom
   return { status: data?.status ?? 'UNKNOWN', failReason: data?.fail_reason ?? null, postIds: (data?.publicaly_available_post_id ?? []).map(String) }
 }
 
-/** Polls until PUBLISH_COMPLETE / FAILED or the budget runs out ('in_progress'). Status fetch is limited to 30 req/min per token. */
-export async function waitForTikTokPublish(token: string, publishId: string, budgetMs: number, intervalMs = 5000) {
+export type PublishOutcome = 'complete' | 'failed' | 'pending'
+
+/**
+ * Maps a TikTok status to an outcome. Direct Post: PUBLISH_COMPLETE. Inbox upload: SEND_TO_USER_INBOX (the video is
+ * waiting in the creator's inbox) — PUBLISH_COMPLETE also counts (the creator already posted it from the inbox).
+ * Everything else (PROCESSING_DOWNLOAD / PROCESSING_UPLOAD / unknown) keeps polling.
+ */
+export function classifyPublishStatus(status: string, mode: TikTokMode): PublishOutcome {
+  if (status === 'FAILED') return 'failed'
+  if (status === 'PUBLISH_COMPLETE') return 'complete'
+  if (mode === 'draft' && status === 'SEND_TO_USER_INBOX') return 'complete'
+  return 'pending'
+}
+
+/** Polls until the post is complete (see classifyPublishStatus) / FAILED, or the budget runs out ('in_progress'). Status fetch is limited to 30 req/min per token. */
+export async function waitForTikTokPublish(token: string, publishId: string, budgetMs: number, intervalMs = 5000, mode: TikTokMode = 'direct') {
   const deadline = Date.now() + budgetMs
   for (;;) {
     let s: PublishStatus
@@ -306,8 +395,9 @@ export async function waitForTikTokPublish(token: string, publishId: string, bud
       if (isTransientTikTokError(e)) return { state: 'in_progress' as const, postIds: [] }
       throw e
     }
-    if (s.status === 'PUBLISH_COMPLETE') return { state: 'complete' as const, postIds: s.postIds }
-    if (s.status === 'FAILED') throw new TikTokApiError(s.failReason ?? 'failed', 'TikTok could not publish the video.')
+    const outcome = classifyPublishStatus(s.status, mode)
+    if (outcome === 'complete') return { state: 'complete' as const, postIds: s.postIds, status: s.status }
+    if (outcome === 'failed') throw new TikTokApiError(s.failReason ?? 'failed', mode === 'draft' ? 'TikTok could not deliver the video to the inbox.' : 'TikTok could not publish the video.')
     if (Date.now() + intervalMs > deadline) return { state: 'in_progress' as const, postIds: [] }
     await new Promise((r) => setTimeout(r, intervalMs))
   }

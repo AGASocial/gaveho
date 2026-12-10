@@ -343,8 +343,34 @@ with `platform: "tiktok"`. Scoped keys work the same way: a key limited to some 
 - `account` may be a TikTok account. TikTok only takes videos; `type` defaults to `reel` for TikTok accounts.
 - `also_accounts` (alias `also_post_to`): up to 5 more accounts (username or id) that get the same video. Every one must
   be allowed by the key (403 otherwise) and active. The video is ingested once; each account gets its own post.
-- `tiktok`: optional `{ privacy_level, disable_comment, disable_duet, disable_stitch, is_aigc, brand_content_toggle, brand_organic_toggle }`.
-  `privacy_level` defaults to `SELF_ONLY` and must be one the creator allows (unaudited apps: `SELF_ONLY` only).
+- `tiktok`: optional `{ mode, privacy_level, disable_comment, disable_duet, disable_stitch, is_aigc, brand_content_toggle, brand_organic_toggle }`.
+  Not to be confused with the top-level `mode` (`draft` / `schedule` / `publish_now`), which says *when* the post is created.
+
+#### `tiktok.mode`: `"draft"` (default) or `"direct"`
+
+| `tiktok.mode` | What happens |
+| --- | --- |
+| `draft` (default) | **Upload to inbox.** The video is sent to the creator's TikTok inbox. The creator gets a notification, opens it, and finishes the post in the TikTok app (description, privacy, interactions). Works while the TikTok app is unaudited, even for public accounts. |
+| `direct` | **Direct Post.** The video is posted straight away using `privacy_level` and the other fields. An unaudited TikTok app can only direct-post to private accounts; for a public account TikTok answers `unaudited_client_can_only_post_to_private_accounts`. |
+
+- The server default is `draft` while the app is unaudited. The operator can change it with the `TIKTOK_DEFAULT_MODE` environment variable (`draft` or `direct`). An explicit `tiktok.mode` always wins. Any other `tiktok.mode` value returns **422**.
+- In `draft` mode `privacy_level`, `disable_*`, `is_aigc`, `brand_*` and the caption are **not sent** (TikTok's inbox upload has no post fields; the creator sets them in the app). They are accepted and ignored, never rejected. The creator's maximum video duration is not checked for drafts either (TikTok lets the creator trim in the app).
+- In `direct` mode `privacy_level` defaults to `SELF_ONLY` and must be one the creator allows. Videos longer than the creator's maximum duration are rejected.
+- Inbox limits (TikTok's): at most 5 pending inbox uploads per creator per 24 hours (`spam_risk_too_many_pending_share`), and 6 init requests per minute per account.
+
+#### Draft (inbox) results
+
+A draft is tracked until TikTok reports `SEND_TO_USER_INBOX`. That is stored as `status: "published"` **without a `permalink`** (nothing is public yet). The response and `GET /api/agent/social/posts` mark it with:
+
+```json
+{ "status": "published", "platform": "tiktok", "tiktok_mode": "draft", "delivery": "inbox",
+  "note": "Open TikTok → inbox/notifications to finish posting.", "media_id": "<publish id>" }
+```
+
+- While TikTok is still receiving the video the post stays `status: "publishing"` (with `container_id` and `message`); the publisher finishes it automatically (about every 15 minutes) and it then becomes `published` as above.
+- If TikTok rejects the video the post becomes `failed` with the TikTok reason (for example `file_format_check_failed`).
+- `delivery: "inbox"` means "delivered to the creator's inbox", not "live on TikTok". `media_id` is TikTok's publish id; there is no video id or link unless the creator posts and TikTok reports it.
+- Large videos are streamed to TikTok in chunks when the storage URL is not verified with TikTok (`FILE_UPLOAD`); files under 20 MiB go up as a single chunk, larger ones in 10 MiB chunks.
 
 ```json
 POST /api/agent/social/posts
@@ -355,12 +381,13 @@ POST /api/agent/social/posts
   "caption": "Nuevo video",
   "mode": "publish_now",
   "also_accounts": ["<tiktok account id>"],
-  "tiktok": { "privacy_level": "SELF_ONLY", "is_aigc": false }
+  "tiktok": { "mode": "draft" }
 }
 ```
 
 The response is unchanged for the primary `account` (same fields and HTTP status) and adds
 `platform` and `also: [{ id, account, platform, status, permalink?, media_id?, container_id?, error? }]`.
+TikTok entries also carry `tiktok_mode` and, for drafts, `delivery` and `note`.
 If the same username exists on Instagram and TikTok, refer to the accounts by id.
 `media_path` must still be under `agent/<primary account id>/`.
 

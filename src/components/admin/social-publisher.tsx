@@ -36,6 +36,8 @@ type Post = {
   error: string | null
   created_at: string
   account: { label: string; username: string | null } | null
+  platform?: string
+  tiktok_options?: { mode?: 'draft' | 'direct'; delivery?: 'inbox' } | null
 }
 type Media = { mediaUrl: string; mediaPath: string }
 type VideoMedia = Media & { info: { durationSeconds: number; width: number; height: number; sizeBytes: number; warnings: string[] } }
@@ -54,6 +56,11 @@ async function json<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error((data as { error?: string }).error ?? `Request failed (${res.status})`)
   return data as T
 }
+
+const TIKTOK_MODES = [
+  ['draft', 'Borrador en bandeja de TikTok (lo publicas desde la app)'],
+  ['direct', 'Publicación directa'],
+] as const
 
 const TIKTOK_PRIVACY = [
   ['SELF_ONLY', 'Only me (required until the TikTok app is audited)'],
@@ -80,6 +87,7 @@ export function SocialPublisher() {
   const [busy, setBusy] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [alsoIds, setAlsoIds] = useState<string[]>([])
+  const [ttMode, setTtMode] = useState<'draft' | 'direct'>('draft')
   const [ttPrivacy, setTtPrivacy] = useState<string>('SELF_ONLY')
   const [ttOptions, setTtOptions] = useState<string[]>([])
   const [ttFlags, setTtFlags] = useState({ disable_comment: false, disable_duet: false, disable_stitch: false, is_aigc: false })
@@ -199,7 +207,15 @@ export function SocialPublisher() {
             caption,
             mediaType: isReel ? 'reel' : 'image',
             ...(isReel && alsoIds.length ? { alsoAccountIds: alsoIds.filter((id) => id !== accountId) } : {}),
-            ...(hasTikTok ? { tiktok: { privacy_level: ttPrivacy, ...ttFlags, ...(video ? { video_duration_sec: video.info.durationSeconds } : {}) } } : {}),
+            ...(hasTikTok
+              ? {
+                  tiktok: {
+                    mode: ttMode,
+                    // Drafts go to the TikTok inbox without post_info: privacy and interactions are set in the app.
+                    ...(ttMode === 'direct' ? { privacy_level: ttPrivacy, ...ttFlags, ...(video ? { video_duration_sec: video.info.durationSeconds } : {}) } : {}),
+                  },
+                }
+              : {}),
             mediaUrls: isReel ? (video ? [video.mediaUrl] : []) : media.map((m) => m.mediaUrl),
             ...(isReel
               ? { coverUrl: cover?.mediaUrl ?? null, thumbOffset: thumbSeconds ? Math.round(Number(thumbSeconds) * 1000) : null, shareToFeed }
@@ -366,29 +382,47 @@ export function SocialPublisher() {
                 <div className="space-y-2 border border-border rounded p-3">
                   <p className="text-sm font-semibold">TikTok</p>
                   <div className="space-y-1">
-                    <Label htmlFor="tt-privacy">Who can view</Label>
-                    <select id="tt-privacy" className="bg-background border border-border rounded px-3 py-2 text-sm" value={ttPrivacy} onChange={(e) => setTtPrivacy(e.target.value)}>
-                      {TIKTOK_PRIVACY.filter(([v]) => !ttOptions.length || ttOptions.includes(v)).map(([v, label]) => (
+                    <Label htmlFor="tt-mode">Modo TikTok</Label>
+                    <select id="tt-mode" className="bg-background border border-border rounded px-3 py-2 text-sm" value={ttMode} onChange={(e) => setTtMode(e.target.value as 'draft' | 'direct')}>
+                      {TIKTOK_MODES.map(([v, label]) => (
                         <option key={v} value={v}>
                           {label}
                         </option>
                       ))}
                     </select>
                   </div>
-                  <div className="flex flex-wrap gap-4">
-                    {(
-                      [
-                        ['disable_comment', 'Disable comments'],
-                        ['disable_duet', 'Disable duet'],
-                        ['disable_stitch', 'Disable stitch'],
-                        ['is_aigc', 'AI-generated content'],
-                      ] as const
-                    ).map(([k, label]) => (
-                      <label key={k} className="flex items-center gap-2 text-sm">
-                        <input type="checkbox" checked={ttFlags[k]} onChange={(e) => setTtFlags((cur) => ({ ...cur, [k]: e.target.checked }))} /> {label}
-                      </label>
-                    ))}
-                  </div>
+                  {ttMode === 'draft' ? (
+                    <p className="text-xs text-muted-foreground">
+                      El video llega a la bandeja/notificaciones de TikTok; ahí eliges la descripción, la privacidad y publicas desde la app.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="space-y-1">
+                        <Label htmlFor="tt-privacy">Who can view</Label>
+                        <select id="tt-privacy" className="bg-background border border-border rounded px-3 py-2 text-sm" value={ttPrivacy} onChange={(e) => setTtPrivacy(e.target.value)}>
+                          {TIKTOK_PRIVACY.filter(([v]) => !ttOptions.length || ttOptions.includes(v)).map(([v, label]) => (
+                            <option key={v} value={v}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="flex flex-wrap gap-4">
+                        {(
+                          [
+                            ['disable_comment', 'Disable comments'],
+                            ['disable_duet', 'Disable duet'],
+                            ['disable_stitch', 'Disable stitch'],
+                            ['is_aigc', 'AI-generated content'],
+                          ] as const
+                        ).map(([k, label]) => (
+                          <label key={k} className="flex items-center gap-2 text-sm">
+                            <input type="checkbox" checked={ttFlags[k]} onChange={(e) => setTtFlags((cur) => ({ ...cur, [k]: e.target.checked }))} /> {label}
+                          </label>
+                        ))}
+                      </div>
+                    </>
+                  )}
                   <p className="text-xs text-muted-foreground">Cover images are Instagram-only; TikTok uses the thumbnail time.</p>
                 </div>
               ) : null}
@@ -489,6 +523,7 @@ export function SocialPublisher() {
                 <div className="flex-1 min-w-0 text-sm space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge className={statusColor[p.status]}>{p.status}</Badge>
+                    {p.platform === 'tiktok' && p.tiktok_options?.delivery === 'inbox' ? <Badge className="bg-pink-600">En la bandeja de TikTok</Badge> : null}
                     {p.media_type === 'reel' ? <Badge className="bg-purple-600">reel</Badge> : null}
                     <span className="text-muted-foreground">{p.account?.label}</span>
                     {p.media_urls.length > 1 ? <span className="text-muted-foreground">{p.media_urls.length} images</span> : null}

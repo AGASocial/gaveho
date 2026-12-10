@@ -43,7 +43,7 @@ export type ClaimedPost = {
 }
 
 export type PublishResult =
-  | { id: string; status: 'published'; permalink: string | null; mediaId: string }
+  | { id: string; status: 'published'; permalink: string | null; mediaId: string; delivery?: 'inbox' | 'direct' }
   | { id: string; status: 'publishing'; containerId: string; message: string }
   | { id: string; status: 'failed'; error: string }
 
@@ -126,15 +126,28 @@ async function publishTikTokClaimed(post: ClaimedPost, waitMs: number): Promise<
   const outcome = await publishTikTokPost(post, waitMs)
   if (outcome.state === 'in_progress') {
     await db.from('gaveho_social_posts').update({ last_attempt_at: new Date().toISOString() }).eq('id', post.id).eq('status', 'publishing')
-    return { id: post.id, status: 'publishing', containerId: outcome.publishId, message: 'TikTok is still processing the video; the publisher cron will finish it (runs every 15 minutes).' }
+    const message =
+      outcome.mode === 'draft'
+        ? 'TikTok is still receiving the video for the inbox; the publisher cron will finish it (runs every 15 minutes).'
+        : 'TikTok is still processing the video; the publisher cron will finish it (runs every 15 minutes).'
+    return { id: post.id, status: 'publishing', containerId: outcome.publishId, message }
   }
+  // Inbox uploads end at SEND_TO_USER_INBOX: stored as 'published' (no permalink) with the marker in tiktok_options.
+  const inbox = outcome.delivery === 'inbox'
   const { error } = await db
     .from('gaveho_social_posts')
-    .update({ status: 'published', published_media_id: outcome.mediaId, published_permalink: outcome.permalink, published_at: new Date().toISOString(), error: null })
+    .update({
+      status: 'published',
+      published_media_id: outcome.mediaId,
+      published_permalink: outcome.permalink,
+      published_at: new Date().toISOString(),
+      error: null,
+      ...(inbox ? { tiktok_options: { ...(post.tiktok_options ?? {}), mode: 'draft', delivery: 'inbox', inbox_sent_at: new Date().toISOString() } } : {}),
+    })
     .eq('id', post.id)
     .eq('status', 'publishing')
   if (error) throw error
-  return { id: post.id, status: 'published', permalink: outcome.permalink, mediaId: outcome.mediaId }
+  return { id: post.id, status: 'published', permalink: outcome.permalink, mediaId: outcome.mediaId, delivery: outcome.delivery }
 }
 
 export async function refreshAccountToken(accountId: string) {
