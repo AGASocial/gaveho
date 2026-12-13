@@ -83,11 +83,14 @@ test('mergePostContentFields: falls back to content_log when metadata missing fi
   assert.equal(merged.summary, 'idea')
 })
 
-test('engagementRateFromLatest: (likes+comments+saves+shares)/views', () => {
+test('engagementRateFromLatest: requires views>0 and all four interaction fields', () => {
   assert.equal(engagementRateFromLatest(null), null)
-  assert.equal(engagementRateFromLatest(snap({ views: 0, likes: 10 })), null)
+  assert.equal(engagementRateFromLatest(snap({ views: 0, likes: 10, comments: 0, saved: 0, shares: 0 })), null)
   assert.equal(engagementRateFromLatest(snap({ views: 100, likes: 10, comments: 5, saved: 3, shares: 2 })), 0.2)
   assert.equal(engagementRateFromLatest(snap({ views: 100 })), null)
+  // Partial Meta payload: do not treat missing fields as 0
+  assert.equal(engagementRateFromLatest(snap({ views: 100, likes: 10 })), null)
+  assert.equal(engagementRateFromLatest(snap({ views: 100, likes: 10, comments: 1, saved: 1, shares: null })), null)
 })
 
 test('aggregateWorkingGroups: style/producer/tags, null averages, sin dato, empty', () => {

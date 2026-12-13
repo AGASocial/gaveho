@@ -323,24 +323,6 @@ export function compactMetadataFields(raw: unknown): MetadataCompact {
   }
 }
 
-/** Truncate long string values for list payloads; full object loaded on expand. */
-export function truncateMetadataForList(
-  raw: unknown,
-  maxString = 500,
-): Record<string, unknown> | null {
-  const n = normalizeMetadataForDisplay(raw)
-  if (!n) return null
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(n)) {
-    if (typeof v === 'string' && v.length > maxString) {
-      out[k] = `${v.slice(0, maxString)}…`
-    } else {
-      out[k] = v
-    }
-  }
-  return out
-}
-
 export function isMetadataStorageUnavailableError(
   error: { code?: string; message?: string } | null | undefined,
 ): boolean {
@@ -359,4 +341,50 @@ export function isMetadataStorageUnavailableError(
   )
 }
 
+/**
+ * True when Postgres rejected metadata for size/shape:
+ * - RPC `gaveho_metadata_too_large` (merged result > 32 KiB)
+ * - CHECK `gaveho_social_posts_metadata_object_check` (23514, e.g. > 64 KiB or non-object)
+ */
+export function isMetadataConstraintViolationError(
+  error: { code?: string; message?: string } | null | undefined,
+): boolean {
+  if (!error) return false
+  if (error.code === '23514') return true
+  const msg = (error.message ?? '').toLowerCase()
+  return (
+    msg.includes('gaveho_metadata_too_large') ||
+    (msg.includes('metadata exceeds') && msg.includes('32768')) ||
+    msg.includes('gaveho_social_posts_metadata_object_check')
+  )
+}
+
+export const METADATA_SIZE_LIMIT_MESSAGE = `metadata must be ≤ ${METADATA_MAX_BYTES} bytes (UTF-8 JSON).`
+
 export const METADATA_STORAGE_UNAVAILABLE = 'metadata storage not available'
+
+/** Max string length for agent LIST payloads (full object on insights / write responses). */
+export const METADATA_LIST_STRING_MAX = 500
+
+/**
+ * Truncate long string values for list payloads; returns whether any field was shortened.
+ * Full metadata is available on insights and on create/PATCH responses.
+ */
+export function truncateMetadataForList(
+  raw: unknown,
+  maxString = METADATA_LIST_STRING_MAX,
+): { metadata: Record<string, unknown> | null; metadata_truncated: boolean } {
+  const n = normalizeMetadataForDisplay(raw)
+  if (!n) return { metadata: null, metadata_truncated: false }
+  let metadata_truncated = false
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(n)) {
+    if (typeof v === 'string' && v.length > maxString) {
+      out[k] = `${v.slice(0, maxString)}…`
+      metadata_truncated = true
+    } else {
+      out[k] = v
+    }
+  }
+  return { metadata: out, metadata_truncated }
+}

@@ -72,6 +72,13 @@ begin
     result := result - k;
   end loop;
 
+  -- App contract: merged/replaced result must be ≤ 32 KiB (CHECK allows ≤ 64 KiB as defense in depth).
+  -- Raise before UPDATE so oversized merges never persist. Message is matched by the app → 422.
+  if result is not null and octet_length(result::text) > 32768 then
+    raise exception 'gaveho_metadata_too_large: metadata exceeds 32 KiB after merge (max 32768 bytes)'
+      using errcode = '22023';
+  end if;
+
   update public.gaveho_social_posts
   set metadata = result
   where id = p_post_id;

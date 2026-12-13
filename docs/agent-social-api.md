@@ -206,7 +206,8 @@ curl -s "$GAVEHO/api/agent/social/posts?status=published&account=gaveho_ai&limit
 ```
 
 `status` can be one of `draft, scheduled, publishing, published, failed`. `limit` defaults to 20 (max 100).
-Each post includes `metadata` (`null` when none).
+
+Each post includes `metadata` (`null` when none). **LIST only:** long string fields (e.g. `script`, `notes`, `hook`) are truncated to ~500 characters, and `metadata_truncated` is `true` when any field was shortened. Full metadata is returned on create/PATCH responses and on `GET …/insights` (there is no separate GET-by-id).
 
 ## Post metadata
 
@@ -230,10 +231,12 @@ performance in `/admin/rendimiento`. Custom keys are allowed; recommended fields
 | `sources` | string[] or `{ title?: string, url: string }[]` | references |
 | `notes` | string | internal notes |
 
-**Hard limits (422):** must be a plain JSON object (not an array/string); serialized UTF-8 size ≤ **32 KiB**;
-nesting depth ≤ **8**; no `__proto__` / `constructor` / `prototype` keys at any depth; JSON values only.
-Recommended-field types are checked softly: obviously wrong types (e.g. `tags` not a string array,
-`duration_sec` not a finite number ≥ 0, string fields longer than 20k chars) also return `422`.
+**Hard limits (422):** must be a plain JSON object (not an array/string); serialized UTF-8 size ≤ **32 KiB**
+(enforced on the **patch** and on the **merged/replaced result** — an existing ~30 KiB object plus a small
+patch that would exceed 32 KiB returns `422`, not `500`); nesting depth ≤ **8**; no `__proto__` /
+`constructor` / `prototype` keys at any depth (validated on every write patch, so merge cannot introduce them);
+JSON values only. Recommended-field types are checked softly: obviously wrong types (e.g. `tags` not a string
+array, `duration_sec` not a finite number ≥ 0, string fields longer than 20k chars) also return `422`.
 `null` on create is treated as absent (post is created without metadata).
 
 ```bash
@@ -284,7 +287,8 @@ Unknown fields return `422`. At least one field must be provided. For editable f
 resulting state is validated: `scheduled` always requires a non-null future `scheduled_at` and a caption.
 
 Editable-field updates are race-safe: if the scheduler picks up the post between load and PATCH, you get `409`.
-Metadata patches do not use that claim check.
+**Combined patches** (caption/status + metadata) apply **editable fields first**, then metadata — so a `409`
+claim race means metadata was **not** applied. Metadata-only patches do not use that claim check.
 
 ```bash
 # Update caption (draft/scheduled only)
@@ -387,6 +391,13 @@ Response `200`:
 {
   "media_id": "17895695668004550",
   "media_type": "reel",
+  "metadata": {
+    "producer": "gaveho-bot",
+    "style": "clay-3d",
+    "category": "cine",
+    "topic": "Qué pasaría si…",
+    "tags": ["cine", "hipotesis"]
+  },
   "metrics": {
     "views": 1234,
     "reach": 890,
@@ -400,6 +411,8 @@ Response `200`:
   }
 }
 ```
+
+`metadata` is the full stored object (`null` when none) — not truncated like the list endpoint.
 
 Error responses:
 

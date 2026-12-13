@@ -541,7 +541,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
           <div>
             <CardTitle className="text-sm font-medium">Qué está funcionando</CardTitle>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Engagement = (likes + comentarios + guardados + shares) / vistas · promedios ignoran nulos
+              Engagement = (likes + comentarios + guardados + shares) / vistas · solo si las cuatro métricas están presentes · promedios ignoran nulos
             </p>
           </div>
           <label className="flex items-center gap-2 text-xs">

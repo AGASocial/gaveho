@@ -79,6 +79,7 @@ function postResponse(row: PostRow) {
 // Editable fields (caption/scheduled_at/status): draft|scheduled only.
 // metadata: any status (incl. published/publishing/failed). Metadata-only patches
 // do not require draft/scheduled and are independent of publisher claim races.
+// Combined patches: editable update first, then metadata (409 claim race → metadata not applied).
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
   const scope = await requireAgentApi(request)
   if (scope instanceof NextResponse) return scope
@@ -104,6 +105,27 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
   let metadataResult: Record<string, unknown> | null =
     'metadata' in post ? (post.metadata ?? null) : null
+  let editableRow: PostRow | null = null
+
+  // Editable fields first: if the claim race 409s, metadata must not have been applied yet.
+  if (parsed.hasEditableFields) {
+    const { data: updated, error } = await supabaseAdmin()
+      .from('gaveho_social_posts')
+      .update(parsed.updates)
+      .eq('id', postId)
+      .in('status', ['draft', 'scheduled'])
+      .select(SELECT_NO_META)
+      .maybeSingle<PostRow>()
+
+    if (error) {
+      console.error('[agent-social] PATCH post error:', error)
+      return err(500, 'Could not update post.')
+    }
+
+    const mutation = interpretAtomicMutation(updated, 'edit')
+    if (!mutation.ok) return err(mutation.status, mutation.error)
+    editableRow = mutation.row
+  }
 
   try {
     if (parsed.metadata) {
@@ -139,25 +161,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     )
   }
 
-  // Atomically update editable fields only if still in draft or scheduled state.
-  // Metadata was already applied above (independent of claim status).
-  const { data: updated, error } = await supabaseAdmin()
-    .from('gaveho_social_posts')
-    .update(parsed.updates)
-    .eq('id', postId)
-    .in('status', ['draft', 'scheduled'])
-    .select(SELECT_NO_META)
-    .maybeSingle<PostRow>()
-
-  if (error) {
-    console.error('[agent-social] PATCH post error:', error)
-    return err(500, 'Could not update post.')
-  }
-
-  const mutation = interpretAtomicMutation(updated, 'edit')
-  if (!mutation.ok) return err(mutation.status, mutation.error)
-  const row = mutation.row
-
+  const row = editableRow!
   return NextResponse.json(
     { ...postResponse({ ...row, metadata: metadataResult }), metadata: metadataResult },
     { headers: noStoreHeaders },

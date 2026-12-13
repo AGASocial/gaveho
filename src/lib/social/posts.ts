@@ -1,7 +1,9 @@
 import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { supabaseAdmin } from '@/lib/supabase'
 import {
+  isMetadataConstraintViolationError,
   isMetadataStorageUnavailableError,
+  METADATA_SIZE_LIMIT_MESSAGE,
   METADATA_STORAGE_UNAVAILABLE,
 } from './post-metadata'
 import { type ClaimedPost, publishClaimedPost } from './store'
@@ -88,6 +90,9 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
   }
 
   if (error || !post) {
+    if (hasMetadata && isMetadataConstraintViolationError(error)) {
+      throw new PostError(422, METADATA_SIZE_LIMIT_MESSAGE)
+    }
     if (hasMetadata && isMetadataStorageUnavailableError(error)) {
       throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
     }
@@ -102,6 +107,17 @@ export type AccountOutcome =
   | { accountId: string; ok: true; post: Awaited<ReturnType<typeof createSocialPost>>['post']; result: Awaited<ReturnType<typeof createSocialPost>>['result'] }
   | { accountId: string; ok: false; status: number; error: string }
 
+export type CreateSocialPostFn = typeof createSocialPost
+
+export type CreateSocialPostsDeps = {
+  /** Override insert/publish (tests). Default: {@link createSocialPost}. */
+  createOne?: CreateSocialPostFn
+  /** Override account lookup (tests). */
+  loadAccounts?: (
+    ids: string[],
+  ) => Promise<Array<{ id: string; platform: string; is_active: boolean }> | null>
+}
+
 /**
  * Creates the post for input.accountId and one copy per input.alsoAccountIds (e.g. the same video on
  * Instagram and TikTok). Every account is validated before anything is inserted; after that each account
@@ -110,9 +126,22 @@ export type AccountOutcome =
  * once and stays within the route's maxDuration. `enqueueTikTok` also queues a TikTok primary.
  * Metadata (when present) is copied onto every also_accounts row.
  */
-export async function createSocialPosts(input: CreatePostInput, createdBy: string | null, opts: { reelWaitMs?: number; enqueueTikTok?: boolean } = {}): Promise<AccountOutcome[]> {
+export async function createSocialPosts(
+  input: CreatePostInput,
+  createdBy: string | null,
+  opts: { reelWaitMs?: number; enqueueTikTok?: boolean } = {},
+  deps: CreateSocialPostsDeps = {},
+): Promise<AccountOutcome[]> {
+  const createOne = deps.createOne ?? createSocialPost
   const ids = [input.accountId, ...input.alsoAccountIds.filter((id) => id !== input.accountId)]
-  const { data } = await supabaseAdmin().from('gaveho_social_accounts').select('id,platform,is_active').in('id', ids)
+  const data =
+    (await (deps.loadAccounts
+      ? deps.loadAccounts(ids)
+      : supabaseAdmin()
+          .from('gaveho_social_accounts')
+          .select('id,platform,is_active')
+          .in('id', ids)
+          .then((r) => r.data))) ?? null
   for (const id of ids) {
     const a = data?.find((x) => x.id === id)
     if (!a?.is_active) throw new PostError(422, 'Account not found or disabled.')
@@ -123,7 +152,11 @@ export async function createSocialPosts(input: CreatePostInput, createdBy: strin
     const platform = data?.find((x) => x.id === id)?.platform
     const enqueue = i > 0 || (opts.enqueueTikTok === true && platform === 'tiktok')
     try {
-      const { post, result } = await createSocialPost({ ...input, accountId: id, alsoAccountIds: [] }, createdBy, { reelWaitMs: opts.reelWaitMs, enqueue })
+      // Spread copies metadata onto every also_accounts row (independent DB inserts).
+      const { post, result } = await createOne({ ...input, accountId: id, alsoAccountIds: [] }, createdBy, {
+        reelWaitMs: opts.reelWaitMs,
+        enqueue,
+      })
       outcomes.push({ accountId: id, ok: true, post, result })
     } catch (e) {
       if (i === 0 && ids.length === 1) throw e
@@ -168,7 +201,8 @@ export async function listSocialPosts(filter: { status?: string; accountId?: str
 
 /**
  * Atomically merge/replace post.metadata via service_role RPC.
- * Returns the resulting metadata, or throws PostError (404 / 503 / 500).
+ * Returns the resulting metadata, or throws PostError (404 / 422 / 503 / 500).
+ * The RPC rejects merged results > 32 KiB before UPDATE; CHECK violations (23514) also map to 422.
  */
 export async function patchSocialPostMetadata(
   postId: string,
@@ -181,6 +215,9 @@ export async function patchSocialPostMetadata(
     p_replace: replace,
   })
   if (error) {
+    if (isMetadataConstraintViolationError(error)) {
+      throw new PostError(422, METADATA_SIZE_LIMIT_MESSAGE)
+    }
     if (isMetadataStorageUnavailableError(error)) {
       throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
     }

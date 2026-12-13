@@ -80,7 +80,10 @@ export type WorkingGroupRow = {
   avg_likes: number | null
   avg_shares: number | null
   avg_saves: number | null
-  /** (likes+comments+saves+shares) / views when views > 0; nulls ignored in averages. */
+  /**
+   * Per-post: (likes+comments+saves+shares)/views only when views > 0 and all four
+   * interaction fields are present; otherwise null. Group averages ignore null rates.
+   */
   engagement_rate: number | null
 }
 
@@ -193,16 +196,16 @@ function avg(nums: number[]): number | null {
 
 /**
  * Engagement rate for one post: (likes+comments+saves+shares) / views.
- * Returns null when views is null/≤0 or all interaction fields are null.
+ * Returns null when views is null/≤0, or when any of the four interaction fields is null
+ * (partial Meta payloads are ignored — same “no invented zeros” rule as group averages).
  */
 export function engagementRateFromLatest(
   latest: Pick<InsightSnapshot, 'views' | 'likes' | 'comments' | 'saved' | 'shares'> | null | undefined,
 ): number | null {
   if (!latest || latest.views == null || latest.views <= 0) return null
-  const parts = [latest.likes, latest.comments, latest.saved, latest.shares]
-  if (parts.every((n) => n == null)) return null
-  const interactions = parts.reduce<number>((sum, n) => sum + (n ?? 0), 0)
-  return interactions / latest.views
+  const { likes, comments, saved, shares } = latest
+  if (likes == null || comments == null || saved == null || shares == null) return null
+  return (likes + comments + saved + shares) / latest.views
 }
 
 type WorkingPost = {

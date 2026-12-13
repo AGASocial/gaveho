@@ -4,7 +4,7 @@ import { findAccount } from '@/lib/social/accounts'
 import { requireAgentApi, scopeAllows } from '@/lib/social/agent-auth'
 import { checkAgentMediaPath, conflictingMediaSources, isOwnAgentUploadUrl, mediaPathOf, mediaUrlOf, type MediaPathCheck } from '@/lib/social/agent-uploads'
 import { type ImageInput, ingestImage, ingestUploadedImage, ingestUploadedVideo, ingestVideo, removeAgentOriginals, type VideoInput } from '@/lib/social/media'
-import { parseOptionalCreateMetadata } from '@/lib/social/post-metadata'
+import { parseOptionalCreateMetadata, truncateMetadataForList } from '@/lib/social/post-metadata'
 import { type AccountOutcome, createSocialPosts, listSocialPosts, multiStatus, outcomeStatus, PostError } from '@/lib/social/posts'
 import { socialMediaPrefix } from '@/lib/social/store'
 import { tiktokAgentFields, type TikTokOptions } from '@/lib/social/tiktok'
@@ -36,10 +36,14 @@ export async function GET(request: Request) {
   try {
     const rows = (await listSocialPosts({ status, accountId, accountIds: scope.accountIds ?? undefined, limit })) ?? []
     // TikTok rows: expose the delivery mode (draft → inbox / direct) instead of the raw options.
+    // LIST truncates heavy string fields (~500 chars); full metadata on insights / create / PATCH.
     const posts = rows.map(({ tiktok_options, ...post }) => {
+      const rawMeta = 'metadata' in post ? (post as { metadata?: unknown }).metadata : undefined
+      const { metadata, metadata_truncated } = truncateMetadataForList(rawMeta ?? null)
       const base = {
         ...post,
-        metadata: 'metadata' in post ? ((post as { metadata?: unknown }).metadata ?? null) : null,
+        metadata,
+        metadata_truncated,
       }
       return post.platform === 'tiktok'
         ? { ...base, ...tiktokAgentFields(tiktok_options as TikTokOptions | null, String(post.status)) }

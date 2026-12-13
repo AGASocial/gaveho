@@ -206,6 +206,20 @@ test('parseAgentPatchBody: metadata + caption on editable post applies both', ()
     assert.equal(r.updates.caption, 'Hi')
     assert.equal(r.metadata?.kind, 'merge')
   }
+  // Route applies editable fields first, then metadata — so a 409 claim race leaves metadata untouched.
+})
+
+test('parseAgentPatchBody rejects oversized / pollution metadata on merge patch', () => {
+  const pollution = parseAgentPatchBody({ metadata: { constructor: {} } }, draft)
+  assert.equal(pollution.ok, false)
+  if (!pollution.ok) assert.equal(pollution.status, 422)
+
+  const over = parseAgentPatchBody({ metadata: { blob: 'a'.repeat(33 * 1024) } }, draft)
+  assert.equal(over.ok, false)
+  if (!over.ok) {
+    assert.equal(over.status, 422)
+    assert.match(over.error, /bytes|32/i)
+  }
 })
 
 test('metadata-only patch is allowed conceptually on published (caller uses hasEditableFields)', () => {

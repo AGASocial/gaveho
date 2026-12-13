@@ -293,7 +293,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       duration_sec: merged.duration_sec,
       tags: merged.tags,
       // Truncated for list payload; full metadata via insights-history expand.
-      metadata: truncateMetadataForList(rawMeta),
+      metadata: truncateMetadataForList(rawMeta).metadata,
       latest,
       // History lazy-loaded via GET /api/admin/social/insights-history
       history: [],

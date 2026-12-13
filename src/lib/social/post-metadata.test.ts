@@ -1,10 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  METADATA_LIST_STRING_MAX,
   METADATA_MAX_BYTES,
   METADATA_MAX_DEPTH,
   normalizeMetadataForDisplay,
   parseOptionalCreateMetadata,
+  truncateMetadataForList,
   validateMetadata,
 } from './post-metadata'
 
@@ -111,4 +113,36 @@ test('normalizeMetadataForDisplay ignores wrongly typed recommended fields', () 
   assert.equal('duration_sec' in n!, false)
   assert.equal('producer' in n!, false)
   assert.deepEqual(n!.custom, { nested: true })
+})
+
+test('truncateMetadataForList shortens heavy strings and sets metadata_truncated', () => {
+  const short = truncateMetadataForList({ producer: 'claude', topic: 'hi' })
+  assert.equal(short.metadata_truncated, false)
+  assert.equal(short.metadata?.producer, 'claude')
+
+  const longScript = 's'.repeat(METADATA_LIST_STRING_MAX + 50)
+  const long = truncateMetadataForList({ script: longScript, notes: 'n'.repeat(10), hook: 'h'.repeat(METADATA_LIST_STRING_MAX + 1) })
+  assert.equal(long.metadata_truncated, true)
+  assert.ok(typeof long.metadata?.script === 'string')
+  assert.ok((long.metadata!.script as string).length <= METADATA_LIST_STRING_MAX + 1) // + ellipsis
+  assert.ok((long.metadata!.script as string).endsWith('…'))
+  assert.equal(long.metadata?.notes, 'n'.repeat(10))
+  assert.ok((long.metadata!.hook as string).endsWith('…'))
+
+  assert.deepEqual(truncateMetadataForList(null), { metadata: null, metadata_truncated: false })
+})
+
+test('validateMetadata on patch blocks pollution keys so merge cannot introduce them', () => {
+  // Agent PATCH merge/replace always runs validateMetadata on the patch (allowTopLevelNulls).
+  for (const key of ['__proto__', 'constructor', 'prototype']) {
+    const r = validateMetadata({ topic: 'ok', [key]: { x: 1 } }, { allowTopLevelNulls: true })
+    assert.equal(r.ok, false)
+  }
+  // Computed key — a literal `__proto__:` would set the prototype, not an own property.
+  const deep = validateMetadata({ a: { b: { ['__proto__']: 1 } } }, { allowTopLevelNulls: true })
+  assert.equal(deep.ok, false)
+  // Nested depth beyond max is also rejected on the patch (cannot sneak in via merge).
+  let nest: unknown = { leaf: 1 }
+  for (let i = 0; i < METADATA_MAX_DEPTH + 2; i++) nest = { n: nest }
+  assert.equal(validateMetadata(nest, { allowTopLevelNulls: true }).ok, false)
 })

@@ -1,3 +1,4 @@
+import { parseOptionalCreateMetadata } from './post-metadata'
 import { parseTikTokOptions, type TikTokOptions } from './tiktok'
 
 export const MAX_CAPTION = 2200
@@ -23,7 +24,7 @@ export type CreatePostInput = {
   alsoAccountIds: string[]
   /**
    * Optional agent/producer metadata (plain JSON object). Propagated to also_accounts copies.
-   * Validated by {@link validateMetadata} before reaching createSocialPost.
+   * Validated by {@link parseOptionalCreateMetadata} / {@link validateMetadata} in {@link parseCreatePost}.
    */
   metadata?: Record<string, unknown> | null
 }
@@ -87,13 +88,8 @@ export function parseCreatePost(
     scheduledAt = d.toISOString()
   }
   if (mode !== 'draft' && !caption) return { ok: false, error: 'Caption is required to publish.' }
-  // metadata is validated separately (agent route) and passed through when present.
-  const metadata =
-    b.metadata != null && typeof b.metadata === 'object' && !Array.isArray(b.metadata)
-      ? (b.metadata as Record<string, unknown>)
-      : b.metadata === null
-        ? null
-        : undefined
+  const metaParsed = parseOptionalCreateMetadata(b)
+  if (!metaParsed.ok) return { ok: false, error: metaParsed.error }
   return {
     ok: true,
     value: {
@@ -108,7 +104,7 @@ export function parseCreatePost(
       shareToFeed,
       tiktok: tiktokParsed.value,
       alsoAccountIds,
-      ...(metadata !== undefined ? { metadata } : {}),
+      ...(metaParsed.metadata !== undefined ? { metadata: metaParsed.metadata } : {}),
     },
   }
 }
