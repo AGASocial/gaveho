@@ -59,9 +59,35 @@ export type RendimientoPost = {
   summary: string | null
   notes: string | null
   blog_url: string | null
+  /** Compact metadata fields for table badges (bounded). Full object via expand. */
+  producer: string | null
+  style: string | null
+  series: string | null
+  duration_sec: number | null
+  tags: string[]
+  /** Truncated metadata for list payload; full loaded on expand. */
+  metadata: Record<string, unknown> | null
   latest: InsightSnapshot | null
   history: InsightSnapshot[]
 }
+
+export type WorkingGroupBy = 'style' | 'producer' | 'category' | 'series' | 'tag'
+
+export type WorkingGroupRow = {
+  key: string
+  count: number
+  avg_views: number | null
+  avg_likes: number | null
+  avg_shares: number | null
+  avg_saves: number | null
+  /**
+   * Per-post: (likes+comments+saves+shares)/views only when views > 0 and all four
+   * interaction fields are present; otherwise null. Group averages ignore null rates.
+   */
+  engagement_rate: number | null
+}
+
+export const SIN_DATO_BUCKET = 'sin dato'
 
 export type AccountBanner = {
   accountId: string
@@ -87,6 +113,8 @@ export type RendimientoPayload = {
   banners: AccountBanner[]
   byCategory: MetricAverages[]
   byAccount: MetricAverages[]
+  /** Precomputed “Qué está funcionando” by style (default). Client can regroup via pure helpers. */
+  byWorking: WorkingGroupRow[]
   top5: Array<{
     id: string
     account: string
@@ -96,6 +124,12 @@ export type RendimientoPayload = {
   }>
   accounts: Array<{ id: string; username: string | null; label: string; platform: string }>
   categories: string[]
+  producers: string[]
+  styles: string[]
+  seriesList: string[]
+  allTags: string[]
+  /** True when no post in the payload has useful metadata (show agent hint). */
+  metadataSparse: boolean
 }
 
 export function displayMediaType(mediaType: string, mediaUrls: string[]): string {
@@ -153,4 +187,153 @@ export function compareNullableNumber(
   if (aNull) return 1
   if (bNull) return -1
   return (a - b) * dir
+}
+
+function avg(nums: number[]): number | null {
+  if (!nums.length) return null
+  return nums.reduce((a, b) => a + b, 0) / nums.length
+}
+
+/**
+ * Engagement rate for one post: (likes+comments+saves+shares) / views.
+ * Returns null when views is null/≤0, or when any of the four interaction fields is null
+ * (partial Meta payloads are ignored — same “no invented zeros” rule as group averages).
+ */
+export function engagementRateFromLatest(
+  latest: Pick<InsightSnapshot, 'views' | 'likes' | 'comments' | 'saved' | 'shares'> | null | undefined,
+): number | null {
+  if (!latest || latest.views == null || latest.views <= 0) return null
+  const { likes, comments, saved, shares } = latest
+  if (likes == null || comments == null || saved == null || shares == null) return null
+  return (likes + comments + saved + shares) / latest.views
+}
+
+type WorkingPost = {
+  producer: string | null
+  style: string | null
+  category: string | null
+  series: string | null
+  tags: string[]
+  latest: InsightSnapshot | null
+}
+
+function groupKeysForPost(p: WorkingPost, by: WorkingGroupBy): string[] {
+  switch (by) {
+    case 'style':
+      return [p.style?.trim() ? p.style.trim() : SIN_DATO_BUCKET]
+    case 'producer':
+      return [p.producer?.trim() ? p.producer.trim() : SIN_DATO_BUCKET]
+    case 'category':
+      return [p.category?.trim() ? p.category.trim() : SIN_DATO_BUCKET]
+    case 'series':
+      return [p.series?.trim() ? p.series.trim() : SIN_DATO_BUCKET]
+    case 'tag': {
+      const tags = (p.tags ?? []).map((t) => t.trim()).filter(Boolean)
+      return tags.length ? tags : [SIN_DATO_BUCKET]
+    }
+  }
+}
+
+/**
+ * Group posts by style | producer | category | series | tag.
+ * Uses latest snapshot; ignores nulls in averages (does not treat as zero).
+ * Tags: a post counts once per tag. Sorted by avg_views desc.
+ * Always includes a "sin dato" bucket when any post lacks the grouping field.
+ */
+export function aggregateWorkingGroups(
+  posts: WorkingPost[],
+  by: WorkingGroupBy,
+): WorkingGroupRow[] {
+  const ok = posts.filter((p) => p.latest?.status === 'ok')
+  const groups = new Map<string, WorkingPost[]>()
+  for (const p of ok) {
+    for (const key of groupKeysForPost(p, by)) {
+      const list = groups.get(key) ?? []
+      list.push(p)
+      groups.set(key, list)
+    }
+  }
+
+  const rows: WorkingGroupRow[] = [...groups.entries()].map(([key, list]) => {
+    const views = list.map((p) => p.latest!.views).filter((n): n is number => n != null)
+    const likes = list.map((p) => p.latest!.likes).filter((n): n is number => n != null)
+    const shares = list.map((p) => p.latest!.shares).filter((n): n is number => n != null)
+    const saves = list.map((p) => p.latest!.saved).filter((n): n is number => n != null)
+    const rates = list
+      .map((p) => engagementRateFromLatest(p.latest))
+      .filter((n): n is number => n != null)
+    return {
+      key,
+      count: list.length,
+      avg_views: avg(views),
+      avg_likes: avg(likes),
+      avg_shares: avg(shares),
+      avg_saves: avg(saves),
+      engagement_rate: avg(rates),
+    }
+  })
+
+  rows.sort((a, b) => {
+    const av = a.avg_views
+    const bv = b.avg_views
+    if (av == null && bv == null) return a.key.localeCompare(b.key)
+    if (av == null) return 1
+    if (bv == null) return -1
+    if (bv !== av) return bv - av
+    return a.key.localeCompare(b.key)
+  })
+  return rows
+}
+
+/**
+ * Merge post.metadata with content_log: prefer metadata per field when present.
+ * summary ← metadata.hook ?? log.summary; notes ← metadata.notes ?? log.notes.
+ */
+export function mergePostContentFields(
+  metadata: Record<string, unknown> | null | undefined,
+  log: {
+    category?: string | null
+    topic?: string | null
+    summary?: string | null
+    notes?: string | null
+    blog_url?: string | null
+  } | null,
+): {
+  category: string | null
+  topic: string | null
+  summary: string | null
+  notes: string | null
+  blog_url: string | null
+  producer: string | null
+  style: string | null
+  series: string | null
+  duration_sec: number | null
+  tags: string[]
+} {
+  const m = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : null
+  const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  const metaCategory = str(m?.category)
+  const metaTopic = str(m?.topic)
+  const metaHook = str(m?.hook)
+  const metaNotes = str(m?.notes)
+  const duration =
+    typeof m?.duration_sec === 'number' && Number.isFinite(m.duration_sec) && m.duration_sec >= 0
+      ? m.duration_sec
+      : null
+  const tags = Array.isArray(m?.tags)
+    ? m!.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : []
+
+  return {
+    category: metaCategory ?? log?.category ?? null,
+    topic: metaTopic ?? log?.topic ?? null,
+    summary: metaHook ?? log?.summary ?? null,
+    notes: metaNotes ?? log?.notes ?? null,
+    blog_url: log?.blog_url ?? null,
+    producer: str(m?.producer),
+    style: str(m?.style),
+    series: str(m?.series),
+    duration_sec: duration,
+    tags,
+  }
 }

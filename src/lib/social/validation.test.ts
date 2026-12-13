@@ -48,3 +48,29 @@ test('reels: one mp4/mov video, optional cover/thumb offset, share_to_feed defau
   assert.equal(parseCreatePost({ ...reel, thumbOffset: -1 }, prefix, now).ok, false)
   assert.equal(parseCreatePost({ ...base, mediaUrls: [prefix + 'reels/v.mp4'] }, prefix, now).ok, false)
 })
+
+test('parseCreatePost validates metadata (admin create path)', () => {
+  const good = parseCreatePost({ ...base, metadata: { producer: 'claude', tags: ['a'] } }, prefix, now)
+  assert.equal(good.ok, true)
+  if (good.ok) assert.equal(good.value.metadata?.producer, 'claude')
+
+  const badType = parseCreatePost({ ...base, metadata: [] }, prefix, now)
+  assert.equal(badType.ok, false)
+  if (!badType.ok) assert.match(badType.error, /object/)
+
+  const pollution = parseCreatePost({ ...base, metadata: { ['__proto__']: { x: 1 } } }, prefix, now)
+  assert.equal(pollution.ok, false)
+
+  const over = parseCreatePost(
+    { ...base, metadata: { blob: 'a'.repeat(33 * 1024) } },
+    prefix,
+    now,
+  )
+  assert.equal(over.ok, false)
+  if (!over.ok) assert.match(over.error, /bytes|32/i)
+
+  // null / missing → absent (not stored as null column)
+  const absent = parseCreatePost({ ...base, metadata: null }, prefix, now)
+  assert.equal(absent.ok, true)
+  if (absent.ok) assert.equal(absent.value.metadata, undefined)
+})

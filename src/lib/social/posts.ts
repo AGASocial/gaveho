@@ -1,4 +1,11 @@
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { supabaseAdmin } from '@/lib/supabase'
+import {
+  isMetadataConstraintViolationError,
+  isMetadataStorageUnavailableError,
+  METADATA_SIZE_LIMIT_MESSAGE,
+  METADATA_STORAGE_UNAVAILABLE,
+} from './post-metadata'
 import { type ClaimedPost, publishClaimedPost } from './store'
 import { defaultTikTokMode } from './tiktok'
 import type { CreatePostInput } from './validation'
@@ -6,13 +13,17 @@ import type { CreatePostInput } from './validation'
 export const POST_LIST_COLUMNS =
   'id,account_id,platform,caption,media_urls,media_type,cover_url,thumb_offset,share_to_feed,status,scheduled_at,published_at,published_media_id,published_permalink,error,created_at,account:gaveho_social_accounts(label,username)'
 
+export const POST_LIST_COLUMNS_WITH_METADATA = `${POST_LIST_COLUMNS},metadata`
+
 export class PostError extends Error {
   constructor(readonly status: number, message: string) {
     super(message)
   }
 }
 
-const BASE_POST_COLUMNS = 'id,account_id,platform,caption,media_urls,media_type,cover_url,thumb_offset,share_to_feed,container_id,container_created_at,status,scheduled_at'
+const BASE_POST_COLUMNS =
+  'id,account_id,platform,caption,media_urls,media_type,cover_url,thumb_offset,share_to_feed,container_id,container_created_at,status,scheduled_at'
+const BASE_POST_COLUMNS_WITH_METADATA = `${BASE_POST_COLUMNS},metadata`
 
 export type CreateOptions = {
   reelWaitMs?: number
@@ -29,29 +40,64 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
   if (tiktok && input.mediaType !== 'reel') throw new PostError(422, 'TikTok accounts only take videos (type reel).')
   const queued = input.mode === 'now' && opts.enqueue
   const status = input.mode === 'draft' ? 'draft' : input.mode === 'schedule' || queued ? 'scheduled' : 'publishing'
-  const { data: post, error } = await db
+  const hasMetadata = input.metadata != null && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+
+  const row: Record<string, unknown> = {
+    account_id: account.id,
+    platform: account.platform,
+    caption: input.caption,
+    media_urls: input.mediaUrls,
+    media_type: input.mediaType,
+    cover_url: input.coverUrl,
+    thumb_offset: input.thumbOffset,
+    share_to_feed: input.shareToFeed,
+    // Only TikTok rows touch tiktok_options, so Instagram keeps working before the TikTok migration is applied.
+    // The delivery mode is resolved now (default: draft / inbox) so a scheduled post keeps it even if the default changes.
+    ...(tiktok ? { tiktok_options: { ...(input.tiktok ?? {}), mode: input.tiktok?.mode ?? defaultTikTokMode() } } : {}),
+    status,
+    scheduled_at: queued ? new Date().toISOString() : input.scheduledAt,
+    created_by: createdBy,
+    publish_attempts: status === 'publishing' ? 1 : 0,
+    last_attempt_at: status === 'publishing' ? new Date().toISOString() : null,
+  }
+  if (hasMetadata) row.metadata = input.metadata
+
+  const selectCols = (withMeta: boolean) =>
+    tiktok
+      ? `${withMeta ? BASE_POST_COLUMNS_WITH_METADATA : BASE_POST_COLUMNS},tiktok_options`
+      : withMeta
+        ? BASE_POST_COLUMNS_WITH_METADATA
+        : BASE_POST_COLUMNS
+
+  let { data: post, error } = await db
     .from('gaveho_social_posts')
-    .insert({
-      account_id: account.id,
-      platform: account.platform,
-      caption: input.caption,
-      media_urls: input.mediaUrls,
-      media_type: input.mediaType,
-      cover_url: input.coverUrl,
-      thumb_offset: input.thumbOffset,
-      share_to_feed: input.shareToFeed,
-      // Only TikTok rows touch tiktok_options, so Instagram keeps working before the TikTok migration is applied.
-      // The delivery mode is resolved now (default: draft / inbox) so a scheduled post keeps it even if the default changes.
-      ...(tiktok ? { tiktok_options: { ...(input.tiktok ?? {}), mode: input.tiktok?.mode ?? defaultTikTokMode() } } : {}),
-      status,
-      scheduled_at: queued ? new Date().toISOString() : input.scheduledAt,
-      created_by: createdBy,
-      publish_attempts: status === 'publishing' ? 1 : 0,
-      last_attempt_at: status === 'publishing' ? new Date().toISOString() : null,
-    })
-    .select(tiktok ? `${BASE_POST_COLUMNS},tiktok_options` : BASE_POST_COLUMNS)
-    .single<ClaimedPost & { status: string; scheduled_at: string | null }>()
-  if (error || !post) throw new PostError(500, 'Could not save post.')
+    .insert(row)
+    .select(selectCols(hasMetadata))
+    .single<ClaimedPost & { status: string; scheduled_at: string | null; metadata?: Record<string, unknown> | null }>()
+
+  // Column missing: never silently drop requested metadata; posts without metadata still create.
+  if (error && isUndefinedColumnError(error)) {
+    if (hasMetadata) {
+      throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
+    }
+    const retry = await db
+      .from('gaveho_social_posts')
+      .insert(row)
+      .select(selectCols(false))
+      .single<ClaimedPost & { status: string; scheduled_at: string | null }>()
+    post = retry.data
+    error = retry.error
+  }
+
+  if (error || !post) {
+    if (hasMetadata && isMetadataConstraintViolationError(error)) {
+      throw new PostError(422, METADATA_SIZE_LIMIT_MESSAGE)
+    }
+    if (hasMetadata && isMetadataStorageUnavailableError(error)) {
+      throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
+    }
+    throw new PostError(500, 'Could not save post.')
+  }
   if (queued) return { post, result: { id: post.id, status: 'scheduled' as const, message: 'Queued: the publisher cron publishes it within ~15 minutes.' } }
   if (status !== 'publishing') return { post, result: null }
   return { post, result: await publishClaimedPost(post, opts) }
@@ -61,16 +107,41 @@ export type AccountOutcome =
   | { accountId: string; ok: true; post: Awaited<ReturnType<typeof createSocialPost>>['post']; result: Awaited<ReturnType<typeof createSocialPost>>['result'] }
   | { accountId: string; ok: false; status: number; error: string }
 
+export type CreateSocialPostFn = typeof createSocialPost
+
+export type CreateSocialPostsDeps = {
+  /** Override insert/publish (tests). Default: {@link createSocialPost}. */
+  createOne?: CreateSocialPostFn
+  /** Override account lookup (tests). */
+  loadAccounts?: (
+    ids: string[],
+  ) => Promise<Array<{ id: string; platform: string; is_active: boolean }> | null>
+}
+
 /**
  * Creates the post for input.accountId and one copy per input.alsoAccountIds (e.g. the same video on
  * Instagram and TikTok). Every account is validated before anything is inserted; after that each account
  * succeeds or fails on its own (a failure never hides another account's success).
  * Extra accounts are always queued for the cron (no inline publish), so a request publishes inline at most
  * once and stays within the route's maxDuration. `enqueueTikTok` also queues a TikTok primary.
+ * Metadata (when present) is copied onto every also_accounts row.
  */
-export async function createSocialPosts(input: CreatePostInput, createdBy: string | null, opts: { reelWaitMs?: number; enqueueTikTok?: boolean } = {}): Promise<AccountOutcome[]> {
+export async function createSocialPosts(
+  input: CreatePostInput,
+  createdBy: string | null,
+  opts: { reelWaitMs?: number; enqueueTikTok?: boolean } = {},
+  deps: CreateSocialPostsDeps = {},
+): Promise<AccountOutcome[]> {
+  const createOne = deps.createOne ?? createSocialPost
   const ids = [input.accountId, ...input.alsoAccountIds.filter((id) => id !== input.accountId)]
-  const { data } = await supabaseAdmin().from('gaveho_social_accounts').select('id,platform,is_active').in('id', ids)
+  const data =
+    (await (deps.loadAccounts
+      ? deps.loadAccounts(ids)
+      : supabaseAdmin()
+          .from('gaveho_social_accounts')
+          .select('id,platform,is_active')
+          .in('id', ids)
+          .then((r) => r.data))) ?? null
   for (const id of ids) {
     const a = data?.find((x) => x.id === id)
     if (!a?.is_active) throw new PostError(422, 'Account not found or disabled.')
@@ -81,7 +152,11 @@ export async function createSocialPosts(input: CreatePostInput, createdBy: strin
     const platform = data?.find((x) => x.id === id)?.platform
     const enqueue = i > 0 || (opts.enqueueTikTok === true && platform === 'tiktok')
     try {
-      const { post, result } = await createSocialPost({ ...input, accountId: id, alsoAccountIds: [] }, createdBy, { reelWaitMs: opts.reelWaitMs, enqueue })
+      // Spread copies metadata onto every also_accounts row (independent DB inserts).
+      const { post, result } = await createOne({ ...input, accountId: id, alsoAccountIds: [] }, createdBy, {
+        reelWaitMs: opts.reelWaitMs,
+        enqueue,
+      })
       outcomes.push({ accountId: id, ok: true, post, result })
     } catch (e) {
       if (i === 0 && ids.length === 1) throw e
@@ -111,9 +186,63 @@ export async function listSocialPosts(filter: { status?: string; accountId?: str
     if (filter.accountIds) q = q.in('account_id', filter.accountIds)
     return q
   }
-  // tiktok_options exists once the TikTok migration is applied; fall back so Instagram listing never breaks without it.
-  let { data, error } = await run(`${POST_LIST_COLUMNS},tiktok_options`)
+  // Prefer metadata + tiktok_options; fall back when additive columns are missing.
+  let { data, error } = await run(`${POST_LIST_COLUMNS_WITH_METADATA},tiktok_options`)
+  if (error && isUndefinedColumnError(error)) {
+    const msg = (error.message ?? '').toLowerCase()
+    if (msg.includes('metadata')) {
+      ;({ data, error } = await run(`${POST_LIST_COLUMNS},tiktok_options`))
+    }
+  }
   if (error) ({ data, error } = await run(POST_LIST_COLUMNS))
   if (error) throw new PostError(500, 'Could not load posts.')
   return data as unknown as Record<string, unknown>[] | null
+}
+
+/**
+ * Atomically merge/replace post.metadata via service_role RPC.
+ * Returns the resulting metadata, or throws PostError (404 / 422 / 503 / 500).
+ * The RPC rejects merged results > 32 KiB before UPDATE; CHECK violations (23514) also map to 422.
+ */
+export async function patchSocialPostMetadata(
+  postId: string,
+  patch: Record<string, unknown>,
+  replace: boolean,
+): Promise<Record<string, unknown> | null> {
+  const { data, error } = await supabaseAdmin().rpc('gaveho_patch_social_post_metadata', {
+    p_post_id: postId,
+    p_patch: patch,
+    p_replace: replace,
+  })
+  if (error) {
+    if (isMetadataConstraintViolationError(error)) {
+      throw new PostError(422, METADATA_SIZE_LIMIT_MESSAGE)
+    }
+    if (isMetadataStorageUnavailableError(error)) {
+      throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
+    }
+    console.error('[social] patch metadata rpc:', error.message)
+    throw new PostError(500, 'Could not update metadata.')
+  }
+  // RPC returns null when the row does not exist.
+  if (data === null) throw new PostError(404, 'Post not found.')
+  return data as Record<string, unknown> | null
+}
+
+/** Clear metadata column (set to SQL null). */
+export async function clearSocialPostMetadata(postId: string): Promise<void> {
+  const { data, error } = await supabaseAdmin()
+    .from('gaveho_social_posts')
+    .update({ metadata: null })
+    .eq('id', postId)
+    .select('id')
+    .maybeSingle<{ id: string }>()
+  if (error) {
+    if (isMetadataStorageUnavailableError(error) || isUndefinedColumnError(error)) {
+      throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
+    }
+    console.error('[social] clear metadata:', error.message)
+    throw new PostError(500, 'Could not update metadata.')
+  }
+  if (!data) throw new PostError(404, 'Post not found.')
 }

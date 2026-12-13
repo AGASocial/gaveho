@@ -4,6 +4,7 @@ import { findAccount } from '@/lib/social/accounts'
 import { requireAgentApi, scopeAllows } from '@/lib/social/agent-auth'
 import { checkAgentMediaPath, conflictingMediaSources, isOwnAgentUploadUrl, mediaPathOf, mediaUrlOf, type MediaPathCheck } from '@/lib/social/agent-uploads'
 import { type ImageInput, ingestImage, ingestUploadedImage, ingestUploadedVideo, ingestVideo, removeAgentOriginals, type VideoInput } from '@/lib/social/media'
+import { parseOptionalCreateMetadata, truncateMetadataForList } from '@/lib/social/post-metadata'
 import { type AccountOutcome, createSocialPosts, listSocialPosts, multiStatus, outcomeStatus, PostError } from '@/lib/social/posts'
 import { socialMediaPrefix } from '@/lib/social/store'
 import { tiktokAgentFields, type TikTokOptions } from '@/lib/social/tiktok'
@@ -35,9 +36,19 @@ export async function GET(request: Request) {
   try {
     const rows = (await listSocialPosts({ status, accountId, accountIds: scope.accountIds ?? undefined, limit })) ?? []
     // TikTok rows: expose the delivery mode (draft → inbox / direct) instead of the raw options.
-    const posts = rows.map(({ tiktok_options, ...post }) =>
-      post.platform === 'tiktok' ? { ...post, ...tiktokAgentFields(tiktok_options as TikTokOptions | null, String(post.status)) } : post
-    )
+    // LIST truncates heavy string fields (~500 chars); full metadata on insights / create / PATCH.
+    const posts = rows.map(({ tiktok_options, ...post }) => {
+      const rawMeta = 'metadata' in post ? (post as { metadata?: unknown }).metadata : undefined
+      const { metadata, metadata_truncated } = truncateMetadataForList(rawMeta ?? null)
+      const base = {
+        ...post,
+        metadata,
+        metadata_truncated,
+      }
+      return post.platform === 'tiktok'
+        ? { ...base, ...tiktokAgentFields(tiktok_options as TikTokOptions | null, String(post.status)) }
+        : base
+    })
     return NextResponse.json({ posts }, { headers: noStoreHeaders })
   } catch (e) {
     return err(e instanceof PostError ? e.status : 500, 'Could not load posts.')
@@ -50,6 +61,7 @@ export async function GET(request: Request) {
 //        video | video_url: url | {data, contentType} | {media_path}, or media_path,
 //        cover? | cover_url? | cover_media_path?, thumb_offset?, share_to_feed?  (type 'reel'),
 //        also_accounts?: [username | id]   — same video also posted to these accounts (e.g. TikTok),
+//        metadata?: object  — optional agent/producer JSON (propagated to also_accounts copies),
 //        tiktok?: { mode: 'draft' (default; upload to the TikTok inbox) | 'direct', privacy_level, disable_comment, disable_duet,
 //                   disable_stitch, is_aigc, brand_content_toggle, brand_organic_toggle }  (post_info fields only apply to 'direct') }
 // TikTok accounts only take videos; `type` defaults to 'reel' when `account` is a TikTok account.
@@ -107,6 +119,9 @@ export async function POST(request: Request) {
   for (const [label, c] of [['video', videoCheck], ['cover', coverCheck], ...imageChecks.map((c, i) => [`images[${i}]`, c] as const)] as const) {
     if (c && !c.ok) return err(c.status, `${label}: ${c.error}`)
   }
+  const metaParsed = parseOptionalCreateMetadata(body)
+  if (!metaParsed.ok) return err(422, metaParsed.error)
+
   const modeRaw = body.mode ?? 'draft'
   const mode = modeRaw === 'publish_now' ? 'now' : modeRaw
   const candidate = {
@@ -119,6 +134,7 @@ export async function POST(request: Request) {
     shareToFeed: body.share_to_feed ?? true,
     tiktok: body.tiktok ?? null,
     alsoAccountIds: alsoAccounts.map((a) => a.id),
+    ...(metaParsed.metadata !== undefined ? { metadata: metaParsed.metadata } : {}),
   }
   const prefix = socialMediaPrefix()
   // Validate everything except the media first, so bad requests do not upload anything.
@@ -193,6 +209,7 @@ export async function POST(request: Request) {
         ...(post.platform === 'tiktok' ? tiktokAgentFields(post.tiktok_options, result?.status ?? post.status) : {}),
         scheduled_at: post.scheduled_at,
         media_urls: post.media_urls,
+        metadata: 'metadata' in post ? ((post as { metadata?: unknown }).metadata ?? null) : metaParsed.metadata ?? null,
         ...(reel ? { cover_url: post.cover_url, thumb_offset: post.thumb_offset, share_to_feed: post.share_to_feed } : {}),
         ...(result?.status === 'published' ? { permalink: result.permalink, media_id: result.mediaId } : {}),
         ...(result?.status === 'publishing' ? { container_id: result.containerId, message: result.message } : {}),

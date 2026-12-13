@@ -15,8 +15,11 @@ import {
   topByViews,
   type ContentLogRow,
 } from './insights-sync'
+import { normalizeMetadataForDisplay, truncateMetadataForList } from './post-metadata'
 import {
+  aggregateWorkingGroups,
   isRendimientoPostId,
+  mergePostContentFields,
   type AccountBanner,
   type InsightSnapshot,
   type RendimientoPayload,
@@ -164,9 +167,11 @@ export async function loadContentLogsForPermalinks(
   return logs
 }
 
-const RENDIMIENTO_POST_COLS_WITH_THUMB =
+const RENDIMIENTO_POST_COLS_FULL =
+  'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,status,metadata'
+const RENDIMIENTO_POST_COLS_THUMB =
   'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,status'
-const RENDIMIENTO_POST_COLS_NO_THUMB =
+const RENDIMIENTO_POST_COLS_BASE =
   'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,status'
 
 export async function loadRendimientoData(): Promise<RendimientoPayload> {
@@ -189,15 +194,24 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       .select('id,username,label,platform,is_active')
       .eq('is_active', true)
       .order('username'),
-    postsQuery(RENDIMIENTO_POST_COLS_WITH_THUMB),
+    postsQuery(RENDIMIENTO_POST_COLS_FULL),
   ])
 
   let posts = postsPrimary.data
   let postsErr = postsPrimary.error
-  // Additive column race: retry without thumbnail_url so the dashboard does not go blank.
+  // Additive column race: retry without metadata / thumbnail_url so the dashboard does not go blank.
+  if (postsErr && isUndefinedColumnError(postsErr)) {
+    const msg = (postsErr.message ?? '').toLowerCase()
+    if (msg.includes('metadata')) {
+      console.warn('[rendimiento] metadata column missing; loading posts without it')
+      const retry = await postsQuery(RENDIMIENTO_POST_COLS_THUMB)
+      posts = retry.data
+      postsErr = retry.error
+    }
+  }
   if (postsErr && isUndefinedColumnError(postsErr)) {
     console.warn('[rendimiento] thumbnail_url column missing; loading posts without it')
-    const retry = await postsQuery(RENDIMIENTO_POST_COLS_NO_THUMB)
+    const retry = await postsQuery(RENDIMIENTO_POST_COLS_BASE)
     posts = retry.data
     postsErr = retry.error
   }
@@ -217,6 +231,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     published_at: string | null
     published_permalink: string | null
     status: string
+    metadata?: Record<string, unknown> | null
   }
   const accountList = accounts ?? []
   const postList = (posts ?? []) as unknown as RendimientoPostRow[]
@@ -252,6 +267,8 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     const acc = accountById.get(p.account_id)
     const log = matchContentLog(p.published_permalink, contentLogs)
     const latest = latestByPost.get(p.id) ?? null
+    const rawMeta = normalizeMetadataForDisplay(p.metadata ?? null)
+    const merged = mergePostContentFields(rawMeta, log)
     return {
       id: p.id,
       account_id: p.account_id,
@@ -265,11 +282,18 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       caption: p.caption ?? '',
       published_at: p.published_at,
       published_permalink: p.published_permalink,
-      category: log?.category ?? null,
-      topic: log?.topic ?? null,
-      summary: log?.summary ?? null,
-      notes: log?.notes ?? null,
-      blog_url: log?.blog_url ?? null,
+      category: merged.category,
+      topic: merged.topic,
+      summary: merged.summary,
+      notes: merged.notes,
+      blog_url: merged.blog_url,
+      producer: merged.producer,
+      style: merged.style,
+      series: merged.series,
+      duration_sec: merged.duration_sec,
+      tags: merged.tags,
+      // Truncated for list payload; full metadata via insights-history expand.
+      metadata: truncateMetadataForList(rawMeta).metadata,
       latest,
       // History lazy-loaded via GET /api/admin/social/insights-history
       history: [],
@@ -314,6 +338,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
 
   const byCategory = averageMetricsByKey(okRows.map((r) => ({ ...r, key: r.categoryKey })))
   const byAccount = averageMetricsByKey(okRows.map((r) => ({ ...r, key: r.accountKey })))
+  const byWorking = aggregateWorkingGroups(rendimientoPosts, 'style')
   const top5 = topByViews(okRows, 5).map((r) => ({
     id: r.id,
     account: r.account,
@@ -325,12 +350,28 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
   const categories = [
     ...new Set(rendimientoPosts.map((p) => p.category).filter((c): c is string => !!c)),
   ].sort()
+  const producers = [
+    ...new Set(rendimientoPosts.map((p) => p.producer).filter((c): c is string => !!c)),
+  ].sort()
+  const styles = [
+    ...new Set(rendimientoPosts.map((p) => p.style).filter((c): c is string => !!c)),
+  ].sort()
+  const seriesList = [
+    ...new Set(rendimientoPosts.map((p) => p.series).filter((c): c is string => !!c)),
+  ].sort()
+  const allTags = [
+    ...new Set(rendimientoPosts.flatMap((p) => p.tags).filter((t) => !!t)),
+  ].sort()
+  const metadataSparse = !rendimientoPosts.some(
+    (p) => p.producer || p.style || p.series || (p.tags?.length ?? 0) > 0 || (p.metadata && Object.keys(p.metadata).length > 0),
+  )
 
   return {
     posts: rendimientoPosts,
     banners,
     byCategory,
     byAccount,
+    byWorking,
     top5,
     accounts: accountList.map((a) => ({
       id: a.id,
@@ -339,5 +380,29 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       platform: a.platform,
     })),
     categories,
+    producers,
+    styles,
+    seriesList,
+    allTags,
+    metadataSparse,
   }
+}
+
+/** Load full (normalized) metadata for one post — used on Rendimiento expand. */
+export async function loadPostMetadata(
+  postId: string,
+): Promise<Record<string, unknown> | null> {
+  if (!isRendimientoPostId(postId)) return null
+  const db = supabaseAdmin()
+  const { data, error } = await db
+    .from('gaveho_social_posts')
+    .select('metadata')
+    .eq('id', postId)
+    .maybeSingle<{ metadata: Record<string, unknown> | null }>()
+  if (error) {
+    if (isUndefinedColumnError(error)) return null
+    console.error('[rendimiento] post metadata:', error.message)
+    return null
+  }
+  return normalizeMetadataForDisplay(data?.metadata ?? null)
 }

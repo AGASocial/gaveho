@@ -9,6 +9,7 @@ import { Loader2, RefreshCw, ExternalLink, ChevronDown, ChevronRight, ImageOff }
 import { isHttpsUrl, isSafeHttpUrl } from '@/lib/blog/sanitize'
 import { selectRendimientoThumb } from '@/lib/social/post-thumbnails'
 import {
+  aggregateWorkingGroups,
   chicagoDateKey,
   compareNullableNumber,
   displayMediaType,
@@ -17,7 +18,25 @@ import {
   type InsightSnapshot,
   type RendimientoPayload,
   type RendimientoPost,
+  type WorkingGroupBy,
 } from '@/lib/social/rendimiento-shared'
+
+const KNOWN_META_KEYS = new Set([
+  'topic',
+  'category',
+  'style',
+  'hook',
+  'script',
+  'cta',
+  'duration_sec',
+  'voice',
+  'music_style',
+  'producer',
+  'series',
+  'tags',
+  'sources',
+  'notes',
+])
 
 type SortKey =
   | 'published_at'
@@ -178,6 +197,95 @@ function ExpandableText({ text, label }: { text: string; label: string }) {
   )
 }
 
+function formatEngagement(rate: number | null | undefined): string {
+  if (rate == null) return '—'
+  return `${(rate * 100).toFixed(1)}%`
+}
+
+function MetaBadge({ children }: { children: ReactNode }) {
+  return (
+    <Badge variant="secondary" className="text-[0.65rem] font-normal">
+      {children}
+    </Badge>
+  )
+}
+
+function prettyMetaValue(v: unknown, max = 400): string {
+  if (v == null) return '—'
+  if (typeof v === 'string') return v.length > max ? `${v.slice(0, max)}…` : v
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+  try {
+    const s = JSON.stringify(v, null, 2)
+    return s.length > max ? `${s.slice(0, max)}…` : s
+  } catch {
+    return '—'
+  }
+}
+
+function MetadataDetailPanel({
+  metadata,
+}: {
+  metadata: Record<string, unknown> | null | undefined
+}) {
+  if (!metadata || Object.keys(metadata).length === 0) {
+    return <p className="text-xs text-muted-foreground">Sin metadata de agente.</p>
+  }
+  const sources = Array.isArray(metadata.sources) ? metadata.sources : []
+  const tags = Array.isArray(metadata.tags) ? metadata.tags.filter((t): t is string => typeof t === 'string') : []
+  const extras = Object.entries(metadata).filter(([k]) => !KNOWN_META_KEYS.has(k))
+
+  const row = (label: string, value: ReactNode) => (
+    <div className="grid grid-cols-[7rem_1fr] gap-2 text-xs py-0.5">
+      <span className="text-muted-foreground">{label}</span>
+      <div className="min-w-0 break-words whitespace-pre-wrap">{value}</div>
+    </div>
+  )
+
+  return (
+    <div className="space-y-1 max-w-2xl">
+      <p className="text-xs font-medium mb-1">Metadata del agente</p>
+      {typeof metadata.hook === 'string' && row('Hook', metadata.hook)}
+      {typeof metadata.script === 'string' && row('Script', metadata.script)}
+      {typeof metadata.cta === 'string' && row('CTA', metadata.cta)}
+      {typeof metadata.voice === 'string' && row('Voz', metadata.voice)}
+      {typeof metadata.music_style === 'string' && row('Música', metadata.music_style)}
+      {typeof metadata.series === 'string' && row('Serie', metadata.series)}
+      {tags.length > 0 && row('Tags', tags.join(', '))}
+      {sources.length > 0 &&
+        row(
+          'Fuentes',
+          <ul className="list-disc list-inside space-y-0.5">
+            {sources.map((s, i) => {
+              if (typeof s === 'string') {
+                return isHttpsUrl(s) ? (
+                  <li key={i}>
+                    <SafeExternalLink href={s}>{s}</SafeExternalLink>
+                  </li>
+                ) : (
+                  <li key={i}>{s}</li>
+                )
+              }
+              if (s && typeof s === 'object' && typeof (s as { url?: unknown }).url === 'string') {
+                const url = (s as { url: string; title?: string }).url
+                const title = (s as { title?: string }).title
+                return isHttpsUrl(url) ? (
+                  <li key={i}>
+                    <SafeExternalLink href={url}>{title || url}</SafeExternalLink>
+                  </li>
+                ) : (
+                  <li key={i}>{title || url}</li>
+                )
+              }
+              return <li key={i}>{prettyMetaValue(s, 120)}</li>
+            })}
+          </ul>,
+        )}
+      {typeof metadata.notes === 'string' && row('Notas', metadata.notes)}
+      {extras.map(([k, v]) => row(k, prettyMetaValue(v)))}
+    </div>
+  )
+}
+
 export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   const router = useRouter()
   const [pending, startTransition] = useTransition()
@@ -185,12 +293,18 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   const [message, setMessage] = useState<string | null>(null)
   const [accountFilter, setAccountFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('')
+  const [producerFilter, setProducerFilter] = useState('')
+  const [styleFilter, setStyleFilter] = useState('')
+  const [seriesFilter, setSeriesFilter] = useState('')
+  const [tagFilter, setTagFilter] = useState('')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
   const [sortKey, setSortKey] = useState<SortKey>('views')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
+  const [workingBy, setWorkingBy] = useState<WorkingGroupBy>('style')
   const [expanded, setExpanded] = useState<string | null>(null)
   const [historyByPost, setHistoryByPost] = useState<Record<string, InsightSnapshot[]>>({})
+  const [fullMetaByPost, setFullMetaByPost] = useState<Record<string, Record<string, unknown> | null>>({})
   const [historyLoading, setHistoryLoading] = useState<string | null>(null)
   const [historyError, setHistoryError] = useState<string | null>(null)
   /** Generation + AbortController so a fast A→B expand does not clear B's loading or set A's error. */
@@ -208,7 +322,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
     }
     setExpanded(postId)
     setHistoryError(null)
-    if (historyByPost[postId]) return
+    if (historyByPost[postId] && postId in fullMetaByPost) return
 
     historyAbortRef.current?.abort()
     const ac = new AbortController()
@@ -222,11 +336,13 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
       )
       const body = (await res.json().catch(() => ({}))) as {
         history?: InsightSnapshot[]
+        metadata?: Record<string, unknown> | null
         error?: string
       }
       if (gen !== historyFetchGen.current) return
       if (!res.ok) throw new Error(body.error ?? 'Error al cargar historial')
       setHistoryByPost((prev) => ({ ...prev, [postId]: body.history ?? [] }))
+      setFullMetaByPost((prev) => ({ ...prev, [postId]: body.metadata ?? null }))
     } catch (e) {
       if (gen !== historyFetchGen.current) return
       if (e instanceof DOMException && e.name === 'AbortError') return
@@ -276,6 +392,10 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
     let rows = data.posts
     if (accountFilter) rows = rows.filter((p) => p.account_id === accountFilter)
     if (categoryFilter) rows = rows.filter((p) => p.category === categoryFilter)
+    if (producerFilter) rows = rows.filter((p) => p.producer === producerFilter)
+    if (styleFilter) rows = rows.filter((p) => p.style === styleFilter)
+    if (seriesFilter) rows = rows.filter((p) => p.series === seriesFilter)
+    if (tagFilter) rows = rows.filter((p) => p.tags.includes(tagFilter))
     if (fromDate) {
       rows = rows.filter((p) => {
         const key = chicagoDateKey(p.published_at)
@@ -305,7 +425,21 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
       return compareNullableNumber(metric(a), metric(b), dir)
     })
     return sorted
-  }, [data.posts, accountFilter, categoryFilter, fromDate, toDate, sortKey, sortDir])
+  }, [
+    data.posts,
+    accountFilter,
+    categoryFilter,
+    producerFilter,
+    styleFilter,
+    seriesFilter,
+    tagFilter,
+    fromDate,
+    toDate,
+    sortKey,
+    sortDir,
+  ])
+
+  const workingRows = useMemo(() => aggregateWorkingGroups(filtered, workingBy), [workingBy, filtered])
 
   const sortLabel = (key: SortKey, label: string) => (
     <button type="button" className="hover:underline inline-flex items-center gap-0.5" onClick={() => toggleSort(key)}>
@@ -402,6 +536,72 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
         </CardContent>
       </Card>
 
+      <Card>
+        <CardHeader className="pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle className="text-sm font-medium">Qué está funcionando</CardTitle>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Engagement = (likes + comentarios + guardados + shares) / vistas · solo si las cuatro métricas están presentes · promedios ignoran nulos
+            </p>
+          </div>
+          <label className="flex items-center gap-2 text-xs">
+            <span className="text-muted-foreground">Agrupar por</span>
+            <select
+              className="h-8 rounded-lg border border-border bg-background px-2"
+              value={workingBy}
+              onChange={(e) => setWorkingBy(e.target.value as WorkingGroupBy)}
+            >
+              <option value="style">Estilo</option>
+              <option value="producer">Productor</option>
+              <option value="category">Categoría</option>
+              <option value="series">Serie</option>
+              <option value="tag">Tag</option>
+            </select>
+          </label>
+        </CardHeader>
+        <CardContent className="text-xs">
+          {data.metadataSparse && (
+            <p className="text-muted-foreground mb-2">
+              Pocos posts tienen metadata de agente. Los agentes pueden enviar un objeto{' '}
+              <code className="text-[0.7rem]">metadata</code> al crear o con PATCH (ver guía del agente).
+            </p>
+          )}
+          {workingRows.length === 0 && <p className="text-muted-foreground">Sin datos aún.</p>}
+          {workingRows.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="text-left text-muted-foreground">
+                  <tr>
+                    <th className="pr-3 py-1">Grupo</th>
+                    <th className="pr-3 py-1">Posts</th>
+                    <th className="pr-3 py-1">Avg vistas</th>
+                    <th className="pr-3 py-1">Avg likes</th>
+                    <th className="pr-3 py-1">Avg shares</th>
+                    <th className="pr-3 py-1">Avg saves</th>
+                    <th className="pr-3 py-1" title="(likes+comentarios+guardados+shares)/vistas">
+                      Engagement
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {workingRows.map((r) => (
+                    <tr key={r.key} className="border-t border-border/40">
+                      <td className="pr-3 py-1 font-medium">{r.key}</td>
+                      <td className="pr-3 py-1">{r.count}</td>
+                      <td className="pr-3 py-1"><MetricCell value={r.avg_views != null ? Math.round(r.avg_views) : null} /></td>
+                      <td className="pr-3 py-1"><MetricCell value={r.avg_likes != null ? Math.round(r.avg_likes) : null} /></td>
+                      <td className="pr-3 py-1"><MetricCell value={r.avg_shares != null ? Math.round(r.avg_shares) : null} /></td>
+                      <td className="pr-3 py-1"><MetricCell value={r.avg_saves != null ? Math.round(r.avg_saves) : null} /></td>
+                      <td className="pr-3 py-1">{formatEngagement(r.engagement_rate)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       <div className="flex flex-wrap gap-3 items-end text-sm">
         <label className="flex flex-col gap-1">
           <span className="text-xs text-muted-foreground">Cuenta</span>
@@ -427,6 +627,66 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
           >
             <option value="">Todas</option>
             {data.categories.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Productor</span>
+          <select
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={producerFilter}
+            onChange={(e) => setProducerFilter(e.target.value)}
+          >
+            <option value="">Todos</option>
+            {data.producers.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Estilo</span>
+          <select
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={styleFilter}
+            onChange={(e) => setStyleFilter(e.target.value)}
+          >
+            <option value="">Todos</option>
+            {data.styles.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Serie</span>
+          <select
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={seriesFilter}
+            onChange={(e) => setSeriesFilter(e.target.value)}
+          >
+            <option value="">Todas</option>
+            {data.seriesList.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Tag</span>
+          <select
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={tagFilter}
+            onChange={(e) => setTagFilter(e.target.value)}
+          >
+            <option value="">Todos</option>
+            {data.allTags.map((c) => (
               <option key={c} value={c}>
                 {c}
               </option>
@@ -463,6 +723,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
               <th className="p-2">{sortLabel('published_at', 'Fecha')}</th>
               <th className="p-2">Tipo</th>
               <th className="p-2">Miniatura</th>
+              <th className="p-2">Meta</th>
               <th className="p-2">Categoría</th>
               <th className="p-2">Tema / idea</th>
               <th className="p-2">Enlaces</th>
@@ -502,6 +763,16 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                     </td>
                     <td className="p-2" onClick={(e) => e.stopPropagation()}>
                       <RendimientoThumb post={p} />
+                    </td>
+                    <td className="p-2">
+                      <div className="flex flex-wrap gap-1 max-w-[10rem]">
+                        {p.producer && <MetaBadge>{p.producer}</MetaBadge>}
+                        {p.style && <MetaBadge>{p.style}</MetaBadge>}
+                        {p.duration_sec != null && <MetaBadge>{Math.round(p.duration_sec)}s</MetaBadge>}
+                        {!p.producer && !p.style && p.duration_sec == null && (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </div>
                     </td>
                     <td className="p-2">{p.category ?? '—'}</td>
                     <td className="p-2" onClick={(e) => e.stopPropagation()}>
@@ -545,7 +816,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                   </tr>
                   {open && (
                     <tr className="bg-muted/10">
-                      <td colSpan={16} className="p-3">
+                      <td colSpan={17} className="p-3">
                         {loadingHistory && (
                           <p className="text-xs text-muted-foreground flex items-center gap-1.5 mb-2">
                             <Loader2 className="size-3 animate-spin" /> Cargando historial…
@@ -597,6 +868,13 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                               </tbody>
                             </table>
                           </div>
+                          <MetadataDetailPanel
+                            metadata={
+                              fullMetaByPost[p.id] !== undefined
+                                ? fullMetaByPost[p.id]
+                                : p.metadata
+                            }
+                          />
                         </div>
                       </td>
                     </tr>
@@ -606,7 +884,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
             })}
             {filtered.length === 0 && (
               <tr>
-                <td colSpan={16} className="p-6 text-center text-muted-foreground">
+                <td colSpan={17} className="p-6 text-center text-muted-foreground">
                   No hay posts publicados con estos filtros.
                 </td>
               </tr>
