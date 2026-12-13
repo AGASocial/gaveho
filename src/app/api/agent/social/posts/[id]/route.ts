@@ -8,6 +8,12 @@ import {
   isValidAgentPostId,
   parseAgentPatchBody,
 } from '@/lib/social/agent-post-edit'
+import {
+  clearSocialPostMetadata,
+  patchSocialPostMetadata,
+  PostError,
+} from '@/lib/social/posts'
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { supabaseAdmin } from '@/lib/supabase'
 
 export const dynamic = 'force-dynamic'
@@ -23,15 +29,27 @@ type PostRow = {
   media_type: string
   cover_url: string | null
   scheduled_at: string | null
+  metadata?: Record<string, unknown> | null
 }
+
+const SELECT_WITH_META =
+  'id,account_id,status,caption,media_urls,media_type,cover_url,scheduled_at,metadata'
+const SELECT_NO_META = 'id,account_id,status,caption,media_urls,media_type,cover_url,scheduled_at'
 
 async function getPost(postId: string): Promise<{ ok: true; post: PostRow | null } | { ok: false }> {
   try {
-    const { data, error } = await supabaseAdmin()
+    let { data, error } = await supabaseAdmin()
       .from('gaveho_social_posts')
-      .select('id,account_id,status,caption,media_urls,media_type,cover_url,scheduled_at')
+      .select(SELECT_WITH_META)
       .eq('id', postId)
       .maybeSingle<PostRow>()
+    if (error && isUndefinedColumnError(error)) {
+      ;({ data, error } = await supabaseAdmin()
+        .from('gaveho_social_posts')
+        .select(SELECT_NO_META)
+        .eq('id', postId)
+        .maybeSingle<PostRow>())
+    }
     if (error) {
       console.error('[agent-social] getPost error:', error)
       return { ok: false }
@@ -43,7 +61,24 @@ async function getPost(postId: string): Promise<{ ok: true; post: PostRow | null
   }
 }
 
-// PATCH /api/agent/social/posts/{id} - Edit a scheduled post
+function postResponse(row: PostRow) {
+  return {
+    id: row.id,
+    account_id: row.account_id,
+    status: row.status,
+    caption: row.caption,
+    scheduled_at: row.scheduled_at,
+    media_urls: row.media_urls,
+    media_type: row.media_type,
+    ...(row.media_type === 'reel' ? { cover_url: row.cover_url } : {}),
+    metadata: row.metadata ?? null,
+  }
+}
+
+// PATCH /api/agent/social/posts/{id}
+// Editable fields (caption/scheduled_at/status): draft|scheduled only.
+// metadata: any status (incl. published/publishing/failed). Metadata-only patches
+// do not require draft/scheduled and are independent of publisher claim races.
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
   const scope = await requireAgentApi(request)
   if (scope instanceof NextResponse) return scope
@@ -58,21 +93,60 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
   if (access) return err(access.status, access.error)
   const post = loaded.post!
 
-  if (!canMutateAgentPostStatus(post.status)) {
-    return err(409, `Cannot edit a post that is ${post.status}. Only draft or scheduled posts can be edited.`)
-  }
-
   const body = await request.json().catch(() => null)
   const parsed = parseAgentPatchBody(body, post)
   if (!parsed.ok) return err(parsed.status, parsed.error)
 
-  // Atomically update only if still in draft or scheduled state
+  // Non-editable statuses: only metadata may be patched.
+  if (parsed.hasEditableFields && !canMutateAgentPostStatus(post.status)) {
+    return err(409, `Cannot edit a post that is ${post.status}. Only draft or scheduled posts can be edited (metadata may still be updated).`)
+  }
+
+  let metadataResult: Record<string, unknown> | null =
+    'metadata' in post ? (post.metadata ?? null) : null
+
+  try {
+    if (parsed.metadata) {
+      if (parsed.metadata.kind === 'clear') {
+        await clearSocialPostMetadata(postId)
+        metadataResult = null
+      } else {
+        metadataResult = await patchSocialPostMetadata(
+          postId,
+          parsed.metadata.value,
+          parsed.metadata.kind === 'replace',
+        )
+      }
+    }
+  } catch (e) {
+    if (e instanceof PostError) return err(e.status, e.message)
+    console.error('[agent-social] PATCH metadata error:', e)
+    return err(500, 'Could not update metadata.')
+  }
+
+  if (!parsed.hasEditableFields) {
+    // Reload after metadata-only patch so response fields stay current.
+    const reloaded = await getPost(postId)
+    if (!reloaded.ok || !reloaded.post) {
+      return NextResponse.json(
+        { ...postResponse(post), metadata: metadataResult },
+        { headers: noStoreHeaders },
+      )
+    }
+    return NextResponse.json(
+      { ...postResponse(reloaded.post), metadata: metadataResult },
+      { headers: noStoreHeaders },
+    )
+  }
+
+  // Atomically update editable fields only if still in draft or scheduled state.
+  // Metadata was already applied above (independent of claim status).
   const { data: updated, error } = await supabaseAdmin()
     .from('gaveho_social_posts')
     .update(parsed.updates)
     .eq('id', postId)
     .in('status', ['draft', 'scheduled'])
-    .select('id,account_id,status,caption,scheduled_at,media_urls,media_type,cover_url')
+    .select(SELECT_NO_META)
     .maybeSingle<PostRow>()
 
   if (error) {
@@ -84,16 +158,10 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
   if (!mutation.ok) return err(mutation.status, mutation.error)
   const row = mutation.row
 
-  return NextResponse.json({
-    id: row.id,
-    account_id: row.account_id,
-    status: row.status,
-    caption: row.caption,
-    scheduled_at: row.scheduled_at,
-    media_urls: row.media_urls,
-    media_type: row.media_type,
-    ...(row.media_type === 'reel' ? { cover_url: row.cover_url } : {}),
-  }, { headers: noStoreHeaders })
+  return NextResponse.json(
+    { ...postResponse({ ...row, metadata: metadataResult }), metadata: metadataResult },
+    { headers: noStoreHeaders },
+  )
 }
 
 // DELETE /api/agent/social/posts/{id} - Delete a draft or scheduled post

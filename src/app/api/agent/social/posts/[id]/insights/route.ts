@@ -3,6 +3,7 @@ import { noStoreHeaders } from '@/lib/admin/auth'
 import { requireAgentApi } from '@/lib/social/agent-auth'
 import { agentPostAccessError, isValidAgentPostId } from '@/lib/social/agent-post-edit'
 import { getInstagramInsights, mapInsightsError } from '@/lib/social/instagram-insights'
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { supabaseAdmin } from '@/lib/supabase'
 
 export const dynamic = 'force-dynamic'
@@ -16,15 +17,23 @@ type PostRow = {
   platform: string
   media_type: string
   published_media_id: string | null
+  metadata?: Record<string, unknown> | null
 }
 
 async function getPost(postId: string): Promise<{ ok: true; post: PostRow | null } | { ok: false }> {
   try {
-    const { data, error } = await supabaseAdmin()
+    let { data, error } = await supabaseAdmin()
       .from('gaveho_social_posts')
-      .select('id,account_id,status,platform,media_type,published_media_id')
+      .select('id,account_id,status,platform,media_type,published_media_id,metadata')
       .eq('id', postId)
       .maybeSingle<PostRow>()
+    if (error && isUndefinedColumnError(error)) {
+      ;({ data, error } = await supabaseAdmin()
+        .from('gaveho_social_posts')
+        .select('id,account_id,status,platform,media_type,published_media_id')
+        .eq('id', postId)
+        .maybeSingle<PostRow>())
+    }
     if (error) {
       console.error('[agent-social] insights getPost error:', error)
       return { ok: false }
@@ -63,9 +72,11 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     return err(422, `Insights are not available for ${post.platform} posts.`)
   }
 
+  const metadata = 'metadata' in post ? (post.metadata ?? null) : null
+
   try {
     const insights = await getInstagramInsights(post.account_id, post.published_media_id, post.media_type)
-    return NextResponse.json(insights, { headers: noStoreHeaders })
+    return NextResponse.json({ ...insights, metadata }, { headers: noStoreHeaders })
   } catch (error) {
     const mapped = mapInsightsError(error)
     return err(mapped.status, mapped.error)

@@ -166,6 +166,63 @@ test('parseAgentPatchBody rejects caption over MAX_CAPTION and past scheduled_at
   }
 })
 
+test('parseAgentPatchBody: metadata merge / replace / clear; metadata_replace alone → 422', () => {
+  const merge = parseAgentPatchBody({ metadata: { producer: 'claude', notes: null } }, draft)
+  assert.equal(merge.ok, true)
+  if (merge.ok) {
+    assert.equal(merge.hasEditableFields, false)
+    assert.equal(merge.metadata?.kind, 'merge')
+    if (merge.metadata?.kind === 'merge') {
+      assert.equal(merge.metadata.value.producer, 'claude')
+      assert.equal(Object.prototype.hasOwnProperty.call(merge.metadata.value, 'notes'), true)
+      assert.equal(merge.metadata.value.notes, null)
+    }
+  }
+
+  const replace = parseAgentPatchBody(
+    { metadata: { style: 'toon' }, metadata_replace: true },
+    draft,
+  )
+  assert.equal(replace.ok, true)
+  if (replace.ok) assert.equal(replace.metadata?.kind, 'replace')
+
+  const clear = parseAgentPatchBody({ metadata: null }, draft)
+  assert.equal(clear.ok, true)
+  if (clear.ok) assert.equal(clear.metadata?.kind, 'clear')
+
+  const alone = parseAgentPatchBody({ metadata_replace: true }, draft)
+  assert.equal(alone.ok, false)
+  if (!alone.ok) {
+    assert.equal(alone.status, 422)
+    assert.match(alone.error, /metadata_replace/)
+  }
+})
+
+test('parseAgentPatchBody: metadata + caption on editable post applies both', () => {
+  const r = parseAgentPatchBody({ caption: 'Hi', metadata: { topic: 'x' } }, draft)
+  assert.equal(r.ok, true)
+  if (r.ok) {
+    assert.equal(r.hasEditableFields, true)
+    assert.equal(r.updates.caption, 'Hi')
+    assert.equal(r.metadata?.kind, 'merge')
+  }
+})
+
+test('metadata-only patch is allowed conceptually on published (caller uses hasEditableFields)', () => {
+  const published = { status: 'published', caption: 'x', scheduled_at: null as string | null }
+  const metaOnly = parseAgentPatchBody({ metadata: { producer: 'human' } }, published)
+  assert.equal(metaOnly.ok, true)
+  if (metaOnly.ok) assert.equal(metaOnly.hasEditableFields, false)
+
+  const withCaption = parseAgentPatchBody({ caption: 'nope', metadata: { a: 1 } }, published)
+  assert.equal(withCaption.ok, true)
+  if (withCaption.ok) assert.equal(withCaption.hasEditableFields, true)
+  // Route returns 409 when hasEditableFields && !canMutateAgentPostStatus(published)
+  assert.equal(canMutateAgentPostStatus('published'), false)
+  assert.equal(canMutateAgentPostStatus('publishing'), false)
+  assert.equal(canMutateAgentPostStatus('failed'), false)
+})
+
 test('insights metric list uses views (not impressions/plays) and reel extras', () => {
   const image = insightsMetricsForMediaType('image')
   assert.deepEqual(image, [...MEDIA_INSIGHTS_METRICS])

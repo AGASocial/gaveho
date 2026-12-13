@@ -56,6 +56,7 @@ Returns `id, label, username, platform, api_host, is_active, caption_voice, ...`
 | `images` | array (1–10) | each item is a public `https://` URL (string or `{ "url" }`), `{ "media_path": "agent/…" }` from a [direct upload](#large-files-direct-upload), or `{ "data": "<base64>", "contentType": "image/png" }`. 2 or more images make a carousel. |
 | `mode` | `draft` \| `schedule` \| `publish_now` | default `draft` |
 | `scheduled_at` | ISO 8601 | required for `schedule`; must be at least 1 minute in the future |
+| `metadata` | object | optional producer metadata (see [Post metadata](#post-metadata)); copied to every `also_accounts` post |
 
 ```bash
 # Draft from a URL
@@ -77,9 +78,10 @@ curl -s -X POST "$GAVEHO/api/agent/social/posts" \
 
 Responses:
 
-- `201`: `{ id, account, status, scheduled_at, media_urls }`. When the post is published, the response also has `permalink` and `media_id`.
+- `201`: `{ id, account, status, scheduled_at, media_urls, metadata }`. When the post is published, the response also has `permalink` and `media_id`.
 - `502`: publishing failed. The response has `status: "failed"` and `error`.
-- `422`: validation error.
+- `422`: validation error (including invalid `metadata`).
+- `503`: `metadata` was sent but metadata storage is not available yet.
 - `403`: the API key is not allowed to use that account.
 - `404`: unknown account.
 
@@ -204,25 +206,88 @@ curl -s "$GAVEHO/api/agent/social/posts?status=published&account=gaveho_ai&limit
 ```
 
 `status` can be one of `draft, scheduled, publishing, published, failed`. `limit` defaults to 20 (max 100).
+Each post includes `metadata` (`null` when none).
 
-## Edit a scheduled post
+## Post metadata
+
+Optional JSON object agents attach so the owner can cross-check creative choices against
+performance in `/admin/rendimiento`. Custom keys are allowed; recommended fields:
+
+| field | type | examples |
+| --- | --- | --- |
+| `topic` | string | short subject line |
+| `category` | string | `cine`, `ia`, `dev`, `musica`, `nostalgia`, `producto` |
+| `style` | string | `clay-3d`, `canvas-anim`, `toon`, `talking-head`, `carousel` |
+| `hook` | string | opening line |
+| `script` | string | full script / voiceover |
+| `cta` | string | call to action |
+| `duration_sec` | number ≥ 0 | video length in seconds |
+| `voice` | string | e.g. `elevenlabs:daniel` |
+| `music_style` | string | bed / mood |
+| `producer` | string | `gaveho-bot`, `claude`, `cadenza-videos`, `human` |
+| `series` | string | e.g. `paquete-diario`, `que-pasaria-si` |
+| `tags` | string[] | free-form tags |
+| `sources` | string[] or `{ title?: string, url: string }[]` | references |
+| `notes` | string | internal notes |
+
+**Hard limits (422):** must be a plain JSON object (not an array/string); serialized UTF-8 size ≤ **32 KiB**;
+nesting depth ≤ **8**; no `__proto__` / `constructor` / `prototype` keys at any depth; JSON values only.
+Recommended-field types are checked softly: obviously wrong types (e.g. `tags` not a string array,
+`duration_sec` not a finite number ≥ 0, string fields longer than 20k chars) also return `422`.
+`null` on create is treated as absent (post is created without metadata).
+
+```bash
+curl -s -X POST "$GAVEHO/api/agent/social/posts" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{
+    "account":"gaveho_ai",
+    "caption":"…",
+    "type":"reel",
+    "media_path":"agent/…/clip.mp4",
+    "mode":"draft",
+    "metadata":{
+      "producer":"gaveho-bot",
+      "style":"clay-3d",
+      "category":"cine",
+      "topic":"Qué pasaría si…",
+      "hook":"Imagina esto",
+      "duration_sec":28,
+      "tags":["cine","hipotesis"]
+    }
+  }'
+```
+
+## Edit a post (caption / schedule / metadata)
 
 `PATCH /api/agent/social/posts/{id}`
 
-Edit a draft or scheduled post. Posts that are `publishing`, `published`, or `failed` cannot be edited (returns `409`).
-
 | field | type | notes |
 | --- | --- | --- |
-| `caption` | string | ≤ 2200 chars; required (non-empty) when the resulting status is `scheduled` |
-| `scheduled_at` | ISO 8601 or `null` | Must be at least 1 minute in the future. Set to `null` to move a scheduled post back to draft. |
-| `status` | `draft` \| `scheduled` | Change status to `draft` to pause a scheduled post (clears `scheduled_at`). Change to `scheduled` to schedule a draft (requires a future `scheduled_at` and a non-empty caption). |
+| `caption` | string | ≤ 2200 chars; required (non-empty) when the resulting status is `scheduled`. Only on `draft` / `scheduled`. |
+| `scheduled_at` | ISO 8601 or `null` | Must be at least 1 minute in the future. Set to `null` to move a scheduled post back to draft. Only on `draft` / `scheduled`. |
+| `status` | `draft` \| `scheduled` | Pause (`draft`) or schedule a draft. Only on `draft` / `scheduled`. |
+| `metadata` | object or `null` | Allowed on **any** status (including `published` / `publishing` / `failed`) so you can backfill. See semantics below. |
+| `metadata_replace` | boolean | Only with `metadata`. When `true`, replace the whole object instead of merging. |
 
-Only these fields are accepted; unknown fields return `422`. At least one field must be provided. The final resulting state is validated: `scheduled` always requires a non-null future `scheduled_at` and a caption.
+**Editable fields** (`caption`, `scheduled_at`, `status`) only work on `draft` or `scheduled`. On
+`publishing` / `published` / `failed`, sending those fields returns `409`. A **metadata-only** PATCH
+on those statuses succeeds (and is independent of publisher claim races).
 
-The update is race-safe: if the scheduler picks up the post between your GET and PATCH, the PATCH returns `409`.
+**Metadata semantics:**
+
+- Default = **shallow merge**: top-level keys overwrite/insert; a top-level key set to `null` **deletes** that key; omitted keys stay.
+- `metadata_replace: true` = replace the entire metadata object (top-level null-valued keys are dropped).
+- `metadata: null` = clear all metadata (column → null).
+- `metadata_replace` without `metadata` → `422`.
+
+Unknown fields return `422`. At least one field must be provided. For editable fields, the final
+resulting state is validated: `scheduled` always requires a non-null future `scheduled_at` and a caption.
+
+Editable-field updates are race-safe: if the scheduler picks up the post between load and PATCH, you get `409`.
+Metadata patches do not use that claim check.
 
 ```bash
-# Update caption
+# Update caption (draft/scheduled only)
 curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
   -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
   -d '{"caption":"Updated caption text"}'
@@ -236,13 +301,34 @@ curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
 curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
   -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
   -d '{"status":"draft"}'
+
+# Backfill metadata on a published post (merge)
+curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"metadata":{"producer":"claude","style":"talking-head","series":"paquete-diario"}}'
+
+# Delete one metadata key
+curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"metadata":{"notes":null}}'
+
+# Replace entire metadata
+curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"metadata":{"producer":"human","topic":"manual"},"metadata_replace":true}'
+
+# Clear all metadata
+curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"metadata":null}'
 ```
 
 Responses:
 
-- `200`: `{ id, account_id, status, caption, scheduled_at, media_urls, media_type, ... }`. The updated post.
-- `409`: Post is no longer editable (may be `publishing`, `published`, `failed`, or picked up by the scheduler).
-- `422`: Validation error (e.g. caption too long, scheduled_at in the past).
+- `200`: `{ id, account_id, status, caption, scheduled_at, media_urls, media_type, metadata, ... }`. The updated post.
+- `409`: Editable fields on a non-editable status, or post picked up by the scheduler during an editable PATCH.
+- `422`: Validation error (e.g. caption too long, scheduled_at in the past, bad metadata).
+- `503`: Metadata write requested but storage is not available yet.
 - `403`: The API key is not allowed to access that post.
 - `404`: Post not found.
 
@@ -271,6 +357,7 @@ Responses:
 `GET /api/agent/social/posts/{id}/insights`
 
 Fetch Instagram insights for a published post via the Instagram Graph API.
+The JSON also includes `metadata` (`null` when none).
 
 **Requirements:**
 - Post must be `published`

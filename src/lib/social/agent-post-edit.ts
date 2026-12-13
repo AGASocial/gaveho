@@ -1,9 +1,11 @@
 import { scopeAllows, type AgentScope } from './agent-keys'
+import { validateMetadata } from './post-metadata'
 import { MAX_CAPTION } from './validation'
 
 export const AGENT_POST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-const PATCH_ALLOWED_FIELDS = new Set(['caption', 'scheduled_at', 'status'])
+const PATCH_EDITABLE_FIELDS = new Set(['caption', 'scheduled_at', 'status'])
+const PATCH_ALLOWED_FIELDS = new Set([...PATCH_EDITABLE_FIELDS, 'metadata', 'metadata_replace'])
 
 export type EditablePost = {
   status: string
@@ -16,6 +18,15 @@ export type PatchUpdates = {
   scheduled_at?: string | null
   status?: 'draft' | 'scheduled'
 }
+
+export type MetadataPatchOp =
+  | { kind: 'clear' }
+  | { kind: 'merge'; value: Record<string, unknown> }
+  | { kind: 'replace'; value: Record<string, unknown> }
+
+export type ParsedAgentPatch =
+  | { ok: true; updates: PatchUpdates; metadata: MetadataPatchOp | null; hasEditableFields: boolean }
+  | { ok: false; status: number; error: string }
 
 export function isValidAgentPostId(id: string): boolean {
   return Boolean(id) && AGENT_POST_ID_RE.test(id)
@@ -54,15 +65,23 @@ export function interpretAtomicMutation<T>(
 }
 
 /**
- * Validate a PATCH body against the current post and return the DB updates.
- * Validates the FINAL resulting state: scheduled requires a non-null future scheduled_at
+ * Validate a PATCH body against the current post and return DB updates + optional metadata op.
+ *
+ * Editable fields (caption, scheduled_at, status): only for draft/scheduled (caller enforces 409).
+ * Metadata: allowed on any status. Semantics:
+ * - default = shallow merge (top-level keys overwrite/insert; top-level null deletes key)
+ * - metadata_replace: true = replace entire object (null-valued keys dropped)
+ * - metadata: null = clear all (column → null)
+ * - metadata_replace without metadata → 422
+ *
+ * Validates the FINAL resulting editable state: scheduled requires a non-null future scheduled_at
  * and a non-empty caption (same rule as parseCreatePost).
  */
 export function parseAgentPatchBody(
   body: unknown,
   post: EditablePost,
   now = new Date(),
-): { ok: true; updates: PatchUpdates } | { ok: false; status: number; error: string } {
+): ParsedAgentPatch {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { ok: false, status: 400, error: 'Body must be JSON.' }
   }
@@ -73,7 +92,32 @@ export function parseAgentPatchBody(
     return { ok: false, status: 422, error: `Unknown field(s): ${unknown.join(', ')}.` }
   }
 
+  if ('metadata_replace' in raw && !('metadata' in raw)) {
+    return { ok: false, status: 422, error: 'metadata_replace requires metadata.' }
+  }
+  if ('metadata_replace' in raw && typeof raw.metadata_replace !== 'boolean') {
+    return { ok: false, status: 422, error: 'metadata_replace must be a boolean.' }
+  }
+
+  let metadata: MetadataPatchOp | null = null
+  if ('metadata' in raw) {
+    if (raw.metadata === null) {
+      if (raw.metadata_replace === true) {
+        return { ok: false, status: 422, error: 'metadata_replace cannot be used with metadata: null (clear).' }
+      }
+      metadata = { kind: 'clear' }
+    } else {
+      const validated = validateMetadata(raw.metadata, { allowTopLevelNulls: true })
+      if (!validated.ok) return { ok: false, status: 422, error: validated.error }
+      metadata =
+        raw.metadata_replace === true
+          ? { kind: 'replace', value: validated.value }
+          : { kind: 'merge', value: validated.value }
+    }
+  }
+
   const updates: PatchUpdates = {}
+  const hasEditableFields = [...PATCH_EDITABLE_FIELDS].some((k) => k in raw)
 
   if ('caption' in raw) {
     if (typeof raw.caption !== 'string') return { ok: false, status: 422, error: 'caption must be a string.' }
@@ -116,26 +160,28 @@ export function parseAgentPatchBody(
     }
   }
 
-  if (Object.keys(updates).length === 0) {
+  if (!hasEditableFields && !metadata) {
     return { ok: false, status: 422, error: 'No valid fields to update.' }
   }
 
-  const finalStatus = updates.status ?? post.status
-  const finalScheduledAt = 'scheduled_at' in updates ? updates.scheduled_at ?? null : post.scheduled_at
-  const finalCaption = updates.caption ?? post.caption
+  if (hasEditableFields) {
+    const finalStatus = updates.status ?? post.status
+    const finalScheduledAt = 'scheduled_at' in updates ? updates.scheduled_at ?? null : post.scheduled_at
+    const finalCaption = updates.caption ?? post.caption
 
-  if (finalStatus === 'scheduled') {
-    if (!finalScheduledAt) {
-      return { ok: false, status: 422, error: 'Cannot set status to scheduled without a scheduled_at time.' }
-    }
-    const when = new Date(finalScheduledAt)
-    if (Number.isNaN(when.getTime()) || when.getTime() < now.getTime() + 60_000) {
-      return { ok: false, status: 422, error: 'scheduled_at must be at least 1 minute in the future.' }
-    }
-    if (!finalCaption.trim()) {
-      return { ok: false, status: 422, error: 'Caption is required to publish.' }
+    if (finalStatus === 'scheduled') {
+      if (!finalScheduledAt) {
+        return { ok: false, status: 422, error: 'Cannot set status to scheduled without a scheduled_at time.' }
+      }
+      const when = new Date(finalScheduledAt)
+      if (Number.isNaN(when.getTime()) || when.getTime() < now.getTime() + 60_000) {
+        return { ok: false, status: 422, error: 'scheduled_at must be at least 1 minute in the future.' }
+      }
+      if (!finalCaption.trim()) {
+        return { ok: false, status: 422, error: 'Caption is required to publish.' }
+      }
     }
   }
 
-  return { ok: true, updates }
+  return { ok: true, updates, metadata, hasEditableFields }
 }

@@ -21,6 +21,11 @@ export type CreatePostInput = {
   tiktok: TikTokOptions | null
   /** Extra accounts (e.g. a TikTok account next to an Instagram one) that get their own copy of the post. */
   alsoAccountIds: string[]
+  /**
+   * Optional agent/producer metadata (plain JSON object). Propagated to also_accounts copies.
+   * Validated by {@link validateMetadata} before reaching createSocialPost.
+   */
+  metadata?: Record<string, unknown> | null
 }
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -82,5 +87,28 @@ export function parseCreatePost(
     scheduledAt = d.toISOString()
   }
   if (mode !== 'draft' && !caption) return { ok: false, error: 'Caption is required to publish.' }
-  return { ok: true, value: { accountId, caption, mediaUrls, mode, scheduledAt, mediaType, coverUrl, thumbOffset, shareToFeed, tiktok: tiktokParsed.value, alsoAccountIds } }
+  // metadata is validated separately (agent route) and passed through when present.
+  const metadata =
+    b.metadata != null && typeof b.metadata === 'object' && !Array.isArray(b.metadata)
+      ? (b.metadata as Record<string, unknown>)
+      : b.metadata === null
+        ? null
+        : undefined
+  return {
+    ok: true,
+    value: {
+      accountId,
+      caption,
+      mediaUrls,
+      mode,
+      scheduledAt,
+      mediaType,
+      coverUrl,
+      thumbOffset,
+      shareToFeed,
+      tiktok: tiktokParsed.value,
+      alsoAccountIds,
+      ...(metadata !== undefined ? { metadata } : {}),
+    },
+  }
 }
