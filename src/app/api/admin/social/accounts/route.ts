@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server'
 import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { withAccountPublicColumns } from '@/lib/social/store'
-import { removeAgentUploads, revokeTikTokToken } from '@/lib/social/account-cleanup'
+import { removeAgentUploads, revokeTikTokToken, revokeYouTubeToken } from '@/lib/social/account-cleanup'
 
 export async function GET() {
   const guard = await requireAdminApi()
@@ -47,6 +47,7 @@ export async function DELETE(request: Request) {
   if (error) return NextResponse.json({ error: 'Could not remove account.' }, { status: 500, headers: noStoreHeaders })
   await Promise.allSettled([
     account?.platform === 'tiktok' ? revokeTikTokToken(account) : Promise.resolve(),
+    account?.platform === 'youtube' ? revokeYouTubeToken(account) : Promise.resolve(),
     removeAgentUploads(id),
   ])
   return NextResponse.json({ ok: true }, { headers: noStoreHeaders })

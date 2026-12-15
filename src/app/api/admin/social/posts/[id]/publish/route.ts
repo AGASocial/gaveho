@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server'
 import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { type ClaimedPost, publishClaimedPost } from '@/lib/social/store'
-import { YOUTUBE_SESSION_CLEAR } from '@/lib/social/youtube-store'
+import { YOUTUBE_FRESH_CLAIM_RESET } from '@/lib/social/youtube-store'
 
 export const maxDuration = 60
 
@@ -29,16 +29,18 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
     .update({
       status: 'publishing',
       error: null,
-      publish_attempts: (current.publish_attempts ?? 0) + 1,
       last_attempt_at: new Date().toISOString(),
       // A stuck row keeps its container / TikTok publish_id / YouTube session so the retry resumes.
-      // Fresh claim from draft/scheduled/failed clears YouTube session so retry starts clean.
+      // Fresh claim from draft/scheduled/failed clears YouTube session and resets publish_attempts
+      // so a post is never permanently dead after the attempt ceiling.
       ...(stale
-        ? {}
+        ? { publish_attempts: (current.publish_attempts ?? 0) + 1 }
         : {
             container_id: null,
             container_created_at: null,
-            ...(current.platform === 'youtube' ? YOUTUBE_SESSION_CLEAR : {}),
+            ...(current.platform === 'youtube'
+              ? YOUTUBE_FRESH_CLAIM_RESET
+              : { publish_attempts: (current.publish_attempts ?? 0) + 1 }),
           }),
     })
     .eq('id', id)

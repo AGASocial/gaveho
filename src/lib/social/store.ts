@@ -230,7 +230,20 @@ async function publishYouTubeClaimed(post: ClaimedPost, waitMs: number): Promise
     .select('id')
   if (error) throw error
   if (!data?.length) {
-    // Another worker already finalized (or status left publishing) — do not report success twice.
+    // Idempotent success: another worker already finalized with the same media id.
+    const { data: existing } = await db
+      .from('gaveho_social_posts')
+      .select('status,published_media_id,published_permalink')
+      .eq('id', post.id)
+      .maybeSingle<{ status: string; published_media_id: string | null; published_permalink: string | null }>()
+    if (existing?.status === 'published' && existing.published_media_id === outcome.mediaId) {
+      return {
+        id: post.id,
+        status: 'published',
+        permalink: existing.published_permalink ?? outcome.permalink,
+        mediaId: outcome.mediaId,
+      }
+    }
     console.error('[social] YouTube publish conflict: 0-row update for post', post.id)
     return {
       id: post.id,

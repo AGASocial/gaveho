@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
 import { supabaseAdmin } from '@/lib/supabase'
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { refreshAccountToken } from '@/lib/social/store'
 
 export const maxDuration = 60
@@ -33,15 +34,37 @@ export async function GET(request: Request) {
     .or(`refresh_token_expires_at.is.null,refresh_token_expires_at.lt.${new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()}`)
   if (tiktokError) console.error('[social-token-refresh] could not load TikTok accounts')
   // YouTube: refresh tokens last until revoked; refresh access tokens that expire within 1 day so long gaps don't lose them.
-  const { data: youtube, error: youtubeError } = await supabaseAdmin()
-    .from('gaveho_social_accounts')
-    .select('id')
-    .eq('platform', 'youtube')
-    .eq('is_active', true)
-    .eq('needs_reconnect', false)
-    .not('refresh_token_encrypted', 'is', null)
-    .or(`token_expires_at.is.null,token_expires_at.lt.${new Date(Date.now() + 24 * 3600 * 1000).toISOString()}`)
-  if (youtubeError) console.error('[social-token-refresh] could not load YouTube accounts')
+  const ytCutoff = new Date(Date.now() + 24 * 3600 * 1000).toISOString()
+  let youtube: { id: string }[] | null = null
+  {
+    const primary = await supabaseAdmin()
+      .from('gaveho_social_accounts')
+      .select('id')
+      .eq('platform', 'youtube')
+      .eq('is_active', true)
+      .eq('needs_reconnect', false)
+      .not('refresh_token_encrypted', 'is', null)
+      .or(`token_expires_at.is.null,token_expires_at.lt.${ytCutoff}`)
+    if (
+      primary.error &&
+      isUndefinedColumnError(primary.error) &&
+      (primary.error.message ?? '').toLowerCase().includes('needs_reconnect')
+    ) {
+      console.warn('[social-token-refresh] needs_reconnect column missing; loading YouTube without it')
+      const fallback = await supabaseAdmin()
+        .from('gaveho_social_accounts')
+        .select('id')
+        .eq('platform', 'youtube')
+        .eq('is_active', true)
+        .not('refresh_token_encrypted', 'is', null)
+        .or(`token_expires_at.is.null,token_expires_at.lt.${ytCutoff}`)
+      if (fallback.error) console.error('[social-token-refresh] could not load YouTube accounts')
+      youtube = fallback.data
+    } else {
+      if (primary.error) console.error('[social-token-refresh] could not load YouTube accounts')
+      youtube = primary.data
+    }
+  }
   const results = []
   for (const { id } of [...(data ?? []), ...(tiktok ?? []), ...(youtube ?? [])]) {
     try {

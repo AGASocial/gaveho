@@ -8,8 +8,10 @@ import {
   YOUTUBE_MAX_STALL_CLAIMS,
   YOUTUBE_STATE_COOKIE,
   YouTubeApiError,
+  assertYouTubeUploadSessionUri,
   buildYouTubeAuthorizeUrl,
   initResumableUpload,
+  isTransientYouTubeError,
   isYouTubeAuthError,
   isYouTubeQuotaError,
   parseYouTubeOptions,
@@ -18,6 +20,7 @@ import {
   resolveYouTubeDescription,
   resolveYouTubeTitle,
   streamResumableUpload,
+  uploadResumableChunk,
   youtubeAgentFields,
   youtubeConfig,
   youtubePermalink,
@@ -26,12 +29,14 @@ import {
   CADENZA_AGENT_KEY_PREFIX,
   GAVEHO_AGENT_KEY_NAME,
   GAVEHO_AGENT_KEY_PREFIX,
+  YOUTUBE_FRESH_CLAIM_RESET,
   YOUTUBE_SESSION_CLEAR,
   appendAccountIfMissing,
   assertYouTubeAttemptCeiling,
   assertYouTubeStallCeiling,
   nextYouTubeStallCount,
   selectGavehoAgentKeyForYouTubeGrant,
+  youtubeTokenColumns,
 } from './youtube-store'
 import { parseCreatePost } from './validation'
 import { assertPublicHttpsUrl, SafeFetchError } from './safe-fetch'
@@ -286,13 +291,16 @@ test('initResumableUpload + streamResumableUpload chunk loop (mock fetch)', asyn
   assert.ok(putCount >= 2)
 })
 
-test('quotaExceeded and auth error helpers', () => {
-  const q = new YouTubeApiError('quotaExceeded', 'Cuota', 403, true)
+test('quotaExceeded is retryable:false and not transient', () => {
+  const q = new YouTubeApiError('quotaExceeded', 'Cuota', 403, false)
   const a = new YouTubeApiError('invalid_grant', 'revoked', 401, false)
   assert.equal(isYouTubeQuotaError(q), true)
   assert.equal(isYouTubeAuthError(a), true)
   assert.equal(isYouTubeAuthError(q), false)
+  assert.equal(q.retryable, false)
   assert.equal(a.retryable, false)
+  assert.equal(isTransientYouTubeError(q), false)
+  assert.equal(isTransientYouTubeError(new YouTubeApiError('server', 'x', 503, true)), true)
 })
 
 test('Alto2: auto-grant selection is prefix-exact only; never Cadenza; name-only ignored', () => {
@@ -341,7 +349,7 @@ test('Alto3: terminal failure clears YouTube session fields for a fresh retry', 
   assert.equal(YOUTUBE_SESSION_CLEAR.youtube_upload_stall_count, 0)
 })
 
-test('Alto4: attempt ceiling and stall counter', () => {
+test('Alto: attempt ceiling skipped for session resumes; fresh claim resets attempts', () => {
   assert.equal(YOUTUBE_MAX_PUBLISH_ATTEMPTS, 30)
   assert.equal(YOUTUBE_MAX_STALL_CLAIMS, 3)
   assert.doesNotThrow(() => assertYouTubeAttemptCeiling(30))
@@ -349,6 +357,16 @@ test('Alto4: attempt ceiling and stall counter', () => {
     () => assertYouTubeAttemptCeiling(31),
     (e: unknown) => e instanceof YouTubeApiError && e.code === 'attempt_ceiling' && /límite de intentos/i.test(e.message),
   )
+  // Cron increments publish_attempts on every resume; ceiling must not kill progressing uploads.
+  assert.doesNotThrow(() => assertYouTubeAttemptCeiling(999, { hasUploadSession: true }))
+  assert.throws(
+    () => assertYouTubeAttemptCeiling(31, { hasUploadSession: false }),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'attempt_ceiling',
+  )
+  assert.equal(YOUTUBE_FRESH_CLAIM_RESET.publish_attempts, 1)
+  assert.equal(YOUTUBE_FRESH_CLAIM_RESET.youtube_upload_session_uri, null)
+  assert.equal(YOUTUBE_FRESH_CLAIM_RESET.youtube_bytes_uploaded, null)
+  assert.equal(YOUTUBE_FRESH_CLAIM_RESET.youtube_upload_stall_count, 0)
   assert.equal(nextYouTubeStallCount(100, 200, 2), 0)
   assert.equal(nextYouTubeStallCount(100, 100, 0), 1)
   assert.equal(nextYouTubeStallCount(100, 50, 1), 2)
@@ -357,6 +375,70 @@ test('Alto4: attempt ceiling and stall counter', () => {
     () => assertYouTubeStallCeiling(3),
     (e: unknown) => e instanceof YouTubeApiError && e.code === 'stalled_upload' && /no avanzó/i.test(e.message),
   )
+})
+
+test('assertYouTubeUploadSessionUri: https *.googleapis.com only', () => {
+  assert.equal(
+    assertYouTubeUploadSessionUri('https://www.googleapis.com/upload/youtube/v3/videos?upload_id=1'),
+    'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=1',
+  )
+  assert.match(
+    assertYouTubeUploadSessionUri('https://upload.googleapis.com/foo'),
+    /upload\.googleapis\.com/,
+  )
+  assert.throws(
+    () => assertYouTubeUploadSessionUri('http://www.googleapis.com/x'),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'bad_session_uri',
+  )
+  assert.throws(
+    () => assertYouTubeUploadSessionUri('https://evil.example.com/x'),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'bad_session_uri',
+  )
+  assert.throws(
+    () => assertYouTubeUploadSessionUri('https://googleapis.com.evil.com/x'),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'bad_session_uri',
+  )
+})
+
+test('uploadResumableChunk passes contentType through', async () => {
+  const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=ct'
+  const calls = mockFetch((call) => {
+    if (call.url === session && call.method === 'PUT') {
+      return new Response(null, { status: 308, headers: { range: 'bytes=0-9' } })
+    }
+    return new Response('unexpected', { status: 500 })
+  })
+  await uploadResumableChunk({
+    sessionUri: session,
+    accessToken: 'tok',
+    bytes: new Uint8Array(10),
+    start: 0,
+    total: 100,
+    contentType: 'video/quicktime',
+  })
+  assert.equal(calls[0]?.headers['content-type'], 'video/quicktime')
+})
+
+test('youtubeTokenColumns can omit needs_reconnect for deploy-before-migration writes', () => {
+  const key = Buffer.alloc(32, 7).toString('base64')
+  const prev = process.env.SOCIAL_TOKEN_ENCRYPTION_KEY
+  process.env.SOCIAL_TOKEN_ENCRYPTION_KEY = key
+  try {
+    const tokens = {
+      accessToken: 'a',
+      refreshToken: 'r',
+      expiresAt: new Date().toISOString(),
+      scope: 's',
+      tokenType: 'Bearer',
+    }
+    const withCol = youtubeTokenColumns(tokens)
+    assert.equal(withCol.needs_reconnect, false)
+    const without = youtubeTokenColumns(tokens, null, { includeNeedsReconnect: false })
+    assert.equal('needs_reconnect' in without, false)
+  } finally {
+    if (prev === undefined) delete process.env.SOCIAL_TOKEN_ENCRYPTION_KEY
+    else process.env.SOCIAL_TOKEN_ENCRYPTION_KEY = prev
+  }
 })
 
 test('displayMediaType labels YouTube reels as video', () => {

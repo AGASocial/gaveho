@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server'
 import { cookies } from 'next/headers'
 import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
 import { supabaseAdmin } from '@/lib/supabase'
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { exchangeYouTubeCode, fetchMyYouTubeChannel, YOUTUBE_STATE_COOKIE, youtubeConfig } from '@/lib/social/youtube'
 import { autoGrantYouTubeToGavehoAgent, youtubeTokenColumns } from '@/lib/social/youtube-store'
 
@@ -59,22 +60,39 @@ export async function GET(request: Request) {
       .eq('ig_user_id', channel.channelId)
       .maybeSingle()
 
-    const { data: upserted, error } = await db
+    const baseRow = {
+      platform: 'youtube' as const,
+      api_host: 'youtube' as const,
+      ig_user_id: channel.channelId,
+      username: channel.title,
+      label: existing?.label ?? `YouTube ${channel.title}`,
+      ...(existing ? {} : { is_active: true }),
+    }
+    let { data: upserted, error } = await db
       .from('gaveho_social_accounts')
       .upsert(
-        {
-          platform: 'youtube',
-          api_host: 'youtube',
-          ig_user_id: channel.channelId,
-          username: channel.title,
-          label: existing?.label ?? `YouTube ${channel.title}`,
-          ...(existing ? {} : { is_active: true }),
-          ...youtubeTokenColumns(tokens),
-        },
+        { ...baseRow, ...youtubeTokenColumns(tokens) },
         { onConflict: 'platform,ig_user_id' },
       )
       .select('id')
       .maybeSingle<{ id: string }>()
+    if (
+      error &&
+      isUndefinedColumnError(error) &&
+      (error.message ?? '').toLowerCase().includes('needs_reconnect')
+    ) {
+      console.warn('[social/youtube/callback] needs_reconnect column missing; upserting without it')
+      const retry = await db
+        .from('gaveho_social_accounts')
+        .upsert(
+          { ...baseRow, ...youtubeTokenColumns(tokens, null, { includeNeedsReconnect: false }) },
+          { onConflict: 'platform,ig_user_id' },
+        )
+        .select('id')
+        .maybeSingle<{ id: string }>()
+      upserted = retry.data
+      error = retry.error
+    }
 
     if (error || !upserted?.id) {
       console.error('[social/youtube/callback] upsert failed:', error?.message ?? 'no id')

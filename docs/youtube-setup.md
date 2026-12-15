@@ -44,8 +44,15 @@ message that the env vars are missing.
 
 Apply `supabase/migrations/20261215190000_gaveho_social_youtube.sql` **before** (or with) deploying this
 code. It allows `platform` / `api_host = 'youtube'`, adds `youtube_options`, resumable upload session
-columns (`youtube_upload_session_uri`, `youtube_bytes_uploaded`), `needs_reconnect` on accounts, and
-updates `gaveho_claim_due_social_posts` so the `*/15` publisher cron continues unfinished uploads.
+columns (`youtube_upload_session_uri`, `youtube_bytes_uploaded`, `youtube_upload_stall_count`),
+`needs_reconnect` on accounts, and updates `gaveho_claim_due_social_posts` so the `*/15` publisher cron
+continues unfinished uploads.
+
+`youtube_upload_stall_count` tracks consecutive resume claims with **no byte progress**. After
+`YOUTUBE_MAX_STALL_CLAIMS` (3) stalled claims the post fails so a stuck session cannot loop forever.
+When bytes advance, the stall counter resets to 0. Mid-upload resumes with a session URI are **not**
+subject to the `publish_attempts` ceiling (that ceiling applies to fresh starts only); admin/agent
+retry from `failed`/`draft`/`scheduled` clears the session and resets `publish_attempts` to 1.
 
 ## 4. Connect the channel
 
@@ -53,10 +60,10 @@ updates `gaveho_claim_due_social_posts` so the `*/15` publisher cron continues u
 2. Click **Conectar YouTube** → Google consent → pick the channel's Google account.
 3. Callback upserts `gaveho_social_accounts` (`platform = youtube`, channel id in `ig_user_id`,
    channel title as username/label). Refresh token is stored encrypted.
-4. **Auto-grant:** the new account is appended to the agent key named **GAVEHO Agent**
-   (`gsk_1egJQsdK…`) only. The Cadenza key (`gsk_yWgxPEHj…`) is never granted. If that key is missing,
-   grant is skipped silently (grant manually in Agent API keys). The legacy env key (all accounts) needs
-   no DB grant.
+4. **Auto-grant:** the new account is appended to the agent key whose `key_prefix` is exactly
+   `gsk_1egJQsdK` only (not selected by display name). The Cadenza key (`gsk_yWgxPEHj…`) is never
+   granted. If that key is missing, grant is skipped silently (grant manually in Agent API keys). The
+   legacy env key (all accounts) needs no DB grant.
 
 ## 5. How upload works
 

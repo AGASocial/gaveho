@@ -504,7 +504,7 @@ YouTube accounts (connected in `/admin/social/settings`, see `docs/youtube-setup
 | --- | --- | --- |
 | `title` | yes* | ≤ 100 chars; no control chars; no `<` / `>`. *Falls back to the caption’s first line when omitted. |
 | `description` | no | ≤ 5000 chars; same character rules. Defaults to the full caption. |
-| `tags` | no | `string[]`; total length of all tags ≤ 500. |
+| `tags` | no | `string[]`; comma-joined length `tags.join(',').length` ≤ 500. |
 | `privacyStatus` | no | `"private"` (default) \| `"unlisted"` \| `"public"`. |
 | `playlistId` | no | Added after upload; failure is a warning only. |
 | `categoryId` | no | Default `"28"` (Science & Technology). |

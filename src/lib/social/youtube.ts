@@ -198,7 +198,8 @@ function mapGoogleError(
     (error && 'error_description' in error ? String(error.error_description) : undefined) ||
     'YouTube request failed'
   if (reason === 'quotaExceeded' || reason === 'dailyLimitExceeded') {
-    return new YouTubeApiError('quotaExceeded', 'Cuota diaria de YouTube agotada. Reintenta mañana.', status, true)
+    // Not retryable: hot-looping burns the next day's quota window. Retry tomorrow manually.
+    return new YouTubeApiError('quotaExceeded', 'Cuota diaria de YouTube agotada. Reintenta mañana.', status, false)
   }
   if (status === 401 || reason === 'authError' || reason === 'invalid_grant') {
     return new YouTubeApiError('invalid_grant', 'La conexión de YouTube expiró o fue revocada. Reconecta la cuenta.', status)
@@ -424,7 +425,7 @@ export async function initResumableUpload(input: ResumableInitInput): Promise<st
   }
   const location = res.headers.get('location')
   if (!location) throw new YouTubeApiError('no_upload_uri', 'YouTube did not return an upload session URI.')
-  return location
+  return assertYouTubeUploadSessionUri(location)
 }
 
 export type QueryUploadOffsetResult =
@@ -446,6 +447,32 @@ function parseCompletedUploadBody(json: { id?: string; status?: { privacyStatus?
 }
 
 /**
+ * Resumable session URIs must be https on Google's upload hosts (SSRF guard).
+ * Accepts www.googleapis.com and *.googleapis.com only.
+ */
+export function assertYouTubeUploadSessionUri(rawUri: string): string {
+  let url: URL
+  try {
+    url = new URL(rawUri)
+  } catch {
+    throw new YouTubeApiError('bad_session_uri', 'URI de sesión de YouTube inválida.', 0)
+  }
+  if (url.protocol !== 'https:' || url.username || url.password) {
+    throw new YouTubeApiError('bad_session_uri', 'La URI de sesión de YouTube debe ser https.', 0)
+  }
+  const host = url.hostname.toLowerCase()
+  const ok = host === 'www.googleapis.com' || host === 'googleapis.com' || host.endsWith('.googleapis.com')
+  if (!ok) {
+    throw new YouTubeApiError(
+      'bad_session_uri',
+      'La URI de sesión de YouTube debe apuntar a *.googleapis.com.',
+      0,
+    )
+  }
+  return url.href
+}
+
+/**
  * Query how many bytes YouTube already has (PUT with Content-Range bytes star/total).
  * 308 → incomplete offset; 200/201 → session already finished (parsed video id).
  * Never re-init a finished session — caller must finalize as success.
@@ -455,7 +482,8 @@ export async function queryUploadOffset(
   totalBytes: number,
   accessToken: string,
 ): Promise<QueryUploadOffsetResult> {
-  const res = await fetch(sessionUri, {
+  const safeUri = assertYouTubeUploadSessionUri(sessionUri)
+  const res = await fetch(safeUri, {
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -496,15 +524,18 @@ export async function uploadResumableChunk(input: {
   bytes: Uint8Array
   start: number
   total: number
+  /** Same content type as resumable init (X-Upload-Content-Type). */
+  contentType?: string
 }): Promise<UploadChunkResult> {
   const end = input.start + input.bytes.byteLength - 1
-  const res = await fetch(input.sessionUri, {
+  const safeUri = assertYouTubeUploadSessionUri(input.sessionUri)
+  const res = await fetch(safeUri, {
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${input.accessToken}`,
       'Content-Length': String(input.bytes.byteLength),
       'Content-Range': `bytes ${input.start}-${end}/${input.total}`,
-      'Content-Type': 'video/mp4',
+      'Content-Type': input.contentType || 'video/mp4',
     },
     body: Buffer.from(input.bytes),
     cache: 'no-store',
@@ -540,6 +571,8 @@ export async function streamResumableUpload(input: {
   startOffset: number
   budgetMs: number
   chunkSize?: number
+  /** Same content type as resumable init (passed through to each chunk PUT). */
+  contentType?: string
   /** Fetch a byte range from the source (default: Range header against videoUrl). */
   fetchRange?: (start: number, end: number) => Promise<Uint8Array>
   onProgress?: (bytesUploaded: number) => Promise<void>
@@ -548,6 +581,7 @@ export async function streamResumableUpload(input: {
   if (chunkSize % YOUTUBE_CHUNK_MULTIPLE !== 0) {
     throw new Error('YouTube chunk size must be a multiple of 256 KiB.')
   }
+  const safeUri = assertYouTubeUploadSessionUri(input.sessionUri)
   const deadline = Date.now() + input.budgetMs
   let offset = input.startOffset
   const fetchRange =
@@ -571,11 +605,12 @@ export async function streamResumableUpload(input: {
     const end = Math.min(offset + chunkSize, input.totalBytes) - 1
     const bytes = await fetchRange(offset, end)
     const result = await uploadResumableChunk({
-      sessionUri: input.sessionUri,
+      sessionUri: safeUri,
       accessToken: input.accessToken,
       bytes,
       start: offset,
       total: input.totalBytes,
+      contentType: input.contentType,
     })
     if (result.done) return { ...result, bytesUploaded: input.totalBytes }
     offset = result.nextOffset
@@ -645,7 +680,8 @@ export async function fetchYouTubeVideoStatistics(
 
 export function isTransientYouTubeError(e: unknown) {
   if (!(e instanceof YouTubeApiError)) return true
-  return e.status === 429 || e.status >= 500 || e.code === 'quotaExceeded' || e.retryable
+  // quotaExceeded is intentionally not transient (retryable:false) — wait for the next day.
+  return e.status === 429 || e.status >= 500 || e.retryable
 }
 
 export function isYouTubeAuthError(e: unknown) {

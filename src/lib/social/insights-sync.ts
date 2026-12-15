@@ -461,6 +461,7 @@ export const BANNER_ERROR_PRIORITY: InsightsErrorCode[] = [
   'missing_permission',
   'rate_limited',
   'unsupported_platform',
+  'youtube_error',
 ]
 
 export function pickActionableAccountError<

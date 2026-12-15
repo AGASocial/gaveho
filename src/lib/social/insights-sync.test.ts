@@ -325,6 +325,20 @@ test('pickActionableAccountError: prefers token_expired over newer media_not_fou
     },
   ])
   assert.equal(rate?.error_code, 'rate_limited')
+
+  const yt = pickActionableAccountError([
+    {
+      captured_at: '2026-12-09T14:00:00Z',
+      status: 'error' as const,
+      error_code: 'media_not_found' as const,
+    },
+    {
+      captured_at: '2026-12-09T10:00:00Z',
+      status: 'error' as const,
+      error_code: 'youtube_error' as const,
+    },
+  ])
+  assert.equal(yt?.error_code, 'youtube_error')
 })
 
 test('selectPostsForSync: onlyUncaptured skips lookback re-select for TikTok', () => {

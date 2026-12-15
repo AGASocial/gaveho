@@ -50,16 +50,30 @@ const YT_ACCOUNT_COLS =
 const YT_ACCOUNT_COLS_NO_RECONNECT =
   'id,platform,username,label,is_active,access_token_encrypted,refresh_token_encrypted,token_expires_at'
 
-export function youtubeTokenColumns(tokens: YouTubeTokens, keepRefresh?: string | null) {
+export function youtubeTokenColumns(
+  tokens: YouTubeTokens,
+  keepRefresh?: string | null,
+  opts?: { includeNeedsReconnect?: boolean },
+) {
   const refresh = tokens.refreshToken ?? keepRefresh ?? null
-  return {
+  const cols: Record<string, string | boolean> = {
     access_token_encrypted: encryptToken(tokens.accessToken),
     ...(refresh ? { refresh_token_encrypted: encryptToken(refresh) } : {}),
     token_expires_at: tokens.expiresAt,
     token_scope: tokens.scope,
     token_refreshed_at: new Date().toISOString(),
-    needs_reconnect: false,
   }
+  // Omit when the column is known missing (deploy-before-migration); default includes it.
+  if (opts?.includeNeedsReconnect !== false) cols.needs_reconnect = false
+  return cols
+}
+
+function isNeedsReconnectColumnMissing(error: { code?: string; message?: string } | null | undefined) {
+  return (
+    Boolean(error) &&
+    isUndefinedColumnError(error) &&
+    (error!.message ?? '').toLowerCase().includes('needs_reconnect')
+  )
 }
 
 async function loadYouTubeAccount(accountId: string) {
@@ -71,7 +85,7 @@ async function loadYouTubeAccount(accountId: string) {
     .maybeSingle<YouTubeAccountRow>()
   let data = primary.data
   let error = primary.error
-  if (error && isUndefinedColumnError(error) && (error.message ?? '').toLowerCase().includes('needs_reconnect')) {
+  if (isNeedsReconnectColumnMissing(error)) {
     console.warn('[youtube] needs_reconnect column missing; loading account without it')
     const fallback = await db
       .from('gaveho_social_accounts')
@@ -156,12 +170,30 @@ export async function refreshYouTubeAccount(
         `YouTube token refresh failed (reconnect the account if this persists): ${e instanceof Error ? e.message : 'unknown error'}`,
       )
     }
-    const { data, error } = await db
+    const withReconnect = {
+      ...youtubeTokenColumns(tokens, plainRefresh),
+      token_refresh_locked_until: null,
+    }
+    let { data, error } = await db
       .from('gaveho_social_accounts')
-      .update({ ...youtubeTokenColumns(tokens, plainRefresh), token_refresh_locked_until: null })
+      .update(withReconnect)
       .eq('id', accountId)
       .eq('refresh_token_encrypted', latest.refresh_token_encrypted!)
       .select('id')
+    if (isNeedsReconnectColumnMissing(error)) {
+      console.warn('[youtube] needs_reconnect column missing; refreshing tokens without it')
+      const retry = await db
+        .from('gaveho_social_accounts')
+        .update({
+          ...youtubeTokenColumns(tokens, plainRefresh, { includeNeedsReconnect: false }),
+          token_refresh_locked_until: null,
+        })
+        .eq('id', accountId)
+        .eq('refresh_token_encrypted', latest.refresh_token_encrypted!)
+        .select('id')
+      data = retry.data
+      error = retry.error
+    }
     if (error) throw error
     if (data?.length) return { token: tokens.accessToken, expiresAt: tokens.expiresAt, username: latest.username }
     const winner = await loadYouTubeAccount(accountId)
@@ -256,8 +288,25 @@ export const YOUTUBE_SESSION_CLEAR = {
   youtube_upload_stall_count: 0,
 } as const
 
-/** Throws when publish_attempts exceeds the YouTube ceiling. */
-export function assertYouTubeAttemptCeiling(publishAttempts: number | null | undefined) {
+/**
+ * Fresh admin/agent claim from draft|scheduled|failed: clear session + reset attempts to 1
+ * so a post is never permanently dead after hitting the attempt ceiling.
+ */
+export const YOUTUBE_FRESH_CLAIM_RESET = {
+  ...YOUTUBE_SESSION_CLEAR,
+  publish_attempts: 1,
+} as const
+
+/**
+ * Throws when publish_attempts exceeds the YouTube ceiling.
+ * Skipped for resumes that already have a session URI — those rely on the stall counter
+ * (cron increments publish_attempts on every resume even while bytes advance).
+ */
+export function assertYouTubeAttemptCeiling(
+  publishAttempts: number | null | undefined,
+  opts?: { hasUploadSession?: boolean },
+) {
+  if (opts?.hasUploadSession) return
   if ((publishAttempts ?? 0) > YOUTUBE_MAX_PUBLISH_ATTEMPTS) {
     throw new YouTubeApiError(
       'attempt_ceiling',
@@ -365,7 +414,9 @@ async function finalizeYouTubeVideo(input: FinalizeInput) {
  */
 export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: number) {
   const db = supabaseAdmin()
-  assertYouTubeAttemptCeiling(post.publish_attempts)
+  assertYouTubeAttemptCeiling(post.publish_attempts, {
+    hasUploadSession: Boolean(post.youtube_upload_session_uri),
+  })
 
   const { token } = await getYouTubeAccessToken(post.account_id)
   const options = post.youtube_options ?? {}
@@ -463,6 +514,7 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
       totalBytes: size,
       startOffset: bytesUploaded,
       budgetMs: waitMs,
+      contentType,
       onProgress: async (n) => {
         await db
           .from('gaveho_social_posts')
@@ -512,7 +564,7 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
         'quotaExceeded',
         'Cuota diaria de YouTube agotada. Reintenta mañana (no reintentar en bucle).',
         403,
-        true,
+        false,
       )
     }
     throw e
