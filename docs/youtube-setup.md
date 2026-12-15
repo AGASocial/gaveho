@@ -78,8 +78,11 @@ session and resets `publish_attempts` to 1.
   continues with a shared per-run deadline so multiple claimed posts cannot exceed the function limit.
 - Automatic recovery: per-request retry with backoff on network / 408 / 429 / 5xx; after a failed chunk,
   a status query (`Content-Range: bytes */TOTAL`) reconciles the true offset; **404/410** recreates the
-  session once per invocation; sessions expire after ~**23 h**.
-- Poll completion with `GET /api/agent/social/posts/<id>` until `status: "published"`.
+  session once per invocation unless the upload is within one chunk of complete (or the final chunk PUT
+  failed) — then the post fails with `outcome_unknown` (check the channel before retrying). Sessions
+  expire after ~**23 h**. Cron only starts YouTube work when remaining run budget ≥ chunk reserve + margin;
+  deferred fresh claims are reset to `scheduled`.
+- Poll completion with `GET /api/agent/social/posts?status=publishing` (or omit `status` and find the post by `id` in the list) until `status: "published"`. There is no per-id GET.
 - On success: `published_media_id` = video id, permalink `https://www.youtube.com/watch?v=<id>`
   (Shorts link when vertical + ≤60s is detected).
 - Optional `playlistId`: `playlistItems.insert` after upload (failure → warning, post still succeeds).

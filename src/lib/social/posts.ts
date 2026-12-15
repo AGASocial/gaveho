@@ -28,6 +28,8 @@ const BASE_POST_COLUMNS_WITH_METADATA = `${BASE_POST_COLUMNS},metadata`
 
 export type CreateOptions = {
   reelWaitMs?: number
+  /** YouTube resumable budget; must fit the route maxDuration (agent/cron use ~200 s). */
+  youtubeBudgetMs?: number
   /** Queue instead of publishing inline: the publisher cron picks it up within ~15 minutes. */
   enqueue?: boolean
 }
@@ -116,7 +118,13 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
   }
   if (queued) return { post, result: { id: post.id, status: 'scheduled' as const, message: 'Queued: the publisher cron publishes it within ~15 minutes.' } }
   if (status !== 'publishing') return { post, result: null }
-  return { post, result: await publishClaimedPost(post, opts) }
+  return {
+    post,
+    result: await publishClaimedPost(post, {
+      reelWaitMs: opts.reelWaitMs,
+      youtubeBudgetMs: opts.youtubeBudgetMs,
+    }),
+  }
 }
 
 export type AccountOutcome =
@@ -145,7 +153,7 @@ export type CreateSocialPostsDeps = {
 export async function createSocialPosts(
   input: CreatePostInput,
   createdBy: string | null,
-  opts: { reelWaitMs?: number; enqueueTikTok?: boolean } = {},
+  opts: { reelWaitMs?: number; youtubeBudgetMs?: number; enqueueTikTok?: boolean } = {},
   deps: CreateSocialPostsDeps = {},
 ): Promise<AccountOutcome[]> {
   const createOne = deps.createOne ?? createSocialPost
@@ -176,6 +184,7 @@ export async function createSocialPosts(
       // Spread copies metadata onto every also_accounts row (independent DB inserts).
       const { post, result } = await createOne({ ...input, accountId: id, alsoAccountIds: [] }, createdBy, {
         reelWaitMs: opts.reelWaitMs,
+        youtubeBudgetMs: opts.youtubeBudgetMs,
         enqueue,
       })
       outcomes.push({ accountId: id, ok: true, post, result })

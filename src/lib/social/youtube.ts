@@ -35,8 +35,14 @@ export const YOUTUBE_CHUNK_MULTIPLE = 256 * 1024
 export const YOUTUBE_UPLOAD_BUDGET_MS = 200_000
 /** Do not start a new chunk when less than this remains in the budget (or estimate from last chunk). */
 export const YOUTUBE_CHUNK_RESERVE_MS = 40_000
+/** Margin above reserve required before starting/resuming upload work in an invocation. */
+export const YOUTUBE_BUDGET_START_MARGIN_MS = 5_000
+/** Minimum budget to init/resume YouTube work (reserve + margin). */
+export const YOUTUBE_MIN_START_BUDGET_MS = YOUTUBE_CHUNK_RESERVE_MS + YOUTUBE_BUDGET_START_MARGIN_MS
 
-/** Retry delays (ms) before attempts 2 and 3; jitter applied at call site. */
+/**
+ * Retry delays (ms) between attempts. Attempts = delays.length + 1 (initial try + one sleep per delay).
+ */
 export const YOUTUBE_RETRY_DELAYS_MS = [500, 1_500, 4_000] as const
 
 export const YOUTUBE_TITLE_MAX = 100
@@ -591,19 +597,57 @@ async function withYouTubeRetries<T>(
   deps: ReturnType<typeof resolveDeps>,
   fn: () => Promise<T>,
 ): Promise<T> {
+  const maxAttempts = YOUTUBE_RETRY_DELAYS_MS.length + 1
   let last: unknown
-  for (let attempt = 0; attempt < YOUTUBE_RETRY_DELAYS_MS.length; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       return await fn()
     } catch (e) {
       last = e
-      if (!isPerRequestRetryable(e) || attempt >= YOUTUBE_RETRY_DELAYS_MS.length - 1) throw e
+      if (!isPerRequestRetryable(e) || attempt >= maxAttempts - 1) throw e
       const base = YOUTUBE_RETRY_DELAYS_MS[attempt]!
       const jittered = Math.round(base * (0.5 + deps.random()))
       await deps.sleep(jittered)
     }
   }
   throw last instanceof Error ? last : new Error(`${label} failed`)
+}
+
+/**
+ * True when confirmed/known offset is within one chunk of total — a lost final response
+ * may already have completed the upload on Google's side.
+ */
+export function isYouTubeNearCompleteUpload(
+  bytesUploaded: number,
+  totalBytes: number,
+  chunkSize = YOUTUBE_CHUNK_SIZE,
+): boolean {
+  if (totalBytes <= 0) return false
+  return bytesUploaded >= Math.max(0, totalBytes - chunkSize)
+}
+
+/**
+ * Whether a 404/410 session_expired should recreate the resumable session.
+ * Near-complete uploads (or a failed final-chunk PUT) must not recreate — that can duplicate the video.
+ */
+export function shouldRecreateYouTubeSessionOnExpired(input: {
+  bytesUploaded: number
+  totalBytes: number
+  wasFinalChunkPut?: boolean
+  chunkSize?: number
+}): boolean {
+  if (input.wasFinalChunkPut) return false
+  if (isYouTubeNearCompleteUpload(input.bytesUploaded, input.totalBytes, input.chunkSize)) return false
+  return true
+}
+
+export function youtubeOutcomeUnknownError(status = 0) {
+  return new YouTubeApiError(
+    'outcome_unknown',
+    'No se pudo confirmar el resultado de la subida a YouTube. Revisa el canal antes de reintentar.',
+    status,
+    false,
+  )
 }
 
 /**
@@ -704,6 +748,16 @@ export async function uploadResumableChunk(input: {
       return { done: true, videoId: json.id, privacyStatus: json.status?.privacyStatus ?? null }
     }
     if (res.status === 404 || res.status === 410) {
+      const wasFinalChunkPut = end === input.total - 1
+      if (
+        !shouldRecreateYouTubeSessionOnExpired({
+          bytesUploaded: input.start,
+          totalBytes: input.total,
+          wasFinalChunkPut,
+        })
+      ) {
+        throw youtubeOutcomeUnknownError(res.status)
+      }
       throw new YouTubeApiError(
         'session_expired',
         'La sesión de subida de YouTube expiró o ya no existe. Reintenta la publicación.',
@@ -876,6 +930,15 @@ export async function streamResumableUpload(input: {
   throw new YouTubeApiError('upload_incomplete', 'YouTube upload ended without a video id.')
 }
 
+/**
+ * After a successful incomplete status query, prefer Google's offset (including 0).
+ * Never use `|| fallback` — that treats a real 0 as missing.
+ */
+export function reconciledUploadOffset(statusBytesUploaded: number, fallbackOffset: number): number {
+  if (typeof statusBytesUploaded === 'number') return statusBytesUploaded
+  return fallbackOffset
+}
+
 async function reconcileAfterChunkFailure(
   sessionUri: string,
   totalBytes: number,
@@ -887,7 +950,7 @@ async function reconcileAfterChunkFailure(
   if (status.status === 'complete') {
     return { done: true, videoId: status.videoId, privacyStatus: status.privacyStatus }
   }
-  return { done: false, nextOffset: status.bytesUploaded || fallbackOffset }
+  return { done: false, nextOffset: reconciledUploadOffset(status.bytesUploaded, fallbackOffset) }
 }
 
 export async function addVideoToPlaylist(accessToken: string, playlistId: string, videoId: string) {

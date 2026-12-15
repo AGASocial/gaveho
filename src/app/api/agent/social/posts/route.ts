@@ -8,7 +8,7 @@ import { parseOptionalCreateMetadata, truncateMetadataForList } from '@/lib/soci
 import { type AccountOutcome, createSocialPosts, listSocialPosts, multiStatus, outcomeStatus, PostError } from '@/lib/social/posts'
 import { socialMediaPrefix } from '@/lib/social/store'
 import { tiktokAgentFields, type TikTokOptions } from '@/lib/social/tiktok'
-import { youtubeAgentFields, type YouTubeOptions } from '@/lib/social/youtube'
+import { YOUTUBE_UPLOAD_BUDGET_MS, youtubeAgentFields, type YouTubeOptions } from '@/lib/social/youtube'
 import { MAX_MEDIA, parseCreatePost } from '@/lib/social/validation'
 
 // Reel videos (≤ 300 MB) are downloaded and stored before the inline publish attempt.
@@ -215,7 +215,10 @@ export async function POST(request: Request) {
   try {
     // Extra accounts are queued for the cron (never published inline), so one request publishes inline at most once.
     // YouTube uploads are resumable; give inline attempt a solid budget, cron finishes the rest.
-    const created = await createSocialPosts(parsed.value, null, { reelWaitMs: 60_000 })
+    const created = await createSocialPosts(parsed.value, null, {
+      reelWaitMs: 60_000,
+      youtubeBudgetMs: YOUTUBE_UPLOAD_BUDGET_MS,
+    })
     await removeAgentOriginals(originals)
     const name = (id: string) => {
       const a = [account, ...alsoAccounts].find((x) => x.id === id)

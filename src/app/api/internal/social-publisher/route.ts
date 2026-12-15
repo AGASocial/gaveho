@@ -2,17 +2,39 @@ import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { type ClaimedPost, publishClaimedPost } from '@/lib/social/store'
-import { YOUTUBE_UPLOAD_BUDGET_MS } from '@/lib/social/youtube'
+import {
+  deferredClaimResetPatch,
+  RUN_BUDGET_MS,
+  shouldDeferClaimedPost,
+  youtubeBudgetForRemaining,
+} from '@/lib/social/publisher-run'
 
 // Reels may poll Meta for up to 30 s each; YouTube uses ~200 s budget (shared across the run).
 export const maxDuration = 300
 export const dynamic = 'force-dynamic'
 
-/** Leave margin under maxDuration=300 for claim/recovery/response. */
-const RUN_BUDGET_MS = 280_000
-
 /** A 'publishing' row with no container/publish_id this old was interrupted (e.g. a function timeout). */
 const STALE_PUBLISHING_MS = 15 * 60 * 1000
+
+/**
+ * Reset freshly claimed rows (publishing, no container, no YouTube session) back to scheduled
+ * and undo the claim RPC's publish_attempts increment. Mid-upload rows with a session/container
+ * are left publishing for the next cron.
+ */
+async function deferClaimedPosts(posts: ClaimedPost[]) {
+  for (const post of posts) {
+    const { error } = await supabaseAdmin()
+      .from('gaveho_social_posts')
+      .update(deferredClaimResetPatch(post.publish_attempts))
+      .eq('id', post.id)
+      .eq('status', 'publishing')
+      .is('container_id', null)
+      .is('youtube_upload_session_uri', null)
+    if (error) {
+      console.error('[social-publisher] defer reset failed:', { postId: post.id, message: error.message })
+    }
+  }
+}
 
 export async function GET(request: Request) {
   if (!isAuthorizedCron(request)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -48,19 +70,23 @@ export async function GET(request: Request) {
     console.error('[social-publisher] claim failed:', error.message)
     return NextResponse.json({ error: 'Could not claim scheduled posts.' }, { status: 500 })
   }
+  const claimed = (data ?? []) as ClaimedPost[]
   const runDeadline = Date.now() + RUN_BUDGET_MS
   const results = []
-  for (const post of (data ?? []) as ClaimedPost[]) {
+  for (let i = 0; i < claimed.length; i++) {
+    const post = claimed[i]!
     const remaining = runDeadline - Date.now()
-    if (remaining < 10_000) {
-      // Already claimed; next cron resumes publishing rows. Avoid blowing maxDuration.
+    if (shouldDeferClaimedPost(post.platform, remaining)) {
+      // Already claimed; reset fresh rows to scheduled so stale recovery does not fail them.
       console.warn('[social-publisher] run budget exhausted; deferring remaining claimed posts', {
         postId: post.id,
+        platform: post.platform,
         remainingMs: remaining,
       })
+      await deferClaimedPosts(claimed.slice(i))
       break
     }
-    const youtubeBudgetMs = Math.min(YOUTUBE_UPLOAD_BUDGET_MS, Math.max(remaining - 5_000, 10_000))
+    const youtubeBudgetMs = youtubeBudgetForRemaining(remaining)
     results.push(
       await publishClaimedPost(post, {
         reelWaitMs: Math.min(30_000, remaining),

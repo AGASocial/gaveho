@@ -13,12 +13,15 @@ import {
   refreshYouTubeAccessToken,
   resolveYouTubeDescription,
   resolveYouTubeTitle,
+  shouldRecreateYouTubeSessionOnExpired,
   streamResumableUpload,
+  youtubeOutcomeUnknownError,
   youtubeResumeOnTransientError,
   YOUTUBE_AUDIT_NOTE,
   YOUTUBE_DEFAULT_CATEGORY,
   YOUTUBE_MAX_PUBLISH_ATTEMPTS,
   YOUTUBE_MAX_STALL_CLAIMS,
+  YOUTUBE_MIN_START_BUDGET_MS,
   YOUTUBE_UPLOAD_BUDGET_MS,
   YOUTUBE_UPLOADING_MARKER,
   youtubePermalink,
@@ -404,6 +407,20 @@ export function nextYouTubeStallCount(prevBytes: number, bytesUploaded: number, 
   return bytesUploaded > prevBytes ? 0 : stallCount + 1
 }
 
+/**
+ * After an upload attempt in this invocation: bump stall only when work was attempted
+ * (chunks sent or bytes moved). A budget gate that sends zero chunks must not count as a stall.
+ */
+export function nextYouTubeStallCountAfterInvocation(input: {
+  prevBytes: number
+  bytesUploaded: number
+  stallCount: number
+  chunksSent: number
+}): number {
+  if (input.chunksSent === 0 && input.bytesUploaded === input.prevBytes) return input.stallCount
+  return nextYouTubeStallCount(input.prevBytes, input.bytesUploaded, input.stallCount)
+}
+
 export function assertYouTubeStallCeiling(stallCount: number) {
   if (stallCount >= YOUTUBE_MAX_STALL_CLAIMS) {
     throw new YouTubeApiError(
@@ -513,7 +530,7 @@ async function persistNewYouTubeSession(
   postId: string,
   sessionUri: string,
 ): Promise<void> {
-  const { error } = await supabaseAdmin()
+  const { data, error } = await supabaseAdmin()
     .from('gaveho_social_posts')
     .update({
       youtube_upload_session_uri: sessionUri,
@@ -525,7 +542,16 @@ async function persistNewYouTubeSession(
     })
     .eq('id', postId)
     .eq('status', 'publishing')
+    .select('id')
   if (error) throw error
+  if (!data?.length) {
+    throw new YouTubeApiError(
+      'session_persist_failed',
+      'No se pudo guardar la sesión de subida de YouTube (el post ya no está en publishing).',
+      0,
+      false,
+    )
+  }
 }
 
 function isYouTubeSessionExpiredError(e: unknown): boolean {
@@ -580,13 +606,64 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
     return uri
   }
 
+  const recreateOrOutcomeUnknown = async (
+    token: string,
+    size: number,
+    contentType: string,
+    expired: unknown,
+    context: string,
+  ) => {
+    const status = expired instanceof YouTubeApiError ? expired.status : 0
+    if (
+      !shouldRecreateYouTubeSessionOnExpired({
+        bytesUploaded,
+        totalBytes: size,
+      })
+    ) {
+      throw youtubeOutcomeUnknownError(status)
+    }
+    console.warn(`[youtube] session expired ${context}; recreating`, {
+      postId: post.id,
+      status,
+      bytesUploaded,
+      total: size,
+      stallCount,
+    })
+    sessionUri = await initSession(token, size, contentType)
+    bytesUploaded = 0
+    stallCount = 0
+    sessionRecreated = true
+  }
+
   try {
     const { token } = await getYouTubeAccessToken(post.account_id)
     const { size, contentType } = await videoContentLength(post.media_urls[0])
     totalSize = size
 
+    // Never start/resume upload work (or init an empty Google session) without reserve + margin.
+    const remainingBeforeWork = budgetMs - (Date.now() - startedAt)
+    if (remainingBeforeWork < YOUTUBE_MIN_START_BUDGET_MS) {
+      if (!sessionUri) {
+        throw new YouTubeApiError(
+          'insufficient_upload_budget',
+          'No hay tiempo suficiente en esta invocación para iniciar la subida a YouTube.',
+          0,
+          true,
+        )
+      }
+      return { state: 'in_progress' as const, bytesUploaded, sessionUri }
+    }
+
     if (sessionUri && post.container_created_at && Date.now() - new Date(post.container_created_at).getTime() > UPLOAD_TTL_MS) {
-      // TTL exceeded: recreate once this invocation (same path as 404/410).
+      // TTL exceeded: recreate once this invocation (same path as 404/410), unless near-complete.
+      if (
+        !shouldRecreateYouTubeSessionOnExpired({
+          bytesUploaded,
+          totalBytes: size,
+        })
+      ) {
+        throw youtubeOutcomeUnknownError(0)
+      }
       console.warn('[youtube] session TTL exceeded; recreating', {
         postId: post.id,
         bytesUploaded,
@@ -610,17 +687,7 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
         offset = await queryUploadOffset(sessionUri, size, token)
       } catch (e) {
         if (isYouTubeSessionExpiredError(e) && !sessionRecreated) {
-          console.warn('[youtube] session expired on status query; recreating', {
-            postId: post.id,
-            status: e instanceof YouTubeApiError ? e.status : 0,
-            bytesUploaded,
-            total: size,
-            stallCount,
-          })
-          sessionUri = await initSession(token, size, contentType)
-          bytesUploaded = 0
-          stallCount = 0
-          sessionRecreated = true
+          await recreateOrOutcomeUnknown(token, size, contentType, e, 'on status query')
           offset = null
         } else {
           throw e
@@ -639,13 +706,12 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
           })
         }
         bytesUploaded = offset.bytesUploaded
-        stallCount = nextYouTubeStallCount(prevBytes, bytesUploaded, stallCount)
-        assertYouTubeStallCeiling(stallCount)
+        // Persist reconciled offset only; stall is decided after this invocation's upload attempt
+        // so a budget gate that sends zero chunks does not count as a stall.
         await db
           .from('gaveho_social_posts')
           .update({
             youtube_bytes_uploaded: bytesUploaded,
-            youtube_upload_stall_count: stallCount,
             last_attempt_at: new Date().toISOString(),
           })
           .eq('id', post.id)
@@ -662,7 +728,12 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
       )
     }
 
-    const remainingBudget = Math.max(5_000, budgetMs - (Date.now() - startedAt))
+    // Re-check after status query / init: do not start chunks (or count a stall) under reserve.
+    const remainingBudget = budgetMs - (Date.now() - startedAt)
+    if (remainingBudget < YOUTUBE_MIN_START_BUDGET_MS) {
+      return { state: 'in_progress' as const, bytesUploaded, sessionUri }
+    }
+
     let result
     try {
       result = await streamResumableUpload({
@@ -688,19 +759,13 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
         },
       })
     } catch (e) {
+      if (e instanceof YouTubeApiError && e.code === 'outcome_unknown') throw e
       if (isYouTubeSessionExpiredError(e) && !sessionRecreated) {
-        console.warn('[youtube] session expired mid-upload; recreating', {
-          postId: post.id,
-          status: e instanceof YouTubeApiError ? e.status : 0,
-          bytesUploaded,
-          total: size,
-          stallCount,
-        })
-        sessionUri = await initSession(token, size, contentType)
-        bytesUploaded = 0
-        stallCount = 0
-        sessionRecreated = true
-        const retryBudget = Math.max(5_000, budgetMs - (Date.now() - startedAt))
+        await recreateOrOutcomeUnknown(token, size, contentType, e, 'mid-upload')
+        const retryBudget = budgetMs - (Date.now() - startedAt)
+        if (retryBudget < YOUTUBE_MIN_START_BUDGET_MS) {
+          return { state: 'in_progress' as const, bytesUploaded, sessionUri }
+        }
         result = await streamResumableUpload({
           sessionUri,
           accessToken: token,
@@ -735,8 +800,14 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
     )
 
     if (!result.done) {
-      // Bytes advanced this claim → reset stall; otherwise increment (ceiling checked on next resume).
-      stallCount = nextYouTubeStallCount(prevBytes, bytesUploaded, post.youtube_upload_stall_count ?? 0)
+      // Use in-invocation stallCount; budget-only zero-chunk skips must not bump stall.
+      stallCount = nextYouTubeStallCountAfterInvocation({
+        prevBytes,
+        bytesUploaded,
+        stallCount,
+        chunksSent,
+      })
+      assertYouTubeStallCeiling(stallCount)
       await db
         .from('gaveho_social_posts')
         .update({

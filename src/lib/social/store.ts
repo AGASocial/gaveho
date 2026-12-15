@@ -10,7 +10,8 @@ import {
   youtubeFinalizeDbFailureResult,
   YOUTUBE_SESSION_CLEAR,
 } from './youtube-store'
-import { YOUTUBE_UPLOAD_BUDGET_MS, type YouTubeOptions } from './youtube'
+import { deferredClaimResetPatch } from './publisher-run'
+import { YOUTUBE_UPLOAD_BUDGET_MS, YouTubeApiError, type YouTubeOptions } from './youtube'
 import { type ApiHost, createReelContainer, publishInstagramMedia, publishReelContainer, refreshLongLivedToken, waitForReelContainer } from './instagram'
 
 export const SOCIAL_BUCKET = 'gaveho-social'
@@ -209,7 +210,34 @@ async function publishTikTokClaimed(post: ClaimedPost, waitMs: number): Promise<
 async function publishYouTubeClaimed(post: ClaimedPost, waitMs: number): Promise<PublishResult> {
   const db = supabaseAdmin()
   if (post.media_type !== 'reel') throw new Error('YouTube posts must be videos.')
-  const outcome = await publishYouTubePost(post, waitMs)
+  let outcome: Awaited<ReturnType<typeof publishYouTubePost>>
+  try {
+    outcome = await publishYouTubePost(post, waitMs)
+  } catch (e) {
+    // Fresh claim with no session and not enough time to init: restore scheduled so stale recovery
+    // does not mark the row failed.
+    if (
+      e instanceof YouTubeApiError &&
+      e.code === 'insufficient_upload_budget' &&
+      !post.youtube_upload_session_uri &&
+      !post.container_id
+    ) {
+      await db
+        .from('gaveho_social_posts')
+        .update(deferredClaimResetPatch(post.publish_attempts))
+        .eq('id', post.id)
+        .eq('status', 'publishing')
+        .is('container_id', null)
+        .is('youtube_upload_session_uri', null)
+      return {
+        id: post.id,
+        status: 'publishing',
+        containerId: 'youtube:deferred',
+        message: 'YouTube upload deferred for lack of time budget; the publisher cron will retry.',
+      }
+    }
+    throw e
+  }
   if (outcome.state === 'in_progress') {
     await db
       .from('gaveho_social_posts')

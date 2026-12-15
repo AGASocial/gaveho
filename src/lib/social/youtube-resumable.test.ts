@@ -2,14 +2,20 @@ import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   YOUTUBE_CHUNK_MULTIPLE,
+  YOUTUBE_CHUNK_RESERVE_MS,
   YOUTUBE_CHUNK_SIZE,
+  YOUTUBE_MIN_START_BUDGET_MS,
   YouTubeApiError,
   clampUploadOffset,
+  isYouTubeNearCompleteUpload,
   parseResumeIncompleteOffset,
   queryUploadOffset,
+  reconciledUploadOffset,
+  shouldRecreateYouTubeSessionOnExpired,
   streamResumableUpload,
   uploadResumableChunk,
 } from './youtube'
+import { nextYouTubeStallCountAfterInvocation } from './youtube-store'
 
 const realFetch = globalThis.fetch
 afterEach(() => {
@@ -224,6 +230,83 @@ test('budget exhaustion returns in_progress with correct offset', async () => {
   assert.equal(result.done, false)
   assert.equal(result.bytesUploaded, YOUTUBE_CHUNK_SIZE)
   assert.equal(result.chunksSent, 1)
+})
+
+test('budget below reserve sends zero chunks and must not bump stall', async () => {
+  assert.ok(YOUTUBE_MIN_START_BUDGET_MS > YOUTUBE_CHUNK_RESERVE_MS)
+  let puts = 0
+  mockFetch(() => {
+    puts++
+    return new Response(null, { status: 308, headers: { range: 'bytes=0-0' } })
+  })
+  const result = await streamResumableUpload({
+    sessionUri: SESSION,
+    accessToken: 'tok',
+    videoUrl: 'https://example.com/v.mp4',
+    totalBytes: YOUTUBE_CHUNK_SIZE * 2,
+    startOffset: 0,
+    budgetMs: YOUTUBE_CHUNK_RESERVE_MS - 1_000,
+    fetchRange: async (start, end) => new Uint8Array(end - start + 1),
+    deps: { now: () => 1_000_000, sleep: async () => {}, random: () => 0.5 },
+  })
+  assert.equal(result.done, false)
+  assert.equal(result.chunksSent, 0)
+  assert.equal(result.bytesUploaded, 0)
+  assert.equal(puts, 0)
+  assert.equal(
+    nextYouTubeStallCountAfterInvocation({
+      prevBytes: 0,
+      bytesUploaded: 0,
+      stallCount: 2,
+      chunksSent: 0,
+    }),
+    2,
+  )
+})
+
+test('near-complete 404 yields outcome_unknown (no session recreate)', async () => {
+  const total = YOUTUBE_CHUNK_SIZE + 1000
+  const near = total - 100
+  assert.equal(isYouTubeNearCompleteUpload(near, total), true)
+  assert.equal(
+    shouldRecreateYouTubeSessionOnExpired({ bytesUploaded: near, totalBytes: total }),
+    false,
+  )
+  assert.equal(
+    shouldRecreateYouTubeSessionOnExpired({
+      bytesUploaded: 0,
+      totalBytes: total,
+      wasFinalChunkPut: true,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldRecreateYouTubeSessionOnExpired({ bytesUploaded: 0, totalBytes: total }),
+    true,
+  )
+
+  mockFetch(() => new Response(JSON.stringify({ error: { message: 'gone' } }), { status: 404 }))
+  await assert.rejects(
+    uploadResumableChunk({
+      sessionUri: SESSION,
+      accessToken: 'tok',
+      bytes: new Uint8Array(1000),
+      start: YOUTUBE_CHUNK_SIZE,
+      total,
+    }),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'outcome_unknown' && e.status === 404,
+  )
+})
+
+test('status-query offset 0 is honored (not treated as falsy)', async () => {
+  mockFetch(() => new Response(null, { status: 308 }))
+  const mid = await queryUploadOffset(SESSION, 5000, 'tok')
+  assert.equal(mid.status, 'incomplete')
+  if (mid.status === 'incomplete') assert.equal(mid.bytesUploaded, 0)
+
+  // Regression: `0 || fallback` would keep a stale local offset.
+  assert.equal(reconciledUploadOffset(0, 12_345), 0)
+  assert.equal(reconciledUploadOffset(100, 12_345), 100)
 })
 
 test('chunk size must be multiple of 256 KiB; last short chunk Content-Range correct', async () => {

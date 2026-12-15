@@ -544,8 +544,10 @@ Example success fields: `platform: "youtube"`, `permalink`, `media_id` (video id
 cannot finish inside the request budget returns `status: "publishing"` with opaque `container_id` /
 `media_id` `youtube:uploading`. The publisher cron (every ~15 minutes) continues the same session until
 complete. Recovery is automatic: retries with backoff on transient errors, status-query offset
-reconciliation, session re-creation on 404/410, ~23 h session TTL. Poll
-`GET /api/agent/social/posts/<id>` until `status: "published"` (or `failed`).
+reconciliation, session re-creation on 404/410 (except near-complete uploads → `outcome_unknown`;
+check the channel before retrying), ~23 h session TTL. Poll
+`GET /api/agent/social/posts?status=publishing` (list + filters; there is no per-id GET) until
+`status: "published"` (or `failed`).
 
 ### Multi-account results
 

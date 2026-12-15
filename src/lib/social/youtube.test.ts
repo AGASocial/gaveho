@@ -7,6 +7,7 @@ import {
   YOUTUBE_CHUNK_RESERVE_MS,
   YOUTUBE_MAX_PUBLISH_ATTEMPTS,
   YOUTUBE_MAX_STALL_CLAIMS,
+  YOUTUBE_MIN_START_BUDGET_MS,
   YOUTUBE_RETRY_DELAYS_MS,
   YOUTUBE_STATE_COOKIE,
   YOUTUBE_UPLOAD_BUDGET_MS,
@@ -43,6 +44,7 @@ import {
   isYouTubeAccessTokenFresh,
   isYouTubeUploadCompletedFinalizeError,
   nextYouTubeStallCount,
+  nextYouTubeStallCountAfterInvocation,
   resolveYouTubeTransientResumeProgress,
   rethrowYouTubeRefreshFailure,
   selectGavehoAgentKeyForYouTubeGrant,
@@ -536,7 +538,10 @@ test('Alto: attempt ceiling skipped for session resumes; fresh claim resets atte
   assert.equal(YOUTUBE_MAX_STALL_CLAIMS, 5)
   assert.equal(YOUTUBE_UPLOAD_BUDGET_MS, 200_000)
   assert.equal(YOUTUBE_CHUNK_RESERVE_MS, 40_000)
+  assert.equal(YOUTUBE_MIN_START_BUDGET_MS, 45_000)
   assert.deepEqual([...YOUTUBE_RETRY_DELAYS_MS], [500, 1_500, 4_000])
+  // attempts = delays.length + 1 (four tries, three sleeps).
+  assert.equal(YOUTUBE_RETRY_DELAYS_MS.length + 1, 4)
   assert.doesNotThrow(() => assertYouTubeAttemptCeiling(30))
   assert.throws(
     () => assertYouTubeAttemptCeiling(31),
@@ -555,6 +560,34 @@ test('Alto: attempt ceiling skipped for session resumes; fresh claim resets atte
   assert.equal(nextYouTubeStallCount(100, 200, 2), 0)
   assert.equal(nextYouTubeStallCount(100, 100, 0), 1)
   assert.equal(nextYouTubeStallCount(100, 50, 1), 2)
+  // Budget-only zero-chunk invocation must not bump stall.
+  assert.equal(
+    nextYouTubeStallCountAfterInvocation({
+      prevBytes: 100,
+      bytesUploaded: 100,
+      stallCount: 2,
+      chunksSent: 0,
+    }),
+    2,
+  )
+  assert.equal(
+    nextYouTubeStallCountAfterInvocation({
+      prevBytes: 100,
+      bytesUploaded: 100,
+      stallCount: 2,
+      chunksSent: 1,
+    }),
+    3,
+  )
+  assert.equal(
+    nextYouTubeStallCountAfterInvocation({
+      prevBytes: 100,
+      bytesUploaded: 200,
+      stallCount: 2,
+      chunksSent: 1,
+    }),
+    0,
+  )
   assert.doesNotThrow(() => assertYouTubeStallCeiling(4))
   assert.throws(
     () => assertYouTubeStallCeiling(5),
