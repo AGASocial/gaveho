@@ -47,6 +47,23 @@ function blockedHostname(hostname: string) {
   return net.isIP(h) !== 0 && !isPublicAddress(h) // IP literals skip DNS lookup, so check them here
 }
 
+/**
+ * Validate a public https URL without downloading (same host/protocol policy as {@link safeDownload}).
+ * Returns the normalized href or throws {@link SafeFetchError}.
+ */
+export function assertPublicHttpsUrl(rawUrl: string, label = 'URL'): string {
+  let url: URL
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    throw new SafeFetchError(`Invalid ${label.toLowerCase()} URL.`)
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || blockedHostname(url.hostname)) {
+    throw new SafeFetchError(`${label} URLs must be public https URLs.`)
+  }
+  return url.href
+}
+
 type LookupCb = (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void
 
 function safeLookup(hostname: string, options: dns.LookupOptions, callback: LookupCb) {

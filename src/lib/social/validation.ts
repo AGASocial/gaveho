@@ -1,5 +1,6 @@
 import { parseOptionalCreateMetadata } from './post-metadata'
 import { parseTikTokOptions, type TikTokOptions } from './tiktok'
+import { parseYouTubeOptions, type YouTubeOptions } from './youtube'
 
 export const MAX_CAPTION = 2200
 export const MAX_MEDIA = 10
@@ -20,6 +21,8 @@ export type CreatePostInput = {
   shareToFeed: boolean
   /** TikTok settings (used only when the post's account is a TikTok account). */
   tiktok: TikTokOptions | null
+  /** YouTube settings (used only when the post's account is a YouTube account). */
+  youtube: YouTubeOptions | null
   /** Extra accounts (e.g. a TikTok account next to an Instagram one) that get their own copy of the post. */
   alsoAccountIds: string[]
   /**
@@ -74,6 +77,8 @@ export function parseCreatePost(
   }
   const tiktokParsed = parseTikTokOptions(b.tiktok)
   if (!tiktokParsed.ok) return { ok: false, error: tiktokParsed.error }
+  const youtubeParsed = parseYouTubeOptions(b.youtube, caption)
+  if (!youtubeParsed.ok) return { ok: false, error: youtubeParsed.error }
   const alsoRaw = b.alsoAccountIds ?? []
   if (!Array.isArray(alsoRaw) || alsoRaw.some((id) => typeof id !== 'string' || !uuidRe.test(id))) return { ok: false, error: 'alsoAccountIds must be account ids.' }
   const alsoAccountIds = [...new Set(alsoRaw as string[])].filter((id) => id !== accountId)
@@ -88,6 +93,10 @@ export function parseCreatePost(
     scheduledAt = d.toISOString()
   }
   if (mode !== 'draft' && !caption) return { ok: false, error: 'Caption is required to publish.' }
+  // YouTube publish requires a title (explicit or caption first line) once we leave draft.
+  if (mode !== 'draft' && youtubeParsed.value && !youtubeParsed.value.title) {
+    return { ok: false, error: 'youtube.title is required (or provide a caption whose first line is a valid title).' }
+  }
   const metaParsed = parseOptionalCreateMetadata(b)
   if (!metaParsed.ok) return { ok: false, error: metaParsed.error }
   return {
@@ -103,6 +112,7 @@ export function parseCreatePost(
       thumbOffset,
       shareToFeed,
       tiktok: tiktokParsed.value,
+      youtube: youtubeParsed.value,
       alsoAccountIds,
       ...(metaParsed.metadata !== undefined ? { metadata: metaParsed.metadata } : {}),
     },

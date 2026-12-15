@@ -20,6 +20,7 @@ export type InsightsErrorCode =
   | 'meta_error'
   | 'rate_limited'
   | 'unsupported_platform'
+  | 'youtube_error'
 
 export type InsightSnapshot = {
   id: string
@@ -132,8 +133,8 @@ export type RendimientoPayload = {
   metadataSparse: boolean
 }
 
-export function displayMediaType(mediaType: string, mediaUrls: string[]): string {
-  if (mediaType === 'reel') return 'reel'
+export function displayMediaType(mediaType: string, mediaUrls: string[], platform?: string): string {
+  if (mediaType === 'reel') return platform === 'youtube' ? 'video' : 'reel'
   if ((mediaUrls?.length ?? 0) > 1) return 'carrusel'
   return 'imagen'
 }

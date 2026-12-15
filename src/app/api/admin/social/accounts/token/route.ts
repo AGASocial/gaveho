@@ -3,7 +3,7 @@ import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { encryptToken } from '@/lib/social/crypto'
 import { refreshLongLivedToken, resolveTokenAccounts } from '@/lib/social/instagram'
-import { ACCOUNT_PUBLIC_COLUMNS } from '@/lib/social/store'
+import { withAccountPublicColumns } from '@/lib/social/store'
 
 // Add an Instagram account (or replace the token of an existing one) by pasting an access token.
 export async function POST(request: Request) {
@@ -60,7 +60,9 @@ export async function POST(request: Request) {
     const prev = existing?.find((e) => e.ig_user_id === row.ig_user_id)
     if (prev && !(accounts.length === 1 && label)) row.label = prev.label
   }
-  const { data, error } = await db.from('gaveho_social_accounts').upsert(rows, { onConflict: 'platform,ig_user_id' }).select(ACCOUNT_PUBLIC_COLUMNS)
+  const { data, error } = await withAccountPublicColumns((columns) =>
+    db.from('gaveho_social_accounts').upsert(rows, { onConflict: 'platform,ig_user_id' }).select(columns),
+  )
   if (error) {
     console.error('[social/accounts/token] upsert failed:', error.message)
     return NextResponse.json({ error: 'No se pudo guardar la cuenta.' }, { status: 500, headers: noStoreHeaders })

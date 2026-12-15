@@ -8,6 +8,7 @@ import { parseOptionalCreateMetadata, truncateMetadataForList } from '@/lib/soci
 import { type AccountOutcome, createSocialPosts, listSocialPosts, multiStatus, outcomeStatus, PostError } from '@/lib/social/posts'
 import { socialMediaPrefix } from '@/lib/social/store'
 import { tiktokAgentFields, type TikTokOptions } from '@/lib/social/tiktok'
+import { youtubeAgentFields, type YouTubeOptions } from '@/lib/social/youtube'
 import { MAX_MEDIA, parseCreatePost } from '@/lib/social/validation'
 
 // Reel videos (≤ 300 MB) are downloaded and stored before the inline publish attempt.
@@ -35,19 +36,30 @@ export async function GET(request: Request) {
   const limit = Math.min(Math.max(Number(params.get('limit')) || 20, 1), 100)
   try {
     const rows = (await listSocialPosts({ status, accountId, accountIds: scope.accountIds ?? undefined, limit })) ?? []
-    // TikTok rows: expose the delivery mode (draft → inbox / direct) instead of the raw options.
+    // TikTok/YouTube: expose agent-facing fields instead of raw options / upload session state.
     // LIST truncates heavy string fields (~500 chars); full metadata on insights / create / PATCH.
-    const posts = rows.map(({ tiktok_options, ...post }) => {
-      const rawMeta = 'metadata' in post ? (post as { metadata?: unknown }).metadata : undefined
+    const posts = rows.map((row) => {
+      const r = { ...(row as Record<string, unknown>) }
+      const tiktok_options = r.tiktok_options as TikTokOptions | null | undefined
+      const youtube_options = r.youtube_options as YouTubeOptions | null | undefined
+      delete r.tiktok_options
+      delete r.youtube_options
+      delete r.youtube_upload_session_uri
+      delete r.youtube_bytes_uploaded
+      const rawMeta = 'metadata' in r ? r.metadata : undefined
       const { metadata, metadata_truncated } = truncateMetadataForList(rawMeta ?? null)
       const base = {
-        ...post,
+        ...r,
         metadata,
         metadata_truncated,
       }
-      return post.platform === 'tiktok'
-        ? { ...base, ...tiktokAgentFields(tiktok_options as TikTokOptions | null, String(post.status)) }
-        : base
+      if (r.platform === 'tiktok') {
+        return { ...base, ...tiktokAgentFields(tiktok_options ?? null, String(r.status)) }
+      }
+      if (r.platform === 'youtube') {
+        return { ...base, ...youtubeAgentFields(youtube_options ?? null, String(r.status)) }
+      }
+      return base
     })
     return NextResponse.json({ posts }, { headers: noStoreHeaders })
   } catch (e) {
@@ -60,11 +72,12 @@ export async function GET(request: Request) {
 //        images: [url | {data, contentType} | {media_path}] | image_url | media_path   (type 'image')
 //        video | video_url: url | {data, contentType} | {media_path}, or media_path,
 //        cover? | cover_url? | cover_media_path?, thumb_offset?, share_to_feed?  (type 'reel'),
-//        also_accounts?: [username | id]   — same video also posted to these accounts (e.g. TikTok),
+//        also_accounts?: [username | id]   — same video also posted to these accounts (e.g. TikTok / YouTube),
 //        metadata?: object  — optional agent/producer JSON (propagated to also_accounts copies),
 //        tiktok?: { mode: 'draft' (default; upload to the TikTok inbox) | 'direct', privacy_level, disable_comment, disable_duet,
-//                   disable_stitch, is_aigc, brand_content_toggle, brand_organic_toggle }  (post_info fields only apply to 'direct') }
-// TikTok accounts only take videos; `type` defaults to 'reel' when `account` is a TikTok account.
+//                   disable_stitch, is_aigc, brand_content_toggle, brand_organic_toggle }  (post_info fields only apply to 'direct'),
+//        youtube?: { title, description?, tags?, privacyStatus?, playlistId?, categoryId?, madeForKids?, thumbnailUrl? } }
+// TikTok/YouTube accounts only take videos; `type` defaults to 'reel' when `account` is TikTok or YouTube.
 // media_path comes from POST /api/agent/social/uploads and must be under agent/<this account id>/.
 export async function POST(request: Request) {
   const scope = await requireAgentApi(request)
@@ -86,10 +99,13 @@ export async function POST(request: Request) {
     if (!extra.is_active) return err(422, `also_accounts: ${ref} is disabled.`)
     if (extra.id !== account.id && !alsoAccounts.some((a) => a.id === extra.id)) alsoAccounts.push(extra)
   }
-  const type = body.type ?? body.media_type ?? (account.platform === 'tiktok' ? 'reel' : 'image')
+  const videoOnly = account.platform === 'tiktok' || account.platform === 'youtube'
+  const type = body.type ?? body.media_type ?? (videoOnly ? 'reel' : 'image')
   if (type !== 'image' && type !== 'reel') return err(422, "type must be 'image' or 'reel'.")
   const reel = type === 'reel'
-  if (!reel && [account, ...alsoAccounts].some((a) => a.platform === 'tiktok')) return err(422, "TikTok accounts only take videos (type 'reel').")
+  if (!reel && [account, ...alsoAccounts].some((a) => a.platform === 'tiktok' || a.platform === 'youtube')) {
+    return err(422, "TikTok and YouTube accounts only take videos (type 'reel').")
+  }
   const conflict = conflictingMediaSources(body, reel)
   if (conflict) return err(422, `Give only one media source; got ${conflict.join(' and ')}.`)
   const topPath = body.media_path ?? body.mediaPath
@@ -133,6 +149,7 @@ export async function POST(request: Request) {
     thumbOffset: body.thumb_offset ?? null,
     shareToFeed: body.share_to_feed ?? true,
     tiktok: body.tiktok ?? null,
+    youtube: body.youtube ?? null,
     alsoAccountIds: alsoAccounts.map((a) => a.id),
     ...(metaParsed.metadata !== undefined ? { metadata: metaParsed.metadata } : {}),
   }
@@ -186,10 +203,18 @@ export async function POST(request: Request) {
   const tiktokInput = [account, ...alsoAccounts].some((a) => a.platform === 'tiktok') && reel && videoDuration
     ? { ...(typeof body.tiktok === 'object' && body.tiktok ? body.tiktok : {}), video_duration_sec: videoDuration }
     : candidate.tiktok
-  const parsed = parseCreatePost({ ...candidate, tiktok: tiktokInput, mediaUrls, coverUrl }, prefix)
+  const youtubeInput =
+    [account, ...alsoAccounts].some((a) => a.platform === 'youtube') && reel
+      ? {
+          ...(typeof body.youtube === 'object' && body.youtube ? body.youtube : {}),
+          ...(videoDuration ? { video_duration_sec: videoDuration } : {}),
+        }
+      : candidate.youtube
+  const parsed = parseCreatePost({ ...candidate, tiktok: tiktokInput, youtube: youtubeInput, mediaUrls, coverUrl }, prefix)
   if (!parsed.ok) return err(422, parsed.error)
   try {
     // Extra accounts are queued for the cron (never published inline), so one request publishes inline at most once.
+    // YouTube uploads are resumable; give inline attempt a solid budget, cron finishes the rest.
     const created = await createSocialPosts(parsed.value, null, { reelWaitMs: 60_000 })
     await removeAgentOriginals(originals)
     const name = (id: string) => {
@@ -199,6 +224,7 @@ export async function POST(request: Request) {
     const describe = (o: AccountOutcome) => {
       if (!o.ok) return { account: name(o.accountId), account_id: o.accountId, status: 'error', http_status: o.status, error: o.error }
       const { post, result } = o
+      const ytOpts = 'youtube_options' in post ? (post as { youtube_options?: YouTubeOptions | null }).youtube_options : null
       return {
         id: post.id,
         account: name(post.account_id),
@@ -207,6 +233,7 @@ export async function POST(request: Request) {
         type: post.media_type,
         status: result?.status ?? post.status,
         ...(post.platform === 'tiktok' ? tiktokAgentFields(post.tiktok_options, result?.status ?? post.status) : {}),
+        ...(post.platform === 'youtube' ? youtubeAgentFields(ytOpts, result?.status ?? post.status) : {}),
         scheduled_at: post.scheduled_at,
         media_urls: post.media_urls,
         metadata: 'metadata' in post ? ((post as { metadata?: unknown }).metadata ?? null) : metaParsed.metadata ?? null,

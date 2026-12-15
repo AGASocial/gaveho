@@ -491,6 +491,56 @@ TikTok entries also carry `tiktok_mode` and, for drafts, `delivery` and `note`.
 If the same username exists on Instagram and TikTok, refer to the accounts by id.
 `media_path` must still be under `agent/<primary account id>/`.
 
+## YouTube
+
+YouTube accounts (connected in `/admin/social/settings`, see `docs/youtube-setup.md`) show up in
+`GET /api/agent/social/accounts` with `platform: "youtube"`. Scoped keys work the same way.
+
+- YouTube only takes videos; `type` defaults to `reel` for YouTube accounts.
+- `also_accounts` can include a YouTube account next to Instagram/TikTok (same video ingested once).
+- `youtube` (optional object):
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `title` | yes* | ≤ 100 chars; no control chars; no `<` / `>`. *Falls back to the caption’s first line when omitted. |
+| `description` | no | ≤ 5000 chars; same character rules. Defaults to the full caption. |
+| `tags` | no | `string[]`; comma-joined length `tags.join(',').length` ≤ 500. |
+| `privacyStatus` | no | `"private"` (default) \| `"unlisted"` \| `"public"`. |
+| `playlistId` | no | Added after upload; failure is a warning only. |
+| `categoryId` | no | Default `"28"` (Science & Technology). |
+| `madeForKids` | no | Default `false` (`selfDeclaredMadeForKids`). |
+| `thumbnailUrl` | no | https URL; custom thumbs usually need a verified channel (non-fatal if skipped). |
+
+**Important:** until Google audits the API project, uploads are locked to **private** regardless of
+`privacyStatus`. Every create/list response for YouTube includes a `note` stating that.
+
+Quota: ~10,000 units/day; ~1,600 per upload → about **6 uploads/day**. `quotaExceeded` fails the post
+with a Spanish error — retry the next day (do not hot-loop). Revoked tokens → reconnect in admin.
+
+```bash
+export GAVEHO_SOCIAL_AGENT_KEY="gsk_…"
+curl -sS https://www.gaveho.com/api/agent/social/posts \
+  -H "Authorization: Bearer $GAVEHO_SOCIAL_AGENT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "account": "<youtube account id or channel title>",
+    "type": "reel",
+    "media_path": "agent/<account-id>/tutorial.mp4",
+    "caption": "Tutorial: cómo publicar en GAVEHO",
+    "mode": "publish_now",
+    "youtube": {
+      "title": "Tutorial: cómo publicar en GAVEHO",
+      "description": "Paso a paso desde el agent API.",
+      "tags": ["gaveho", "tutorial"],
+      "privacyStatus": "private"
+    }
+  }'
+```
+
+Example success fields: `platform: "youtube"`, `permalink`, `media_id` (video id), `youtube_privacy`,
+`note` (audit / private lock). While uploading: `status: "publishing"` with an opaque `container_id`
+(`youtube:uploading`); the publisher cron finishes large files.
+
 ### Multi-account results
 
 With `also_accounts`, the primary account publishes inline and extra accounts are queued (`status: "scheduled"`, published by the cron within about 15 minutes). Each entry (the primary and each item in `also`) has its own `status`. An account that failed shows `status: "error"`, `http_status` and `error`. The HTTP status is the shared status when all accounts agree, otherwise **207**.

@@ -7,11 +7,13 @@ import { deletableAccountAgentPaths } from './account-cleanup-paths'
 import { refreshTikTokToken, tiktokConfig } from './tiktok'
 
 const TIKTOK_REVOKE_URL = 'https://open.tiktokapis.com/v2/oauth/revoke/'
+const GOOGLE_REVOKE_URL = 'https://oauth2.googleapis.com/revoke'
 const PAGE = 1000
 const REMOVE_BATCH = 100
 const EXPIRY_SKEW_MS = 60 * 1000
 
 type TikTokTokenRow = { access_token_encrypted: string | null; refresh_token_encrypted: string | null; token_expires_at: string | null }
+type YouTubeTokenRow = { refresh_token_encrypted: string | null }
 
 /** Best-effort: revokes the account's TikTok access token, refreshing it first when expired. Never throws. */
 export async function revokeTikTokToken(row: TikTokTokenRow | null | undefined): Promise<void> {
@@ -37,6 +39,24 @@ export async function revokeTikTokToken(row: TikTokTokenRow | null | undefined):
     if (!res.ok) console.warn('[account-cleanup] TikTok revoke failed:', res.status)
   } catch (err) {
     console.warn('[account-cleanup] TikTok revoke error:', err instanceof Error ? err.message : 'unknown')
+  }
+}
+
+/** Best-effort: revokes the YouTube refresh token at Google. Never throws; never logs the token. */
+export async function revokeYouTubeToken(row: YouTubeTokenRow | null | undefined): Promise<void> {
+  if (!row?.refresh_token_encrypted) return
+  try {
+    const token = decryptToken(row.refresh_token_encrypted)
+    const res = await fetch(GOOGLE_REVOKE_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token }),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!res.ok) console.warn('[account-cleanup] YouTube revoke failed:', res.status)
+  } catch (err) {
+    console.warn('[account-cleanup] YouTube revoke error:', err instanceof Error ? err.message : 'unknown')
   }
 }
 

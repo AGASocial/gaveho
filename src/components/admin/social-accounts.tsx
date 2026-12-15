@@ -11,12 +11,13 @@ import { Loader2 } from 'lucide-react'
 type Account = {
   id: string
   platform: string
-  api_host: 'instagram' | 'facebook'
+  api_host: 'instagram' | 'facebook' | 'tiktok' | 'youtube'
   label: string
   username: string | null
   caption_voice: string | null
   token_expires_at: string | null
   is_active: boolean
+  needs_reconnect?: boolean | null
 }
 
 async function json<T>(res: Response): Promise<T> {
@@ -25,7 +26,15 @@ async function json<T>(res: Response): Promise<T> {
   return data as T
 }
 
-export function SocialAccounts({ encryptionConfigured, tiktokConfigured = false }: { encryptionConfigured: boolean; tiktokConfigured?: boolean }) {
+export function SocialAccounts({
+  encryptionConfigured,
+  tiktokConfigured = false,
+  youtubeConfigured = false,
+}: {
+  encryptionConfigured: boolean
+  tiktokConfigured?: boolean
+  youtubeConfigured?: boolean
+}) {
   const [accounts, setAccounts] = useState<Account[]>([])
   const [newLabel, setNewLabel] = useState('')
   const [newToken, setNewToken] = useState('')
@@ -46,9 +55,21 @@ export function SocialAccounts({ encryptionConfigured, tiktokConfigured = false 
     const params = new URLSearchParams(window.location.search)
     const connected = params.get('tiktok') === 'connected'
     const ttError = params.get('tiktok_error')
-    if (connected || ttError) {
+    const ytConnected = params.get('youtube') === 'connected'
+    const ytError = params.get('youtube_error')
+    if (connected || ttError || ytConnected || ytError) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
-      setMessage(connected ? 'TikTok account connected.' : `TikTok connection failed: ${ttError}`)
+      setMessage(
+        connected
+          ? 'Cuenta de TikTok conectada.'
+          : ytConnected
+            ? 'Cuenta de YouTube conectada.'
+            : ttError
+              ? `Falló la conexión de TikTok: ${ttError}`
+              : ytError === 'not_configured'
+                ? 'Falta configurar GOOGLE_YOUTUBE_CLIENT_ID / GOOGLE_YOUTUBE_CLIENT_SECRET en Vercel'
+                : `Falló la conexión de YouTube: ${ytError}`,
+      )
       window.history.replaceState(null, '', window.location.pathname)
     }
     void load()
@@ -127,16 +148,23 @@ export function SocialAccounts({ encryptionConfigured, tiktokConfigured = false 
     })
   }
 
+  const hostLabel = (a: Account) => {
+    if (a.platform === 'tiktok') return 'open.tiktokapis.com · access token auto-refreshes'
+    if (a.platform === 'youtube') return 'googleapis.com/youtube · refresh token encrypted'
+    if (a.api_host === 'facebook') return 'graph.facebook.com'
+    return 'graph.instagram.com'
+  }
+
   return (
     <div className="space-y-6">
       {message ? <p className="text-sm border border-border rounded p-3">{message}</p> : null}
 
       <Card>
         <CardHeader>
-          <CardTitle>Accounts</CardTitle>
+          <CardTitle>Cuentas</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          {accounts.length === 0 ? <p className="text-sm text-muted-foreground">No accounts connected yet.</p> : null}
+          {accounts.length === 0 ? <p className="text-sm text-muted-foreground">Aún no hay cuentas conectadas.</p> : null}
           <ul className="space-y-2">
             {accounts.map((a) => (
               <li key={a.id} className="flex flex-wrap items-center gap-3 text-sm">
@@ -144,24 +172,35 @@ export function SocialAccounts({ encryptionConfigured, tiktokConfigured = false 
                 <span className="font-semibold">{a.label}</span>
                 <span className="text-muted-foreground">@{a.username}</span>
                 <span className="text-muted-foreground">
-                  {a.platform === 'tiktok' ? 'open.tiktokapis.com · access token auto-refreshes' : a.api_host === 'facebook' ? 'graph.facebook.com' : 'graph.instagram.com'}
-                  {a.platform === 'tiktok' ? null : <> · token expires {a.token_expires_at ? new Date(a.token_expires_at).toLocaleDateString() : 'never / unknown'}</>}
+                  {hostLabel(a)}
+                  {a.platform === 'tiktok' || a.platform === 'youtube' ? null : (
+                    <> · token expires {a.token_expires_at ? new Date(a.token_expires_at).toLocaleDateString() : 'never / unknown'}</>
+                  )}
                 </span>
-                {!a.is_active ? <Badge className="bg-zinc-600">disabled</Badge> : null}
+                {!a.is_active ? <Badge className="bg-zinc-600">desactivada</Badge> : null}
+                {a.needs_reconnect ? <Badge className="bg-amber-600">necesita reconectar</Badge> : null}
                 <span className="ml-auto flex gap-2">
-                  {(a.api_host === 'instagram' && a.token_expires_at) || a.platform === 'tiktok' ? (
+                  {a.platform === 'youtube' ? (
+                    <a
+                      href="/api/admin/youtube/connect"
+                      className="inline-flex items-center rounded border border-border px-2 py-1 text-xs hover:bg-muted"
+                    >
+                      Reconectar
+                    </a>
+                  ) : null}
+                  {(a.api_host === 'instagram' && a.token_expires_at) || a.platform === 'tiktok' || a.platform === 'youtube' ? (
                     <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => refreshToken(a.id)}>
-                      refresh token
+                      refrescar token
                     </Button>
                   ) : null}
                   <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => toggleAccount(a)}>
-                    {a.is_active ? 'disable' : 'enable'}
+                    {a.is_active ? 'desactivar' : 'activar'}
                   </Button>
                   <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => editVoice(a)} title={a.caption_voice ?? ''}>
-                    {a.caption_voice ? 'edit voice' : 'set voice'}
+                    {a.caption_voice ? 'editar voz' : 'definir voz'}
                   </Button>
                   <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => removeAccount(a)}>
-                    remove
+                    eliminar
                   </Button>
                 </span>
               </li>
@@ -170,9 +209,27 @@ export function SocialAccounts({ encryptionConfigured, tiktokConfigured = false 
           {encryptionConfigured && tiktokConfigured ? (
             <div className="border-t border-border pt-4">
               <a href="/api/admin/social/tiktok/connect" className="inline-flex items-center rounded border border-border px-3 py-1.5 text-sm hover:bg-muted">
-                Connect TikTok
+                Conectar TikTok
               </a>
-              <p className="text-xs text-muted-foreground mt-1">Opens TikTok to authorize posting; reconnecting the same TikTok user updates its tokens.</p>
+              <p className="text-xs text-muted-foreground mt-1">Abre TikTok para autorizar publicaciones; reconectar el mismo usuario actualiza sus tokens.</p>
+            </div>
+          ) : null}
+          {encryptionConfigured ? (
+            <div className="border-t border-border pt-4">
+              {youtubeConfigured ? (
+                <>
+                  <a href="/api/admin/youtube/connect" className="inline-flex items-center rounded border border-border px-3 py-1.5 text-sm hover:bg-muted">
+                    Conectar YouTube
+                  </a>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    Abre Google para autorizar subidas al canal de YouTube. Reconectar el mismo canal actualiza el refresh token.
+                  </p>
+                </>
+              ) : (
+                <p className="text-sm text-yellow-600">
+                  Falta configurar GOOGLE_YOUTUBE_CLIENT_ID / GOOGLE_YOUTUBE_CLIENT_SECRET en Vercel para conectar YouTube.
+                </p>
+              )}
             </div>
           ) : null}
           {encryptionConfigured ? (
