@@ -697,11 +697,28 @@ export async function fetchYouTubeVideoStatistics(
 const YOUTUBE_TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504])
 
 /**
- * Transient = cron should resume (keep session). Covers 408/429/5xx and plain fetch
- * network/timeout errors. Never quotaExceeded or auth (invalid_grant / 401).
+ * Network/fetch/timeout only — not every unknown Error (those are programming bugs → fail).
+ * Matches TypeError('fetch failed'), AbortError, TimeoutError, ECONN*, and nested `cause`.
+ */
+function isNetworkishYouTubeError(e: unknown): boolean {
+  if (!(e instanceof Error)) return false
+  if (e.name === 'AbortError' || e.name === 'TimeoutError') return true
+  if (e instanceof TypeError) return true
+  const code = (e as NodeJS.ErrnoException).code
+  if (typeof code === 'string' && (code.startsWith('ECONN') || code === 'ETIMEDOUT' || code === 'ENOTFOUND')) {
+    return true
+  }
+  const cause = (e as { cause?: unknown }).cause
+  if (cause && cause !== e) return isNetworkishYouTubeError(cause)
+  return false
+}
+
+/**
+ * Transient = cron should resume (keep session). Covers 408/429/5xx and network/fetch/timeout
+ * errors. Never quotaExceeded, auth (invalid_grant / 401), or unknown programming errors.
  */
 export function isTransientYouTubeError(e: unknown) {
-  if (!(e instanceof YouTubeApiError)) return true // TypeError('fetch failed'), AbortError, etc.
+  if (!(e instanceof YouTubeApiError)) return isNetworkishYouTubeError(e)
   if (e.code === 'quotaExceeded' || e.code === 'invalid_grant' || e.status === 401) return false
   return YOUTUBE_TRANSIENT_STATUSES.has(e.status) || e.status >= 500 || e.retryable
 }

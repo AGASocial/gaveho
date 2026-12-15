@@ -37,6 +37,7 @@ import {
   assertYouTubeAttemptCeiling,
   assertYouTubeStallCeiling,
   nextYouTubeStallCount,
+  resolveYouTubeTransientResumeProgress,
   selectGavehoAgentKeyForYouTubeGrant,
   youtubeTokenColumns,
 } from './youtube-store'
@@ -314,7 +315,36 @@ test('Alto: isTransientYouTubeError covers 408/429/5xx + network; not quota or a
     )
   }
   assert.equal(isTransientYouTubeError(new TypeError('fetch failed')), true)
-  assert.equal(isTransientYouTubeError(new Error('network timeout')), true)
+  assert.equal(
+    isTransientYouTubeError(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+    true,
+  )
+  assert.equal(
+    isTransientYouTubeError(Object.assign(new Error('timed out'), { name: 'TimeoutError' })),
+    true,
+  )
+  assert.equal(
+    isTransientYouTubeError(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })),
+    true,
+  )
+  assert.equal(
+    isTransientYouTubeError(Object.assign(new Error('reset'), { code: 'ECONNRESET' })),
+    true,
+  )
+  // Nested undici cause under a generic Error message.
+  assert.equal(
+    isTransientYouTubeError(
+      Object.assign(new Error('fetch failed'), {
+        cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+      }),
+    ),
+    true,
+  )
+  // Unknown programming errors must fail the post (not resume forever).
+  assert.equal(isTransientYouTubeError(new Error('network timeout')), false)
+  assert.equal(isTransientYouTubeError(new Error('bug in finalize')), false)
+  assert.equal(isTransientYouTubeError(new RangeError('index')), false)
+  assert.equal(isTransientYouTubeError('string boom'), false)
   assert.equal(isTransientYouTubeError(new YouTubeApiError('quotaExceeded', 'Cuota', 403, false)), false)
   assert.equal(isTransientYouTubeError(new YouTubeApiError('invalid_grant', 'revoked', 401, false)), false)
   assert.equal(isTransientYouTubeError(new YouTubeApiError('badRequest', 'nope', 400, false)), false)
@@ -329,8 +359,11 @@ test('Alto: youtubeResumeOnTransientError keeps session for cron; non-transient 
     youtubeResumeOnTransientError(new TypeError('fetch failed'), session, 100),
     { state: 'in_progress', bytesUploaded: 100, sessionUri: session },
   )
-  // No session yet → fail (do not invent a resume).
+  // Programming errors with a session must NOT resume.
+  assert.equal(youtubeResumeOnTransientError(new Error('unexpected null'), session, 50), null)
+  // No session yet → fail (do not invent a resume; outer path marks failed).
   assert.equal(youtubeResumeOnTransientError(new YouTubeApiError('backend', 'x', 503), null, 0), null)
+  assert.equal(youtubeResumeOnTransientError(new TypeError('fetch failed'), null, 0), null)
   // Auth / quota / permanent client errors → fail (store clears session).
   assert.equal(
     youtubeResumeOnTransientError(new YouTubeApiError('invalid_grant', 'revoked', 401), session, 50),
@@ -343,6 +376,63 @@ test('Alto: youtubeResumeOnTransientError keeps session for cron; non-transient 
   assert.equal(
     youtubeResumeOnTransientError(new YouTubeApiError('badRequest', 'nope', 400), session, 50),
     null,
+  )
+})
+
+test('Alto: transient resume increments stall; Math.max bytes; fails at stall ceiling', () => {
+  // queryUploadOffset / mid-stream transient with no byte advance → stall++
+  assert.deepEqual(
+    resolveYouTubeTransientResumeProgress({
+      prevBytes: 1000,
+      localBytes: 1000,
+      persistedBytes: 1000,
+      stallCount: 0,
+    }),
+    { bytesUploaded: 1000, stallCount: 1 },
+  )
+  assert.deepEqual(
+    resolveYouTubeTransientResumeProgress({
+      prevBytes: 1000,
+      localBytes: 1000,
+      persistedBytes: 1000,
+      stallCount: 1,
+    }),
+    { bytesUploaded: 1000, stallCount: 2 },
+  )
+  // Third consecutive stall → stalled_upload Spanish error (do not return in_progress forever).
+  assert.throws(
+    () =>
+      resolveYouTubeTransientResumeProgress({
+        prevBytes: 1000,
+        localBytes: 1000,
+        persistedBytes: 1000,
+        stallCount: 2,
+      }),
+    (e: unknown) =>
+      e instanceof YouTubeApiError &&
+      e.code === 'stalled_upload' &&
+      /no avanzó/i.test(e.message) &&
+      e.message.includes(String(YOUTUBE_MAX_STALL_CLAIMS)),
+  )
+  // Mid-stream: local lagging behind persisted onProgress must not regress bytes.
+  assert.deepEqual(
+    resolveYouTubeTransientResumeProgress({
+      prevBytes: 500,
+      localBytes: 500,
+      persistedBytes: 2500,
+      stallCount: 1,
+    }),
+    { bytesUploaded: 2500, stallCount: 0 },
+  )
+  // Bytes advanced this claim → reset stall even if local was below persisted.
+  assert.deepEqual(
+    resolveYouTubeTransientResumeProgress({
+      prevBytes: 100,
+      localBytes: 800,
+      persistedBytes: 400,
+      stallCount: 2,
+    }),
+    { bytesUploaded: 800, stallCount: 0 },
   )
 })
 

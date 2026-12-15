@@ -333,6 +333,23 @@ export function assertYouTubeStallCeiling(stallCount: number) {
   }
 }
 
+/**
+ * Transient mid-upload resume: never regress persisted bytes; count a stall when bytes
+ * did not advance (includes queryUploadOffset failures that never refreshed the offset).
+ * Throws stalled_upload once the stall ceiling is hit — do not return in_progress forever.
+ */
+export function resolveYouTubeTransientResumeProgress(input: {
+  prevBytes: number
+  localBytes: number
+  persistedBytes: number | null | undefined
+  stallCount: number
+}): { bytesUploaded: number; stallCount: number } {
+  const bytesUploaded = Math.max(input.localBytes, input.persistedBytes ?? 0)
+  const stallCount = nextYouTubeStallCount(input.prevBytes, bytesUploaded, input.stallCount)
+  assertYouTubeStallCeiling(stallCount)
+  return { bytesUploaded, stallCount }
+}
+
 async function videoContentLength(videoUrl: string): Promise<{ size: number; contentType: string }> {
   const safeUrl = assertYouTubeSourceVideoUrl(videoUrl)
   const head = await fetch(safeUrl, { method: 'HEAD', cache: 'no-store', redirect: 'error' })
@@ -414,6 +431,9 @@ async function finalizeYouTubeVideo(input: FinalizeInput) {
 /**
  * Publishes a claimed ('publishing') YouTube post via resumable upload.
  * Persists session URI + bytes_uploaded so the publisher cron can continue within Vercel limits.
+ *
+ * Token refresh, source HEAD, and session TTL live inside the try so a transient network
+ * failure never clears an existing resumable session (outer publishClaimedPost would).
  */
 export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: number) {
   const db = supabaseAdmin()
@@ -421,7 +441,6 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
     hasUploadSession: Boolean(post.youtube_upload_session_uri),
   })
 
-  const { token } = await getYouTubeAccessToken(post.account_id)
   const options = post.youtube_options ?? {}
   const warnings = [...(options.warnings ?? [])]
   const title = resolveYouTubeTitle(options, post.caption)
@@ -435,17 +454,19 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
   let bytesUploaded = post.youtube_bytes_uploaded ?? 0
   const prevBytes = bytesUploaded
   let stallCount = post.youtube_upload_stall_count ?? 0
-  const { size, contentType } = await videoContentLength(post.media_urls[0])
-
-  if (sessionUri && post.container_created_at && Date.now() - new Date(post.container_created_at).getTime() > UPLOAD_TTL_MS) {
-    throw new YouTubeApiError(
-      'session_expired',
-      'YouTube no terminó la subida en 23 h. Reintenta para subir de nuevo.',
-      0,
-    )
-  }
 
   try {
+    const { token } = await getYouTubeAccessToken(post.account_id)
+    const { size, contentType } = await videoContentLength(post.media_urls[0])
+
+    if (sessionUri && post.container_created_at && Date.now() - new Date(post.container_created_at).getTime() > UPLOAD_TTL_MS) {
+      throw new YouTubeApiError(
+        'session_expired',
+        'YouTube no terminó la subida en 23 h. Reintenta para subir de nuevo.',
+        0,
+      )
+    }
+
     if (!sessionUri) {
       sessionUri = await initResumableUpload({
         accessToken: token,
@@ -519,6 +540,7 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
       budgetMs: waitMs,
       contentType,
       onProgress: async (n) => {
+        bytesUploaded = n
         await db
           .from('gaveho_social_posts')
           .update({
@@ -570,9 +592,32 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
         false,
       )
     }
-    // Transient mid-upload (429/5xx/network): keep session for cron resume; stall/attempt ceilings still bound it.
+    // Transient mid-upload (429/5xx/network): keep session for cron resume; stall ceiling bounds it.
+    // Includes queryUploadOffset / HEAD / token-refresh transient failures when a session exists.
     const resume = youtubeResumeOnTransientError(e, sessionUri, bytesUploaded)
-    if (resume) return resume
+    if (resume) {
+      const progressed = resolveYouTubeTransientResumeProgress({
+        prevBytes,
+        localBytes: resume.bytesUploaded,
+        persistedBytes: post.youtube_bytes_uploaded,
+        stallCount,
+      })
+      await db
+        .from('gaveho_social_posts')
+        .update({
+          youtube_bytes_uploaded: progressed.bytesUploaded,
+          youtube_upload_session_uri: resume.sessionUri,
+          youtube_upload_stall_count: progressed.stallCount,
+          last_attempt_at: new Date().toISOString(),
+        })
+        .eq('id', post.id)
+        .eq('status', 'publishing')
+      return {
+        state: 'in_progress' as const,
+        bytesUploaded: progressed.bytesUploaded,
+        sessionUri: resume.sessionUri,
+      }
+    }
     throw e
   }
 }
