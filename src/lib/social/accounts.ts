@@ -1,5 +1,5 @@
 import { supabaseAdmin } from '@/lib/supabase'
-import { ACCOUNT_PUBLIC_COLUMNS } from './store'
+import { withAccountPublicColumns } from './store'
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 type PublicAccount = { id: string; platform: string; is_active: boolean; username: string | null; label: string }
@@ -10,13 +10,17 @@ export async function findAccount(ref: string): Promise<PublicAccount | null> {
   if (!value) return null
   const db = supabaseAdmin()
   if (uuidRe.test(value)) {
-    const { data } = await db.from('gaveho_social_accounts').select(ACCOUNT_PUBLIC_COLUMNS).eq('id', value).maybeSingle()
+    const { data } = await withAccountPublicColumns((columns) =>
+      db.from('gaveho_social_accounts').select(columns).eq('id', value).maybeSingle(),
+    )
     return (data as unknown as PublicAccount) ?? null
   }
   const escaped = value.replace(/[%_\\]/g, '\\$&')
   for (const column of ['username', 'label']) {
-    const { data } = await db.from('gaveho_social_accounts').select(ACCOUNT_PUBLIC_COLUMNS).ilike(column, escaped).limit(2)
-    if (data?.length === 1) return data[0] as unknown as PublicAccount
+    const { data } = await withAccountPublicColumns((columns) =>
+      db.from('gaveho_social_accounts').select(columns).ilike(column, escaped).limit(2),
+    )
+    if (data && Array.isArray(data) && data.length === 1) return data[0] as unknown as PublicAccount
   }
   return null
 }

@@ -100,6 +100,7 @@ export type InsightsErrorCode =
   | 'meta_error'
   | 'rate_limited'
   | 'unsupported_platform'
+  | 'youtube_error'
 
 /** Latest-snapshot error codes that must not burn Meta quota on daily lookback refresh. */
 export const TERMINAL_INSIGHTS_ERROR_CODES: ReadonlySet<InsightsErrorCode> = new Set([
@@ -447,6 +448,8 @@ export function bannerMessageForAccountError(
       return `Límite de solicitudes de Instagram en ${handle}; se pausó la sincronización`
     case 'unsupported_platform':
       return 'TikTok: estadísticas no disponibles (falta el permiso video.list)'
+    case 'youtube_error':
+      return `Error al sincronizar estadísticas de YouTube en ${handle}`
     default:
       return null
   }
@@ -912,7 +915,7 @@ async function syncYouTubeAccount(
       post_id: p.id,
       account_id: account.id,
       status: 'error' as const,
-      error_code: 'meta_error' as const,
+      error_code: 'youtube_error' as const,
       error_message: err instanceof Error ? err.message.slice(0, 300) : 'YouTube insights failed',
       views: null,
       reach: null,
@@ -925,7 +928,7 @@ async function syncYouTubeAccount(
       video_view_total_time_ms: null,
       raw: null,
     }))
-    return { summary: { username, ok: 0, errors: rows.length, skipped: 0, error_code: 'meta_error' }, rows }
+    return { summary: { username, ok: 0, errors: rows.length, skipped: 0, error_code: 'youtube_error' }, rows }
   }
 
   const rows: InsightsSnapshotInsert[] = insights.map((row) => ({

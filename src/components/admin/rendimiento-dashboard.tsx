@@ -740,7 +740,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
           <tbody>
             {filtered.map((p) => {
               const open = expanded === p.id
-              const type = displayMediaType(p.media_type, p.media_urls)
+              const type = displayMediaType(p.media_type, p.media_urls, p.platform)
               const history = historyByPost[p.id] ?? p.history
               const loadingHistory = historyLoading === p.id
               return (

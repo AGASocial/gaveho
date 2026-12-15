@@ -7,6 +7,7 @@
 --
 -- Posts: youtube_options (title, privacy, tags, warnings…); upload session URI + bytes_uploaded are
 -- server-only resume state (never expose via agent API selects). Videos only (media_type = reel).
+-- youtube_upload_stall_count tracks consecutive claims with no byte progress (ceiling → fail).
 -- Publisher claim includes youtube so the */15 cron continues unfinished resumable uploads.
 
 -- ---------- accounts ----------
@@ -37,6 +38,10 @@ alter table public.gaveho_social_posts
   add column if not exists youtube_bytes_uploaded bigint
   check (youtube_bytes_uploaded is null or youtube_bytes_uploaded >= 0);
 
+alter table public.gaveho_social_posts
+  add column if not exists youtube_upload_stall_count integer not null default 0
+  check (youtube_upload_stall_count >= 0);
+
 alter table public.gaveho_social_posts drop constraint if exists gaveho_social_posts_youtube_video_check;
 alter table public.gaveho_social_posts
   add constraint gaveho_social_posts_youtube_video_check check (platform <> 'youtube' or media_type = 'reel');
@@ -50,7 +55,8 @@ returns table (
   id uuid, account_id uuid, caption text, media_urls text[], media_type text,
   cover_url text, thumb_offset integer, share_to_feed boolean, container_id text, container_created_at timestamptz,
   platform text, tiktok_options jsonb, youtube_options jsonb,
-  youtube_upload_session_uri text, youtube_bytes_uploaded bigint
+  youtube_upload_session_uri text, youtube_bytes_uploaded bigint,
+  youtube_upload_stall_count integer, publish_attempts integer
 )
 language sql
 security invoker
@@ -86,7 +92,8 @@ as $$
   returning post.id, post.account_id, post.caption, post.media_urls, post.media_type,
             post.cover_url, post.thumb_offset, post.share_to_feed, post.container_id, post.container_created_at,
             post.platform, post.tiktok_options, post.youtube_options,
-            post.youtube_upload_session_uri, post.youtube_bytes_uploaded;
+            post.youtube_upload_session_uri, post.youtube_bytes_uploaded,
+            post.youtube_upload_stall_count, post.publish_attempts;
 $$;
 revoke all on function public.gaveho_claim_due_social_posts(integer) from public, anon, authenticated;
 grant execute on function public.gaveho_claim_due_social_posts(integer) to service_role;

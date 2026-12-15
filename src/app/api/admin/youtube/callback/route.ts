@@ -8,8 +8,9 @@ import { autoGrantYouTubeToGavehoAgent, youtubeTokenColumns } from '@/lib/social
 
 export const dynamic = 'force-dynamic'
 
-function done(request: Request, query: string) {
-  const res = NextResponse.redirect(new URL(`/admin/social/settings?${query}`, request.url), {
+function done(query: string) {
+  const site = youtubeConfig().site
+  const res = NextResponse.redirect(new URL(`/admin/social/settings?${query}`, site), {
     headers: noStoreHeaders,
   })
   res.cookies.set(YOUTUBE_STATE_COOKIE, '', {
@@ -35,19 +36,19 @@ export async function GET(request: Request) {
   const params = new URL(request.url).searchParams
   const expected = (await cookies()).get(YOUTUBE_STATE_COOKIE)?.value ?? ''
   const state = params.get('state') ?? ''
-  if (!expected || !state || !safeEqual(expected, state)) return done(request, 'youtube_error=invalid_state')
+  if (!expected || !state || !safeEqual(expected, state)) return done('youtube_error=invalid_state')
   const oauthError = params.get('error')
-  if (oauthError) return done(request, `youtube_error=${encodeURIComponent(oauthError.slice(0, 60))}`)
+  if (oauthError) return done(`youtube_error=${encodeURIComponent(oauthError.slice(0, 60))}`)
   const code = params.get('code')
-  if (!code) return done(request, 'youtube_error=missing_code')
+  if (!code) return done('youtube_error=missing_code')
   const config = youtubeConfig()
-  if (!config.configured) return done(request, 'youtube_error=not_configured')
+  if (!config.configured) return done('youtube_error=not_configured')
 
   try {
     const tokens = await exchangeYouTubeCode(code, config.redirectUri)
     if (!tokens.refreshToken) {
       // prompt=consent + access_type=offline should always return a refresh token; without it we cannot stay connected.
-      return done(request, 'youtube_error=missing_refresh_token')
+      return done('youtube_error=missing_refresh_token')
     }
     const channel = await fetchMyYouTubeChannel(tokens.accessToken)
     const db = supabaseAdmin()
@@ -77,7 +78,7 @@ export async function GET(request: Request) {
 
     if (error || !upserted?.id) {
       console.error('[social/youtube/callback] upsert failed:', error?.message ?? 'no id')
-      return done(request, 'youtube_error=save_failed')
+      return done('youtube_error=save_failed')
     }
 
     // Auto-grant only the GAVEHO Agent key (never Cadenza / others). Failures are non-fatal.
@@ -87,9 +88,9 @@ export async function GET(request: Request) {
       console.error('[social/youtube/callback] auto-grant skipped:', e instanceof Error ? e.message : 'unknown')
     }
 
-    return done(request, 'youtube=connected')
+    return done('youtube=connected')
   } catch (e) {
     console.error('[social/youtube/callback] failed:', e instanceof Error ? e.message : 'unknown')
-    return done(request, 'youtube_error=exchange_failed')
+    return done('youtube_error=exchange_failed')
   }
 }

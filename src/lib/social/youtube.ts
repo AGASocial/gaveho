@@ -1,6 +1,7 @@
 // YouTube Data API v3 via plain fetch (OAuth + resumable upload). Server-only.
 // Docs: https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol
 // Never log tokens: errors carry only Google error codes/messages.
+import { assertPublicHttpsUrl, SafeFetchError } from './safe-fetch'
 
 /** httpOnly CSRF cookie for the YouTube OAuth connect/callback pair. */
 export const YOUTUBE_STATE_COOKIE = 'gaveho_youtube_oauth_state'
@@ -31,6 +32,10 @@ export const YOUTUBE_TITLE_MAX = 100
 export const YOUTUBE_DESCRIPTION_MAX = 5000
 export const YOUTUBE_TAGS_TOTAL_MAX = 500
 export const YOUTUBE_DEFAULT_CATEGORY = '28' // Science & Technology
+/** Fail the post when claim/publish attempts exceed this (publisher increments on each claim). */
+export const YOUTUBE_MAX_PUBLISH_ATTEMPTS = 30
+/** Fail when youtube_bytes_uploaded does not advance across this many consecutive resume claims. */
+export const YOUTUBE_MAX_STALL_CLAIMS = 3
 export const YOUTUBE_AUDIT_NOTE =
   'Until Google audits the YouTube API project, uploads are locked to private regardless of privacyStatus.'
 
@@ -127,7 +132,8 @@ async function tokenRequest(params: Record<string, string>): Promise<YouTubeToke
   const data = (await res.json().catch(() => ({}))) as TokenResponse
   if (!res.ok || data.error || !data.access_token) {
     const code = data.error ?? `http_${res.status}`
-    throw new YouTubeApiError(code, data.error_description || 'Token request failed', res.status, code === 'invalid_grant')
+    // invalid_grant means reconnect — never retryable (would hot-loop).
+    throw new YouTubeApiError(code, data.error_description || 'Token request failed', res.status, false)
   }
   return {
     accessToken: data.access_token,
@@ -253,18 +259,17 @@ export function parseYouTubeOptions(
       return { ok: false, error: 'youtube.tags must be an array of strings.' }
     }
     const tags: string[] = []
-    let total = 0
     for (const t of tagsRaw) {
       const tag = t.trim()
       if (!tag) continue
       if (CONTROL_CHARS.test(tag) || ANGLE.test(tag)) {
         return { ok: false, error: 'youtube.tags must not contain control characters or < >.' }
       }
-      total += tag.length
-      if (total > YOUTUBE_TAGS_TOTAL_MAX) {
-        return { ok: false, error: `youtube.tags total length must be ≤ ${YOUTUBE_TAGS_TOTAL_MAX} characters.` }
-      }
       tags.push(tag)
+    }
+    // YouTube counts the comma-joined length (tags.join(',').length ≤ 500).
+    if (tags.join(',').length > YOUTUBE_TAGS_TOTAL_MAX) {
+      return { ok: false, error: `youtube.tags total length must be ≤ ${YOUTUBE_TAGS_TOTAL_MAX} characters.` }
     }
     out.tags = tags
   }
@@ -293,10 +298,13 @@ export function parseYouTubeOptions(
 
   const thumb = r.thumbnailUrl ?? r.thumbnail_url
   if (thumb != null && thumb !== '') {
-    if (typeof thumb !== 'string' || !/^https:\/\//i.test(thumb)) {
-      return { ok: false, error: 'youtube.thumbnailUrl must be an https URL.' }
+    if (typeof thumb !== 'string') return { ok: false, error: 'youtube.thumbnailUrl must be an https URL.' }
+    try {
+      out.thumbnailUrl = assertPublicHttpsUrl(thumb, 'youtube.thumbnailUrl')
+    } catch (e) {
+      const msg = e instanceof SafeFetchError ? e.message : 'youtube.thumbnailUrl must be a public https URL.'
+      return { ok: false, error: msg }
     }
-    out.thumbnailUrl = thumb
   }
 
   const duration = r.video_duration_sec ?? r.videoDurationSec
@@ -327,6 +335,14 @@ export function resolveYouTubeTitle(options: YouTubeOptions | null | undefined, 
   if (options?.title) return options.title
   const line = caption.split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? ''
   return assertYouTubeText('youtube.title', line.slice(0, YOUTUBE_TITLE_MAX) || 'Untitled', YOUTUBE_TITLE_MAX)
+}
+
+/** Resolve description: options.description or caption; empty allowed; same text rules as assertYouTubeText. */
+export function resolveYouTubeDescription(options: YouTubeOptions | null | undefined, caption: string): string {
+  if (options?.description != null) return options.description
+  const raw = caption.trim()
+  if (!raw) return ''
+  return assertYouTubeText('youtube.description', raw.slice(0, YOUTUBE_DESCRIPTION_MAX), YOUTUBE_DESCRIPTION_MAX)
 }
 
 export function youtubeAgentFields(options: YouTubeOptions | null | undefined, status: string) {
@@ -411,8 +427,34 @@ export async function initResumableUpload(input: ResumableInitInput): Promise<st
   return location
 }
 
-/** Query how many bytes YouTube already has (PUT with Content-Range bytes star/total). Returns 0 when empty. */
-export async function queryUploadOffset(sessionUri: string, totalBytes: number, accessToken: string): Promise<number> {
+export type QueryUploadOffsetResult =
+  | { status: 'incomplete'; bytesUploaded: number }
+  | { status: 'complete'; videoId: string; privacyStatus: string | null }
+
+function parseCompletedUploadBody(json: { id?: string; status?: { privacyStatus?: string } }): {
+  videoId: string
+  privacyStatus: string | null
+} {
+  if (!json.id || typeof json.id !== 'string') {
+    throw new YouTubeApiError(
+      'complete_without_id',
+      'La sesión de YouTube ya terminó pero no se pudo leer el id del video. Limpia la sesión e inténtalo de nuevo.',
+      200,
+    )
+  }
+  return { videoId: json.id, privacyStatus: json.status?.privacyStatus ?? null }
+}
+
+/**
+ * Query how many bytes YouTube already has (PUT with Content-Range bytes star/total).
+ * 308 → incomplete offset; 200/201 → session already finished (parsed video id).
+ * Never re-init a finished session — caller must finalize as success.
+ */
+export async function queryUploadOffset(
+  sessionUri: string,
+  totalBytes: number,
+  accessToken: string,
+): Promise<QueryUploadOffsetResult> {
   const res = await fetch(sessionUri, {
     method: 'PUT',
     headers: {
@@ -426,11 +468,19 @@ export async function queryUploadOffset(sessionUri: string, totalBytes: number, 
   if (res.status === 308) {
     const range = res.headers.get('range') // bytes=0-N
     const m = /bytes=0-(\d+)/.exec(range ?? '')
-    return m ? Number(m[1]) + 1 : 0
+    return { status: 'incomplete', bytesUploaded: m ? Number(m[1]) + 1 : 0 }
   }
   if (res.status === 200 || res.status === 201) {
-    // Already complete — caller should parse the body.
-    return totalBytes
+    const json = (await res.json().catch(() => ({}))) as { id?: string; status?: { privacyStatus?: string } }
+    const parsed = parseCompletedUploadBody(json)
+    return { status: 'complete', videoId: parsed.videoId, privacyStatus: parsed.privacyStatus }
+  }
+  if (res.status === 404 || res.status === 410) {
+    throw new YouTubeApiError(
+      'session_expired',
+      'La sesión de subida de YouTube expiró o ya no existe. Reintenta la publicación.',
+      res.status,
+    )
   }
   const err = (await res.json().catch(() => ({}))) as GoogleErrorBody
   throw mapGoogleError(res.status, err.error)

@@ -4,6 +4,8 @@ import {
   YOUTUBE_AUDIT_NOTE,
   YOUTUBE_CHUNK_MULTIPLE,
   YOUTUBE_CHUNK_SIZE,
+  YOUTUBE_MAX_PUBLISH_ATTEMPTS,
+  YOUTUBE_MAX_STALL_CLAIMS,
   YOUTUBE_STATE_COOKIE,
   YouTubeApiError,
   buildYouTubeAuthorizeUrl,
@@ -13,6 +15,7 @@ import {
   parseYouTubeOptions,
   queryUploadOffset,
   refreshYouTubeAccessToken,
+  resolveYouTubeDescription,
   resolveYouTubeTitle,
   streamResumableUpload,
   youtubeAgentFields,
@@ -23,10 +26,16 @@ import {
   CADENZA_AGENT_KEY_PREFIX,
   GAVEHO_AGENT_KEY_NAME,
   GAVEHO_AGENT_KEY_PREFIX,
+  YOUTUBE_SESSION_CLEAR,
   appendAccountIfMissing,
+  assertYouTubeAttemptCeiling,
+  assertYouTubeStallCeiling,
+  nextYouTubeStallCount,
   selectGavehoAgentKeyForYouTubeGrant,
 } from './youtube-store'
 import { parseCreatePost } from './validation'
+import { assertPublicHttpsUrl, SafeFetchError } from './safe-fetch'
+import { displayMediaType } from './rendimiento-shared'
 
 const realFetch = globalThis.fetch
 const savedEnv = {
@@ -77,6 +86,7 @@ test('youtubeConfig: missing env is not configured; redirect defaults to www in 
   const c = youtubeConfig()
   assert.equal(c.configured, true)
   assert.equal(c.redirectUri, 'https://www.gaveho.com/api/admin/youtube/callback')
+  assert.equal(c.site, 'https://www.gaveho.com')
 })
 
 test('authorize URL carries scopes, offline access, consent, state and CSRF cookie name is stable', () => {
@@ -97,7 +107,7 @@ test('authorize URL carries scopes, offline access, consent, state and CSRF cook
   assert.equal(YOUTUBE_STATE_COOKIE, 'gaveho_youtube_oauth_state')
 })
 
-test('parseYouTubeOptions: lengths, < >, privacy, tags total, title from caption', () => {
+test('parseYouTubeOptions: lengths, < >, privacy, tags join length, title from caption', () => {
   assert.deepEqual(parseYouTubeOptions(null), { ok: true, value: null })
   const good = parseYouTubeOptions(
     { title: 'Tutorial', privacyStatus: 'unlisted', tags: ['a', 'b'], madeForKids: false },
@@ -113,9 +123,26 @@ test('parseYouTubeOptions: lengths, < >, privacy, tags total, title from caption
   assert.equal(parseYouTubeOptions({ description: 'x\u0001y' }).ok, false)
   assert.equal(parseYouTubeOptions({ privacyStatus: 'friends' }).ok, false)
   assert.equal(parseYouTubeOptions({ tags: ['x'.repeat(501)] }).ok, false)
+  // Comma-joined length: two 250-char tags → 250+1+250 = 501 > 500
+  assert.equal(parseYouTubeOptions({ tags: ['a'.repeat(250), 'b'.repeat(250)] }).ok, false)
+  assert.equal(parseYouTubeOptions({ tags: ['a'.repeat(249), 'b'.repeat(250)] }).ok, true)
   const fromCaption = parseYouTubeOptions({}, 'Primera línea\nresto')
   assert.ok(fromCaption.ok)
   if (fromCaption.ok) assert.equal(fromCaption.value?.title, 'Primera línea')
+})
+
+test('parseYouTubeOptions: thumbnailUrl uses public-https policy', () => {
+  assert.equal(parseYouTubeOptions({ title: 't', thumbnailUrl: 'http://example.com/t.jpg' }).ok, false)
+  assert.equal(parseYouTubeOptions({ title: 't', thumbnailUrl: 'https://localhost/t.jpg' }).ok, false)
+  assert.equal(parseYouTubeOptions({ title: 't', thumbnailUrl: 'https://127.0.0.1/t.jpg' }).ok, false)
+  const ok = parseYouTubeOptions({ title: 't', thumbnailUrl: 'https://cdn.example.com/thumb.jpg' })
+  assert.ok(ok.ok)
+  if (ok.ok) assert.equal(ok.value?.thumbnailUrl, 'https://cdn.example.com/thumb.jpg')
+})
+
+test('assertPublicHttpsUrl rejects private hosts', () => {
+  assert.throws(() => assertPublicHttpsUrl('https://169.254.169.254/latest'), SafeFetchError)
+  assert.equal(assertPublicHttpsUrl('https://storage.googleapis.com/x.jpg'), 'https://storage.googleapis.com/x.jpg')
 })
 
 test('parseCreatePost keeps youtube options and rejects bad youtube.title', () => {
@@ -136,20 +163,66 @@ test('parseCreatePost keeps youtube options and rejects bad youtube.title', () =
   assert.equal(parseCreatePost({ ...base, youtube: { title: 'bad >' } }, prefix).ok, false)
 })
 
-test('resolveYouTubeTitle and agent fields include audit note', () => {
+test('resolveYouTubeTitle / description sanitize caption fallback', () => {
   assert.equal(resolveYouTubeTitle({ title: 'T' }, 'c'), 'T')
   assert.equal(resolveYouTubeTitle(null, 'Linea uno\ndos'), 'Linea uno')
+  assert.equal(resolveYouTubeDescription({ description: 'Desc' }, 'cap'), 'Desc')
+  assert.equal(resolveYouTubeDescription(null, '  Caption body  '), 'Caption body')
+  assert.equal(resolveYouTubeDescription(null, ''), '')
+  assert.throws(() => resolveYouTubeDescription(null, 'bad <caption>'), /must not contain/)
   const fields = youtubeAgentFields({ privacyStatus: 'public' }, 'published')
   assert.equal(fields.note, YOUTUBE_AUDIT_NOTE)
   assert.equal(fields.youtube_privacy, 'public')
   assert.equal(youtubePermalink('abc'), 'https://www.youtube.com/watch?v=abc')
 })
 
-test('refreshYouTubeAccessToken maps invalid_grant', async () => {
+test('refreshYouTubeAccessToken: invalid_grant is retryable:false', async () => {
   process.env.GOOGLE_YOUTUBE_CLIENT_ID = 'cid'
   process.env.GOOGLE_YOUTUBE_CLIENT_SECRET = 'sec'
   mockFetch(() => new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'revoked' }), { status: 400 }))
-  await assert.rejects(refreshYouTubeAccessToken('rt'), (e: unknown) => e instanceof YouTubeApiError && e.code === 'invalid_grant')
+  await assert.rejects(
+    refreshYouTubeAccessToken('rt'),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'invalid_grant' && e.retryable === false,
+  )
+})
+
+test('Alto1: queryUploadOffset returns parsed video on 200/201; fails clearly without id', async () => {
+  const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=done'
+  mockFetch((call) => {
+    if (call.url === session && call.method === 'PUT') {
+      return new Response(JSON.stringify({ id: 'vidComplete', status: { privacyStatus: 'private' } }), { status: 200 })
+    }
+    return new Response('unexpected', { status: 500 })
+  })
+  const done = await queryUploadOffset(session, 1_000_000, 'tok')
+  assert.equal(done.status, 'complete')
+  if (done.status === 'complete') {
+    assert.equal(done.videoId, 'vidComplete')
+    assert.equal(done.privacyStatus, 'private')
+  }
+
+  mockFetch(() => new Response(JSON.stringify({ status: { privacyStatus: 'private' } }), { status: 201 }))
+  await assert.rejects(
+    queryUploadOffset(session, 100, 'tok'),
+    (e: unknown) =>
+      e instanceof YouTubeApiError &&
+      e.code === 'complete_without_id' &&
+      /no se pudo leer el id/i.test(e.message),
+  )
+})
+
+test('Alto1: queryUploadOffset incomplete 308 returns bytes; 404/410 → session_expired', async () => {
+  const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=mid'
+  mockFetch(() => new Response(null, { status: 308, headers: { range: 'bytes=0-1023' } }))
+  const mid = await queryUploadOffset(session, 5000, 'tok')
+  assert.equal(mid.status, 'incomplete')
+  if (mid.status === 'incomplete') assert.equal(mid.bytesUploaded, 1024)
+
+  mockFetch(() => new Response(JSON.stringify({ error: { message: 'gone' } }), { status: 410 }))
+  await assert.rejects(
+    queryUploadOffset(session, 5000, 'tok'),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'session_expired',
+  )
 })
 
 test('initResumableUpload + streamResumableUpload chunk loop (mock fetch)', async () => {
@@ -189,7 +262,8 @@ test('initResumableUpload + streamResumableUpload chunk loop (mock fetch)', asyn
   assert.equal(uri, session)
 
   const offset = await queryUploadOffset(session, size, 'tok')
-  assert.equal(offset, 1)
+  assert.equal(offset.status, 'incomplete')
+  if (offset.status === 'incomplete') assert.equal(offset.bytesUploaded, 1)
 
   const chunks: Uint8Array[] = []
   const result = await streamResumableUpload({
@@ -214,20 +288,14 @@ test('initResumableUpload + streamResumableUpload chunk loop (mock fetch)', asyn
 
 test('quotaExceeded and auth error helpers', () => {
   const q = new YouTubeApiError('quotaExceeded', 'Cuota', 403, true)
-  const a = new YouTubeApiError('invalid_grant', 'revoked', 401)
+  const a = new YouTubeApiError('invalid_grant', 'revoked', 401, false)
   assert.equal(isYouTubeQuotaError(q), true)
   assert.equal(isYouTubeAuthError(a), true)
   assert.equal(isYouTubeAuthError(q), false)
+  assert.equal(a.retryable, false)
 })
 
-test('GAVEHO Agent key constants exclude Cadenza', () => {
-  assert.equal(GAVEHO_AGENT_KEY_PREFIX, 'gsk_1egJQsdK')
-  assert.equal(GAVEHO_AGENT_KEY_NAME, 'GAVEHO Agent')
-  assert.equal(CADENZA_AGENT_KEY_PREFIX, 'gsk_yWgxPEHj')
-  assert.notEqual(GAVEHO_AGENT_KEY_PREFIX, CADENZA_AGENT_KEY_PREFIX)
-})
-
-test('auto-grant selection: GAVEHO Agent only; never Cadenza; missing → null', () => {
+test('Alto2: auto-grant selection is prefix-exact only; never Cadenza; name-only ignored', () => {
   const accountId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
   const cadenza = {
     id: 'cadenza',
@@ -241,6 +309,8 @@ test('auto-grant selection: GAVEHO Agent only; never Cadenza; missing → null',
     key_prefix: GAVEHO_AGENT_KEY_PREFIX,
     allowed_account_ids: ['11111111-1111-4111-8111-111111111111'],
   }
+  assert.equal(GAVEHO_AGENT_KEY_PREFIX, 'gsk_1egJQsdK')
+  assert.equal(CADENZA_AGENT_KEY_PREFIX, 'gsk_yWgxPEHj')
   assert.equal(selectGavehoAgentKeyForYouTubeGrant([cadenza]), null)
   assert.equal(selectGavehoAgentKeyForYouTubeGrant([]), null)
   assert.equal(selectGavehoAgentKeyForYouTubeGrant([cadenza, gaveho])?.id, 'gaveho')
@@ -251,9 +321,47 @@ test('auto-grant selection: GAVEHO Agent only; never Cadenza; missing → null',
     ]),
     null,
   )
+  // Name-only match (wrong prefix) must NOT grant.
+  assert.equal(
+    selectGavehoAgentKeyForYouTubeGrant([
+      { id: 'name-only', name: GAVEHO_AGENT_KEY_NAME, key_prefix: 'gsk_OTHER', allowed_account_ids: [] },
+    ]),
+    null,
+  )
   const { next, changed } = appendAccountIfMissing(gaveho.allowed_account_ids, accountId)
   assert.equal(changed, true)
   assert.deepEqual(next, ['11111111-1111-4111-8111-111111111111', accountId])
   assert.equal(appendAccountIfMissing(next, accountId).changed, false)
   assert.deepEqual(cadenza.allowed_account_ids, [])
+})
+
+test('Alto3: terminal failure clears YouTube session fields for a fresh retry', () => {
+  assert.equal(YOUTUBE_SESSION_CLEAR.youtube_upload_session_uri, null)
+  assert.equal(YOUTUBE_SESSION_CLEAR.youtube_bytes_uploaded, null)
+  assert.equal(YOUTUBE_SESSION_CLEAR.youtube_upload_stall_count, 0)
+})
+
+test('Alto4: attempt ceiling and stall counter', () => {
+  assert.equal(YOUTUBE_MAX_PUBLISH_ATTEMPTS, 30)
+  assert.equal(YOUTUBE_MAX_STALL_CLAIMS, 3)
+  assert.doesNotThrow(() => assertYouTubeAttemptCeiling(30))
+  assert.throws(
+    () => assertYouTubeAttemptCeiling(31),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'attempt_ceiling' && /límite de intentos/i.test(e.message),
+  )
+  assert.equal(nextYouTubeStallCount(100, 200, 2), 0)
+  assert.equal(nextYouTubeStallCount(100, 100, 0), 1)
+  assert.equal(nextYouTubeStallCount(100, 50, 1), 2)
+  assert.doesNotThrow(() => assertYouTubeStallCeiling(2))
+  assert.throws(
+    () => assertYouTubeStallCeiling(3),
+    (e: unknown) => e instanceof YouTubeApiError && e.code === 'stalled_upload' && /no avanzó/i.test(e.message),
+  )
+})
+
+test('displayMediaType labels YouTube reels as video', () => {
+  assert.equal(displayMediaType('reel', ['https://x/v.mp4']), 'reel')
+  assert.equal(displayMediaType('reel', ['https://x/v.mp4'], 'youtube'), 'video')
+  assert.equal(displayMediaType('reel', ['https://x/v.mp4'], 'instagram'), 'reel')
+  assert.equal(displayMediaType('image', ['a', 'b']), 'carrusel')
 })

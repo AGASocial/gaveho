@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '@/lib/supabase'
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { decryptToken, encryptToken } from './crypto'
 import {
   addVideoToPlaylist,
@@ -9,10 +10,13 @@ import {
   isYouTubeQuotaError,
   queryUploadOffset,
   refreshYouTubeAccessToken,
+  resolveYouTubeDescription,
   resolveYouTubeTitle,
   streamResumableUpload,
   YOUTUBE_AUDIT_NOTE,
   YOUTUBE_DEFAULT_CATEGORY,
+  YOUTUBE_MAX_PUBLISH_ATTEMPTS,
+  YOUTUBE_MAX_STALL_CLAIMS,
   YOUTUBE_UPLOADING_MARKER,
   youtubePermalink,
   youtubeShortsPermalink,
@@ -37,8 +41,14 @@ const REFRESH_SKEW_MS = 5 * 60 * 1000
 
 /** Agent key that receives newly connected YouTube accounts. Never grant Cadenza. */
 export const GAVEHO_AGENT_KEY_PREFIX = 'gsk_1egJQsdK'
+/** @deprecated Name is not used for grant selection; prefix-only. Kept for tests/docs. */
 export const GAVEHO_AGENT_KEY_NAME = 'GAVEHO Agent'
 export const CADENZA_AGENT_KEY_PREFIX = 'gsk_yWgxPEHj'
+
+const YT_ACCOUNT_COLS =
+  'id,platform,username,label,is_active,needs_reconnect,access_token_encrypted,refresh_token_encrypted,token_expires_at'
+const YT_ACCOUNT_COLS_NO_RECONNECT =
+  'id,platform,username,label,is_active,access_token_encrypted,refresh_token_encrypted,token_expires_at'
 
 export function youtubeTokenColumns(tokens: YouTubeTokens, keepRefresh?: string | null) {
   const refresh = tokens.refreshToken ?? keepRefresh ?? null
@@ -53,13 +63,24 @@ export function youtubeTokenColumns(tokens: YouTubeTokens, keepRefresh?: string 
 }
 
 async function loadYouTubeAccount(accountId: string) {
-  const { data, error } = await supabaseAdmin()
+  const db = supabaseAdmin()
+  const primary = await db
     .from('gaveho_social_accounts')
-    .select(
-      'id,platform,username,label,is_active,needs_reconnect,access_token_encrypted,refresh_token_encrypted,token_expires_at',
-    )
+    .select(YT_ACCOUNT_COLS)
     .eq('id', accountId)
     .maybeSingle<YouTubeAccountRow>()
+  let data = primary.data
+  let error = primary.error
+  if (error && isUndefinedColumnError(error) && (error.message ?? '').toLowerCase().includes('needs_reconnect')) {
+    console.warn('[youtube] needs_reconnect column missing; loading account without it')
+    const fallback = await db
+      .from('gaveho_social_accounts')
+      .select(YT_ACCOUNT_COLS_NO_RECONNECT)
+      .eq('id', accountId)
+      .maybeSingle<Omit<YouTubeAccountRow, 'needs_reconnect'> & { needs_reconnect?: never }>()
+    error = fallback.error
+    data = fallback.data ? { ...fallback.data, needs_reconnect: null } : null
+  }
   if (error || !data) throw new Error('Social account not found.')
   if (data.platform !== 'youtube') throw new Error('Not a YouTube account.')
   return data
@@ -75,11 +96,14 @@ const current = (row: YouTubeAccountRow) => ({
 })
 
 export async function markYouTubeNeedsReconnect(accountId: string) {
-  await supabaseAdmin()
+  const { error } = await supabaseAdmin()
     .from('gaveho_social_accounts')
     .update({ needs_reconnect: true })
     .eq('id', accountId)
     .eq('platform', 'youtube')
+  if (error && isUndefinedColumnError(error)) {
+    console.warn('[youtube] needs_reconnect column missing; could not mark reconnect')
+  }
 }
 
 /**
@@ -159,17 +183,12 @@ export type AgentKeyRowForGrant = {
 
 /**
  * Pure selection: which key (if any) should receive a newly connected YouTube account.
- * Only the GAVEHO Agent key (by prefix or name). Never Cadenza. Legacy env key is not in this table.
+ * Only the GAVEHO Agent key by exact key_prefix. Never Cadenza (defense in depth).
  */
 export function selectGavehoAgentKeyForYouTubeGrant(
   keys: AgentKeyRowForGrant[],
 ): AgentKeyRowForGrant | null {
-  const target =
-    keys.find((k) => k.key_prefix === GAVEHO_AGENT_KEY_PREFIX) ??
-    keys.find(
-      (k) => typeof k.name === 'string' && k.name.trim().toLowerCase() === GAVEHO_AGENT_KEY_NAME.toLowerCase(),
-    ) ??
-    null
+  const target = keys.find((k) => k.key_prefix === GAVEHO_AGENT_KEY_PREFIX) ?? null
   if (!target) return null
   if (target.key_prefix === CADENZA_AGENT_KEY_PREFIX) return null
   return target
@@ -224,18 +243,120 @@ export type YouTubeClaimedPost = {
   youtube_options?: YouTubeOptions | null
   youtube_upload_session_uri?: string | null
   youtube_bytes_uploaded?: number | null
+  youtube_upload_stall_count?: number | null
+  publish_attempts?: number | null
 }
 
 const UPLOAD_TTL_MS = 23 * 60 * 60 * 1000
+
+/** Columns cleared on terminal YouTube publish failure so retry starts a fresh session. */
+export const YOUTUBE_SESSION_CLEAR = {
+  youtube_upload_session_uri: null,
+  youtube_bytes_uploaded: null,
+  youtube_upload_stall_count: 0,
+} as const
+
+/** Throws when publish_attempts exceeds the YouTube ceiling. */
+export function assertYouTubeAttemptCeiling(publishAttempts: number | null | undefined) {
+  if ((publishAttempts ?? 0) > YOUTUBE_MAX_PUBLISH_ATTEMPTS) {
+    throw new YouTubeApiError(
+      'attempt_ceiling',
+      `Se superó el límite de intentos de publicación en YouTube (${YOUTUBE_MAX_PUBLISH_ATTEMPTS}). Revisa el video y vuelve a intentarlo.`,
+      0,
+    )
+  }
+}
+
+/** Stall counter: reset when bytes advance; otherwise increment. */
+export function nextYouTubeStallCount(prevBytes: number, bytesUploaded: number, stallCount: number): number {
+  return bytesUploaded > prevBytes ? 0 : stallCount + 1
+}
+
+export function assertYouTubeStallCeiling(stallCount: number) {
+  if (stallCount >= YOUTUBE_MAX_STALL_CLAIMS) {
+    throw new YouTubeApiError(
+      'stalled_upload',
+      `La subida a YouTube no avanzó en ${YOUTUBE_MAX_STALL_CLAIMS} intentos consecutivos. Reintenta la publicación.`,
+      0,
+    )
+  }
+}
 
 async function videoContentLength(videoUrl: string): Promise<{ size: number; contentType: string }> {
   const head = await fetch(videoUrl, { method: 'HEAD', cache: 'no-store', redirect: 'error' })
   const size = Number(head.headers.get('content-length'))
   if (!head.ok || !Number.isFinite(size) || size <= 0) {
-    throw new Error('Could not read the stored video size for YouTube upload.')
+    throw new YouTubeApiError(
+      'bad_content_length',
+      'No se pudo leer el tamaño del video almacenado para YouTube.',
+      head.status || 0,
+    )
   }
   const contentType = head.headers.get('content-type')?.startsWith('video/quicktime') ? 'video/quicktime' : 'video/mp4'
   return { size, contentType }
+}
+
+type FinalizeInput = {
+  post: YouTubeClaimedPost
+  token: string
+  options: YouTubeOptions
+  warnings: string[]
+  requestedPrivacy: string
+  videoId: string
+  privacyStatus: string | null
+}
+
+async function finalizeYouTubeVideo(input: FinalizeInput) {
+  const { post, token, options, warnings, requestedPrivacy, videoId, privacyStatus } = input
+  const db = supabaseAdmin()
+
+  // Heartbeat before playlist / DB finalization so stale recovery does not race us.
+  await db
+    .from('gaveho_social_posts')
+    .update({ last_attempt_at: new Date().toISOString() })
+    .eq('id', post.id)
+    .eq('status', 'publishing')
+
+  if (privacyStatus === 'private' && requestedPrivacy !== 'private') {
+    warnings.push('YouTube forced privacyStatus=private (API project likely unverified / awaiting audit).')
+  }
+  warnings.push(YOUTUBE_AUDIT_NOTE)
+
+  if (options.playlistId) {
+    try {
+      await addVideoToPlaylist(token, options.playlistId, videoId)
+    } catch (e) {
+      warnings.push(`Playlist add failed: ${e instanceof Error ? e.message.slice(0, 200) : 'unknown'}`)
+    }
+  }
+
+  // Custom thumbnail is nice-to-have and often requires a verified channel; non-fatal.
+  if (options.thumbnailUrl) {
+    warnings.push('Custom thumbnail was requested but skipped (requires a verified YouTube channel; set manually if needed).')
+  }
+
+  const isShort =
+    isLikelyYouTubeShort({
+      durationSec: options.video_duration_sec,
+    }) || Boolean(options.is_short)
+
+  const permalink = isShort ? youtubeShortsPermalink(videoId) : youtubePermalink(videoId)
+  const nextOptions: YouTubeOptions = {
+    ...options,
+    warnings,
+    privacy_forced_private:
+      privacyStatus === 'private' && requestedPrivacy !== 'private' ? true : options.privacy_forced_private,
+    is_short: isShort || undefined,
+  }
+
+  return {
+    state: 'complete' as const,
+    mediaId: videoId,
+    permalink,
+    watchUrl: youtubePermalink(videoId),
+    shortsUrl: isShort ? youtubeShortsPermalink(videoId) : null,
+    youtube_options: nextOptions,
+  }
 }
 
 /**
@@ -244,11 +365,13 @@ async function videoContentLength(videoUrl: string): Promise<{ size: number; con
  */
 export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: number) {
   const db = supabaseAdmin()
+  assertYouTubeAttemptCeiling(post.publish_attempts)
+
   const { token } = await getYouTubeAccessToken(post.account_id)
   const options = post.youtube_options ?? {}
   const warnings = [...(options.warnings ?? [])]
   const title = resolveYouTubeTitle(options, post.caption)
-  const description = options.description ?? post.caption
+  const description = resolveYouTubeDescription(options, post.caption)
   const privacyStatus = options.privacyStatus ?? 'private'
   const tags = options.tags ?? []
   const categoryId = options.categoryId ?? YOUTUBE_DEFAULT_CATEGORY
@@ -256,10 +379,16 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
 
   let sessionUri = post.youtube_upload_session_uri ?? null
   let bytesUploaded = post.youtube_bytes_uploaded ?? 0
+  const prevBytes = bytesUploaded
+  let stallCount = post.youtube_upload_stall_count ?? 0
   const { size, contentType } = await videoContentLength(post.media_urls[0])
 
   if (sessionUri && post.container_created_at && Date.now() - new Date(post.container_created_at).getTime() > UPLOAD_TTL_MS) {
-    throw new Error('YouTube did not finish the upload within 23 h. Retry to upload again.')
+    throw new YouTubeApiError(
+      'session_expired',
+      'YouTube no terminó la subida en 23 h. Reintenta para subir de nuevo.',
+      0,
+    )
   }
 
   try {
@@ -275,11 +404,14 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
         contentLength: size,
         contentType,
       })
+      bytesUploaded = 0
+      stallCount = 0
       const { error } = await db
         .from('gaveho_social_posts')
         .update({
           youtube_upload_session_uri: sessionUri,
           youtube_bytes_uploaded: 0,
+          youtube_upload_stall_count: 0,
           container_id: YOUTUBE_UPLOADING_MARKER,
           container_created_at: new Date().toISOString(),
           last_attempt_at: new Date().toISOString(),
@@ -288,20 +420,40 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
         .eq('status', 'publishing')
       if (error) throw error
     } else {
-      // Resume: ask YouTube how far it got.
-      bytesUploaded = await queryUploadOffset(sessionUri, size, token)
-      if (bytesUploaded < size) {
-        await db
-          .from('gaveho_social_posts')
-          .update({ youtube_bytes_uploaded: bytesUploaded, last_attempt_at: new Date().toISOString() })
-          .eq('id', post.id)
-          .eq('status', 'publishing')
+      // Resume: ask YouTube how far it got — never re-init a finished session.
+      const offset = await queryUploadOffset(sessionUri, size, token)
+      if (offset.status === 'complete') {
+        return finalizeYouTubeVideo({
+          post,
+          token,
+          options,
+          warnings,
+          requestedPrivacy: privacyStatus,
+          videoId: offset.videoId,
+          privacyStatus: offset.privacyStatus,
+        })
       }
+      bytesUploaded = offset.bytesUploaded
+      stallCount = nextYouTubeStallCount(prevBytes, bytesUploaded, stallCount)
+      assertYouTubeStallCeiling(stallCount)
+      await db
+        .from('gaveho_social_posts')
+        .update({
+          youtube_bytes_uploaded: bytesUploaded,
+          youtube_upload_stall_count: stallCount,
+          last_attempt_at: new Date().toISOString(),
+        })
+        .eq('id', post.id)
+        .eq('status', 'publishing')
     }
 
     if (bytesUploaded >= size) {
-      // Session already complete from a prior attempt — rare; re-init would create a duplicate.
-      throw new Error('YouTube upload session is complete but no video id was stored; retry the post.')
+      // Offset says complete but status query did not return 200 — should not happen after queryUploadOffset.
+      throw new YouTubeApiError(
+        'complete_without_id',
+        'La sesión de YouTube ya terminó pero no se pudo leer el id del video. Limpia la sesión e inténtalo de nuevo.',
+        0,
+      )
     }
 
     const result = await streamResumableUpload({
@@ -314,7 +466,11 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
       onProgress: async (n) => {
         await db
           .from('gaveho_social_posts')
-          .update({ youtube_bytes_uploaded: n, last_attempt_at: new Date().toISOString() })
+          .update({
+            youtube_bytes_uploaded: n,
+            youtube_upload_stall_count: 0,
+            last_attempt_at: new Date().toISOString(),
+          })
           .eq('id', post.id)
           .eq('status', 'publishing')
       },
@@ -324,46 +480,15 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
       return { state: 'in_progress' as const, bytesUploaded: result.bytesUploaded, sessionUri }
     }
 
-    const videoId = result.videoId
-    if (result.privacyStatus === 'private' && privacyStatus !== 'private') {
-      warnings.push('YouTube forced privacyStatus=private (API project likely unverified / awaiting audit).')
-    }
-    warnings.push(YOUTUBE_AUDIT_NOTE)
-
-    if (options.playlistId) {
-      try {
-        await addVideoToPlaylist(token, options.playlistId, videoId)
-      } catch (e) {
-        warnings.push(`Playlist add failed: ${e instanceof Error ? e.message.slice(0, 200) : 'unknown'}`)
-      }
-    }
-
-    // Custom thumbnail is nice-to-have and often requires a verified channel; non-fatal.
-    if (options.thumbnailUrl) {
-      warnings.push('Custom thumbnail was requested but skipped (requires a verified YouTube channel; set manually if needed).')
-    }
-
-    const isShort = isLikelyYouTubeShort({
-      durationSec: options.video_duration_sec,
-      // Dimensions not always known at publish; is_short set earlier when ingest had them.
-    }) || Boolean(options.is_short)
-
-    const permalink = isShort ? youtubeShortsPermalink(videoId) : youtubePermalink(videoId)
-    const nextOptions: YouTubeOptions = {
-      ...options,
+    return finalizeYouTubeVideo({
+      post,
+      token,
+      options,
       warnings,
-      privacy_forced_private: result.privacyStatus === 'private' && privacyStatus !== 'private' ? true : options.privacy_forced_private,
-      is_short: isShort || undefined,
-    }
-
-    return {
-      state: 'complete' as const,
-      mediaId: videoId,
-      permalink,
-      watchUrl: youtubePermalink(videoId),
-      shortsUrl: isShort ? youtubeShortsPermalink(videoId) : null,
-      youtube_options: nextOptions,
-    }
+      requestedPrivacy: privacyStatus,
+      videoId: result.videoId,
+      privacyStatus: result.privacyStatus,
+    })
   } catch (e) {
     if (isYouTubeAuthError(e)) {
       await markYouTubeNeedsReconnect(post.account_id)

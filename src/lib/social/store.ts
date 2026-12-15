@@ -1,14 +1,34 @@
 import { supabaseAdmin } from '@/lib/supabase'
+import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { decryptToken, encryptToken } from './crypto'
 import { publishTikTokPost, refreshTikTokAccount } from './tiktok-store'
 import type { TikTokOptions } from './tiktok'
-import { publishYouTubePost, refreshYouTubeAccount } from './youtube-store'
+import { publishYouTubePost, refreshYouTubeAccount, YOUTUBE_SESSION_CLEAR } from './youtube-store'
 import type { YouTubeOptions } from './youtube'
 import { type ApiHost, createReelContainer, publishInstagramMedia, publishReelContainer, refreshLongLivedToken, waitForReelContainer } from './instagram'
 
 export const SOCIAL_BUCKET = 'gaveho-social'
+/** Without needs_reconnect — deploy-before-migration safe fallback. */
+export const ACCOUNT_PUBLIC_COLUMNS_BASE =
+  'id,platform,api_host,label,ig_user_id,username,caption_voice,token_expires_at,token_refreshed_at,is_active,created_at,updated_at'
 export const ACCOUNT_PUBLIC_COLUMNS =
   'id,platform,api_host,label,ig_user_id,username,caption_voice,token_expires_at,token_refreshed_at,is_active,needs_reconnect,created_at,updated_at'
+
+/** Run an account select/upsert that includes needs_reconnect; retry without it if the column is missing. */
+export async function withAccountPublicColumns<T>(
+  run: (columns: string) => PromiseLike<{ data: T; error: { code?: string; message?: string } | null }>,
+): Promise<{ data: T; error: { code?: string; message?: string } | null }> {
+  const primary = await run(ACCOUNT_PUBLIC_COLUMNS)
+  if (
+    primary.error &&
+    isUndefinedColumnError(primary.error) &&
+    (primary.error.message ?? '').toLowerCase().includes('needs_reconnect')
+  ) {
+    console.warn('[social] needs_reconnect column missing; selecting accounts without it')
+    return run(ACCOUNT_PUBLIC_COLUMNS_BASE)
+  }
+  return primary
+}
 
 export function socialMediaPrefix() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.replace(/\/$/, '')
@@ -52,6 +72,8 @@ export type ClaimedPost = {
   youtube_options?: YouTubeOptions | null
   youtube_upload_session_uri?: string | null
   youtube_bytes_uploaded?: number | null
+  youtube_upload_stall_count?: number | null
+  publish_attempts?: number | null
 }
 
 export type PublishResult =
@@ -70,8 +92,9 @@ export const REEL_INLINE_WAIT_MS = 40_000
  */
 export async function publishClaimedPost(post: ClaimedPost, opts: { reelWaitMs?: number } = {}): Promise<PublishResult> {
   const db = supabaseAdmin()
+  let platform: string | null = post.platform ?? null
   try {
-    const platform = post.platform ?? (await accountPlatform(post.account_id))
+    platform = platform ?? (await accountPlatform(post.account_id))
     if (platform === 'tiktok') return await publishTikTokClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
     if (platform === 'youtube') return await publishYouTubeClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
     const account = await loadAccountWithToken(post.account_id)
@@ -118,10 +141,16 @@ export async function publishClaimedPost(post: ClaimedPost, opts: { reelWaitMs?:
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : 'Publishing failed.'
     console.error('[social] publish failed', { postId: post.id, message })
-    // Drop the container so a retry starts with a fresh one.
+    // Drop container; for YouTube also clear session so retry starts fresh (not after transient in_progress).
     await db
       .from('gaveho_social_posts')
-      .update({ status: 'failed', error: message.slice(0, 1000), container_id: null, container_created_at: null })
+      .update({
+        status: 'failed',
+        error: message.slice(0, 1000),
+        container_id: null,
+        container_created_at: null,
+        ...(platform === 'youtube' ? YOUTUBE_SESSION_CLEAR : {}),
+      })
       .eq('id', post.id)
       .eq('status', 'publishing')
     return { id: post.id, status: 'failed', error: message }
@@ -184,7 +213,7 @@ async function publishYouTubeClaimed(post: ClaimedPost, waitMs: number): Promise
       message: 'YouTube upload in progress; the publisher cron will continue it (runs every 15 minutes).',
     }
   }
-  const { error } = await db
+  const { data, error } = await db
     .from('gaveho_social_posts')
     .update({
       status: 'published',
@@ -193,13 +222,22 @@ async function publishYouTubeClaimed(post: ClaimedPost, waitMs: number): Promise
       published_at: new Date().toISOString(),
       error: null,
       youtube_options: outcome.youtube_options,
-      youtube_upload_session_uri: null,
-      youtube_bytes_uploaded: null,
+      ...YOUTUBE_SESSION_CLEAR,
       container_id: outcome.mediaId,
     })
     .eq('id', post.id)
     .eq('status', 'publishing')
+    .select('id')
   if (error) throw error
+  if (!data?.length) {
+    // Another worker already finalized (or status left publishing) — do not report success twice.
+    console.error('[social] YouTube publish conflict: 0-row update for post', post.id)
+    return {
+      id: post.id,
+      status: 'failed',
+      error: 'Conflicto al finalizar la publicación en YouTube (el post ya no estaba en publishing).',
+    }
+  }
   return { id: post.id, status: 'published', permalink: outcome.permalink, mediaId: outcome.mediaId }
 }
 
