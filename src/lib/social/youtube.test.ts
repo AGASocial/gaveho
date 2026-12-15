@@ -33,12 +33,18 @@ import {
   GAVEHO_AGENT_KEY_PREFIX,
   YOUTUBE_FRESH_CLAIM_RESET,
   YOUTUBE_SESSION_CLEAR,
+  YouTubeUploadCompletedFinalizeError,
   appendAccountIfMissing,
   assertYouTubeAttemptCeiling,
   assertYouTubeStallCeiling,
+  isYouTubeAccessTokenFresh,
+  isYouTubeUploadCompletedFinalizeError,
   nextYouTubeStallCount,
   resolveYouTubeTransientResumeProgress,
+  rethrowYouTubeRefreshFailure,
   selectGavehoAgentKeyForYouTubeGrant,
+  shouldClearYouTubeSessionOnPublishFailure,
+  youtubeFinalizeDbFailureResult,
   youtubeTokenColumns,
 } from './youtube-store'
 import { parseCreatePost } from './validation'
@@ -601,4 +607,116 @@ test('displayMediaType labels YouTube reels as video', () => {
   assert.equal(displayMediaType('reel', ['https://x/v.mp4'], 'youtube'), 'video')
   assert.equal(displayMediaType('reel', ['https://x/v.mp4'], 'instagram'), 'reel')
   assert.equal(displayMediaType('image', ['a', 'b']), 'carrusel')
+})
+
+test('Alto5: rethrowYouTubeRefreshFailure preserves YouTubeApiError and network cause', () => {
+  const auth = new YouTubeApiError('invalid_grant', 'revoked', 401, false)
+  assert.throws(
+    () => rethrowYouTubeRefreshFailure(auth),
+    (e: unknown) => e === auth && isYouTubeAuthError(e),
+  )
+  const quota = new YouTubeApiError('quotaExceeded', 'Cuota', 403, false)
+  assert.throws(
+    () => rethrowYouTubeRefreshFailure(quota),
+    (e: unknown) => e === quota && isYouTubeQuotaError(e),
+  )
+  const net = Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })
+  let wrapped: unknown
+  try {
+    rethrowYouTubeRefreshFailure(net)
+  } catch (e) {
+    wrapped = e
+  }
+  assert.ok(wrapped instanceof Error)
+  assert.match((wrapped as Error).message, /YouTube token refresh failed/)
+  assert.equal((wrapped as Error & { cause?: unknown }).cause, net)
+  // Wrapped refresh failure must still classify as transient via cause chain.
+  assert.equal(isTransientYouTubeError(wrapped), true)
+  assert.deepEqual(
+    youtubeResumeOnTransientError(wrapped, 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=r', 42),
+    {
+      state: 'in_progress',
+      bytesUploaded: 42,
+      sessionUri: 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=r',
+    },
+  )
+  // Auth wrapped would break needs_reconnect — must never wrap YouTubeApiError.
+  assert.equal(isYouTubeAuthError(wrapped), false)
+  assert.throws(
+    () => rethrowYouTubeRefreshFailure(new TypeError('fetch failed')),
+    (e: unknown) =>
+      e instanceof Error &&
+      e.cause instanceof TypeError &&
+      isTransientYouTubeError(e),
+  )
+})
+
+test('Bajo5: concurrent refresh wait keys off isFresh, not refresh_token ciphertext', () => {
+  const now = Date.parse('2026-03-15T12:00:00.000Z')
+  const skew = 5 * 60 * 1000
+  // Same refresh_token ciphertext after Google refresh is normal; expiry moved forward.
+  assert.equal(
+    isYouTubeAccessTokenFresh({ token_expires_at: new Date(now + 60 * 60 * 1000).toISOString() }, now, skew),
+    true,
+  )
+  assert.equal(
+    isYouTubeAccessTokenFresh({ token_expires_at: new Date(now + skew).toISOString() }, now, skew),
+    false,
+  )
+  assert.equal(
+    isYouTubeAccessTokenFresh({ token_expires_at: new Date(now + skew + 1).toISOString() }, now, skew),
+    true,
+  )
+  assert.equal(isYouTubeAccessTokenFresh({ token_expires_at: null }, now, skew), false)
+  // Stale token must not look "ready" just because refresh_token ciphertext was unchanged.
+  assert.equal(
+    isYouTubeAccessTokenFresh({ token_expires_at: new Date(now - 1000).toISOString() }, now, skew),
+    false,
+  )
+})
+
+test('Medio5: after successful upload, DB finalize failure keeps session (no duplicate re-upload)', () => {
+  const mediaId = 'ytVideoAlreadyLive'
+  const finalizeErr = new YouTubeUploadCompletedFinalizeError(mediaId, new Error('db down'))
+  assert.equal(finalizeErr.keepYouTubeSession, true)
+  assert.equal(finalizeErr.mediaId, mediaId)
+  assert.equal(isYouTubeUploadCompletedFinalizeError(finalizeErr), true)
+  assert.equal(isYouTubeUploadCompletedFinalizeError({ keepYouTubeSession: true }), true)
+  assert.equal(isYouTubeUploadCompletedFinalizeError(new Error('other')), false)
+
+  assert.equal(shouldClearYouTubeSessionOnPublishFailure('youtube', new Error('bad request')), true)
+  assert.equal(shouldClearYouTubeSessionOnPublishFailure('youtube', finalizeErr), false)
+  assert.equal(shouldClearYouTubeSessionOnPublishFailure('instagram', finalizeErr), false)
+  assert.equal(shouldClearYouTubeSessionOnPublishFailure(null, new Error('x')), false)
+
+  const kept = youtubeFinalizeDbFailureResult('post-1', mediaId)
+  assert.equal(kept.status, 'publishing')
+  assert.equal(kept.containerId, mediaId)
+  assert.match(kept.message, /without re-uploading/i)
+  // Terminal clear still defined for true failures — finalize-db path must not apply it.
+  assert.equal(YOUTUBE_SESSION_CLEAR.youtube_upload_session_uri, null)
+})
+
+test('Medio5: resume of a completed upload session finalizes via queryUploadOffset (no re-init)', async () => {
+  const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=already-done'
+  const calls = mockFetch((call) => {
+    if (call.url === session && call.method === 'PUT') {
+      // Status probe (Content-Range: bytes */size) → video already complete.
+      return new Response(JSON.stringify({ id: 'vidAlreadyOnYt', status: { privacyStatus: 'unlisted' } }), {
+        status: 200,
+      })
+    }
+    return new Response('unexpected', { status: 500 })
+  })
+  const offset = await queryUploadOffset(session, 2_000_000, 'tok')
+  assert.equal(offset.status, 'complete')
+  if (offset.status === 'complete') {
+    assert.equal(offset.videoId, 'vidAlreadyOnYt')
+    assert.equal(offset.privacyStatus, 'unlisted')
+  }
+  // Only the status probe — never a new resumable init.
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.method, 'PUT')
+  assert.equal(calls[0]?.url, session)
+  assert.match(String(calls[0]?.headers['content-range'] ?? ''), /\*\/2000000/)
 })

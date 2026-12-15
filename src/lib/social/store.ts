@@ -3,7 +3,13 @@ import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { decryptToken, encryptToken } from './crypto'
 import { publishTikTokPost, refreshTikTokAccount } from './tiktok-store'
 import type { TikTokOptions } from './tiktok'
-import { publishYouTubePost, refreshYouTubeAccount, YOUTUBE_SESSION_CLEAR } from './youtube-store'
+import {
+  publishYouTubePost,
+  refreshYouTubeAccount,
+  shouldClearYouTubeSessionOnPublishFailure,
+  youtubeFinalizeDbFailureResult,
+  YOUTUBE_SESSION_CLEAR,
+} from './youtube-store'
 import type { YouTubeOptions } from './youtube'
 import { type ApiHost, createReelContainer, publishInstagramMedia, publishReelContainer, refreshLongLivedToken, waitForReelContainer } from './instagram'
 
@@ -141,7 +147,9 @@ export async function publishClaimedPost(post: ClaimedPost, opts: { reelWaitMs?:
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : 'Publishing failed.'
     console.error('[social] publish failed', { postId: post.id, message })
-    // Drop container; for YouTube also clear session so retry starts fresh (not after transient in_progress).
+    // Drop container; for YouTube clear session only when the upload did not already complete
+    // (completed upload + DB finalize failure must keep session URI for idempotent resume).
+    const clearYouTubeSession = shouldClearYouTubeSessionOnPublishFailure(platform, cause)
     await db
       .from('gaveho_social_posts')
       .update({
@@ -149,7 +157,7 @@ export async function publishClaimedPost(post: ClaimedPost, opts: { reelWaitMs?:
         error: message.slice(0, 1000),
         container_id: null,
         container_created_at: null,
-        ...(platform === 'youtube' ? YOUTUBE_SESSION_CLEAR : {}),
+        ...(clearYouTubeSession ? YOUTUBE_SESSION_CLEAR : {}),
       })
       .eq('id', post.id)
       .eq('status', 'publishing')
@@ -228,7 +236,26 @@ async function publishYouTubeClaimed(post: ClaimedPost, waitMs: number): Promise
     .eq('id', post.id)
     .eq('status', 'publishing')
     .select('id')
-  if (error) throw error
+  if (error) {
+    // Video is already on YouTube — do not throw into the outer catch (that would clear
+    // the session and force a duplicate re-upload). Keep session URI so cron resume
+    // hits queryUploadOffset → complete → finalize idempotently.
+    console.error('[social] YouTube upload complete but DB finalize failed; keeping session', {
+      postId: post.id,
+      mediaId: outcome.mediaId,
+      message: error.message,
+    })
+    await db
+      .from('gaveho_social_posts')
+      .update({
+        container_id: outcome.mediaId,
+        youtube_options: outcome.youtube_options,
+        last_attempt_at: new Date().toISOString(),
+      })
+      .eq('id', post.id)
+      .eq('status', 'publishing')
+    return youtubeFinalizeDbFailureResult(post.id, outcome.mediaId)
+  }
   if (!data?.length) {
     // Idempotent success: another worker already finalized with the same media id.
     const { data: existing } = await db

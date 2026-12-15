@@ -103,13 +103,38 @@ async function loadYouTubeAccount(accountId: string) {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-const isFresh = (row: YouTubeAccountRow) =>
-  Boolean(row.token_expires_at && new Date(row.token_expires_at).getTime() - Date.now() > REFRESH_SKEW_MS)
+
+/**
+ * Google often returns the same refresh_token; concurrent waiters must key off
+ * access-token freshness (token_expires_at), not ciphertext changes.
+ */
+export function isYouTubeAccessTokenFresh(
+  row: { token_expires_at: string | null },
+  nowMs = Date.now(),
+  skewMs = REFRESH_SKEW_MS,
+) {
+  return Boolean(row.token_expires_at && new Date(row.token_expires_at).getTime() - nowMs > skewMs)
+}
+
+const isFresh = (row: Pick<YouTubeAccountRow, 'token_expires_at'>) => isYouTubeAccessTokenFresh(row)
 const current = (row: YouTubeAccountRow) => ({
   token: decryptToken(row.access_token_encrypted),
   expiresAt: row.token_expires_at!,
   username: row.username,
 })
+
+/**
+ * Preserve auth/quota YouTubeApiError and network errors so callers can classify
+ * them (invalid_grant → needs_reconnect; TypeError/ECONN* → transient resume).
+ * Non-API failures wrap with `{ cause }` so isTransientYouTubeError still sees the root.
+ */
+export function rethrowYouTubeRefreshFailure(e: unknown): never {
+  if (e instanceof YouTubeApiError) throw e
+  throw new Error(
+    `YouTube token refresh failed (reconnect the account if this persists): ${e instanceof Error ? e.message : 'unknown error'}`,
+    { cause: e },
+  )
+}
 
 export async function markYouTubeNeedsReconnect(accountId: string) {
   const { error } = await supabaseAdmin()
@@ -155,22 +180,30 @@ export async function refreshYouTubeAccount(
     for (let i = 0; i < 20; i++) {
       await sleep(1000)
       const again = await loadYouTubeAccount(accountId)
-      if (again.refresh_token_encrypted !== row.refresh_token_encrypted && isFresh(again)) return current(again)
+      // Google may keep the same refresh_token; wait for a fresh access token.
+      if (isFresh(again)) return current(again)
     }
     throw new Error('Timed out waiting for a concurrent YouTube token refresh.')
   }
   try {
     const latest = await loadYouTubeAccount(accountId)
-    if (latest.refresh_token_encrypted !== row.refresh_token_encrypted && isFresh(latest)) return current(latest)
+    // Concurrent winner may have refreshed without rotating refresh_token.
+    // Compare access token / expiry — not refresh_token — so force refresh still runs
+    // when our own row is already fresh and nobody else won the race.
+    if (
+      isFresh(latest) &&
+      (latest.access_token_encrypted !== row.access_token_encrypted ||
+        latest.token_expires_at !== row.token_expires_at)
+    ) {
+      return current(latest)
+    }
     const plainRefresh = decryptToken(latest.refresh_token_encrypted!)
     let tokens: YouTubeTokens
     try {
       tokens = await refreshYouTubeAccessToken(plainRefresh)
     } catch (e) {
       if (isYouTubeAuthError(e)) await markYouTubeNeedsReconnect(accountId)
-      throw new Error(
-        `YouTube token refresh failed (reconnect the account if this persists): ${e instanceof Error ? e.message : 'unknown error'}`,
-      )
+      rethrowYouTubeRefreshFailure(e)
     }
     const withReconnect = {
       ...youtubeTokenColumns(tokens, plainRefresh),
@@ -289,6 +322,52 @@ export const YOUTUBE_SESSION_CLEAR = {
   youtube_bytes_uploaded: null,
   youtube_upload_stall_count: 0,
 } as const
+
+/**
+ * Thrown (or marked) when YouTube already accepted the video but the local DB
+ * finalize failed — outer publish catch must NOT clear the upload session.
+ */
+export class YouTubeUploadCompletedFinalizeError extends Error {
+  readonly keepYouTubeSession = true as const
+  readonly mediaId: string
+  constructor(mediaId: string, cause?: unknown) {
+    super(
+      `YouTube upload completed (video ${mediaId}) but saving published status failed; session kept for idempotent finalize.`,
+    )
+    this.name = 'YouTubeUploadCompletedFinalizeError'
+    this.mediaId = mediaId
+    if (cause !== undefined) (this as Error & { cause?: unknown }).cause = cause
+  }
+}
+
+export function isYouTubeUploadCompletedFinalizeError(e: unknown): e is YouTubeUploadCompletedFinalizeError {
+  return (
+    e instanceof YouTubeUploadCompletedFinalizeError ||
+    (typeof e === 'object' &&
+      e !== null &&
+      (e as { keepYouTubeSession?: unknown }).keepYouTubeSession === true)
+  )
+}
+
+/** Whether terminal publish failure should wipe the resumable session (never after a completed upload). */
+export function shouldClearYouTubeSessionOnPublishFailure(
+  platform: string | null | undefined,
+  cause: unknown,
+): boolean {
+  if (platform !== 'youtube') return false
+  return !isYouTubeUploadCompletedFinalizeError(cause)
+}
+
+/** Leave status=publishing so cron resumes; queryUploadOffset(complete) finalizes without re-upload. */
+export function youtubeFinalizeDbFailureResult(postId: string, mediaId: string) {
+  return {
+    id: postId,
+    status: 'publishing' as const,
+    containerId: mediaId,
+    message:
+      'YouTube upload finished but publishing status could not be saved; the publisher cron will finalize it without re-uploading.',
+  }
+}
 
 /**
  * Fresh admin/agent claim from draft|scheduled|failed: clear session + reset attempts to 1
