@@ -49,10 +49,11 @@ columns (`youtube_upload_session_uri`, `youtube_bytes_uploaded`, `youtube_upload
 continues unfinished uploads.
 
 `youtube_upload_stall_count` tracks consecutive resume claims with **no byte progress**. After
-`YOUTUBE_MAX_STALL_CLAIMS` (3) stalled claims the post fails so a stuck session cannot loop forever.
-When bytes advance, the stall counter resets to 0. Mid-upload resumes with a session URI are **not**
-subject to the `publish_attempts` ceiling (that ceiling applies to fresh starts only); admin/agent
-retry from `failed`/`draft`/`scheduled` clears the session and resets `publish_attempts` to 1.
+`YOUTUBE_MAX_STALL_CLAIMS` (5) stalled claims the post fails so a stuck session cannot loop forever.
+When bytes advance (including advances confirmed by a status query), the stall counter resets to 0.
+Mid-upload resumes with a session URI are **not** subject to the `publish_attempts` ceiling (that
+ceiling applies to fresh starts only); admin/agent retry from `failed`/`draft`/`scheduled` clears the
+session and resets `publish_attempts` to 1.
 
 ## 4. Connect the channel
 
@@ -70,8 +71,15 @@ retry from `failed`/`draft`/`scheduled` clears the session and resets `publish_a
 - Agent `POST /api/agent/social/posts` with a YouTube account + `type: "reel"` + video + `youtube: { title, … }`.
 - Server refreshes the access token from the encrypted refresh token.
 - `videos.insert` with `uploadType=resumable` → session URI saved server-side (never returned by the agent API).
-- Source video is streamed in **8 MiB** chunks (multiples of 256 KiB) with `Content-Range`; unfinished
-  uploads resume via the publisher cron (`vercel.json` `*/15`).
+- Source video is streamed in **8 MiB** chunks (multiples of 256 KiB) via Range GET + resumable PUT.
+  Google’s non-final responses are HTTP **308 Resume Incomplete** (handled with `redirect: 'manual'`).
+- Each invocation uploads until near a **~200 s** budget, then returns `status: "publishing"` with
+  opaque `media_id` / `container_id` `youtube:uploading`. The publisher cron (`*/15`, `maxDuration` 300)
+  continues with a shared per-run deadline so multiple claimed posts cannot exceed the function limit.
+- Automatic recovery: per-request retry with backoff on network / 408 / 429 / 5xx; after a failed chunk,
+  a status query (`Content-Range: bytes */TOTAL`) reconciles the true offset; **404/410** recreates the
+  session once per invocation; sessions expire after ~**23 h**.
+- Poll completion with `GET /api/agent/social/posts/<id>` until `status: "published"`.
 - On success: `published_media_id` = video id, permalink `https://www.youtube.com/watch?v=<id>`
   (Shorts link when vertical + ≤60s is detected).
 - Optional `playlistId`: `playlistItems.insert` after upload (failure → warning, post still succeeds).

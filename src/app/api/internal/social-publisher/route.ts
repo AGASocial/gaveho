@@ -2,11 +2,14 @@ import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { type ClaimedPost, publishClaimedPost } from '@/lib/social/store'
+import { YOUTUBE_UPLOAD_BUDGET_MS } from '@/lib/social/youtube'
 
-// Reels may poll Meta for up to 30 s each (3 per run).
+// Reels may poll Meta for up to 30 s each; YouTube uses ~200 s budget (shared across the run).
 export const maxDuration = 300
 export const dynamic = 'force-dynamic'
 
+/** Leave margin under maxDuration=300 for claim/recovery/response. */
+const RUN_BUDGET_MS = 280_000
 
 /** A 'publishing' row with no container/publish_id this old was interrupted (e.g. a function timeout). */
 const STALE_PUBLISHING_MS = 15 * 60 * 1000
@@ -45,7 +48,25 @@ export async function GET(request: Request) {
     console.error('[social-publisher] claim failed:', error.message)
     return NextResponse.json({ error: 'Could not claim scheduled posts.' }, { status: 500 })
   }
+  const runDeadline = Date.now() + RUN_BUDGET_MS
   const results = []
-  for (const post of (data ?? []) as ClaimedPost[]) results.push(await publishClaimedPost(post, { reelWaitMs: 30_000 }))
+  for (const post of (data ?? []) as ClaimedPost[]) {
+    const remaining = runDeadline - Date.now()
+    if (remaining < 10_000) {
+      // Already claimed; next cron resumes publishing rows. Avoid blowing maxDuration.
+      console.warn('[social-publisher] run budget exhausted; deferring remaining claimed posts', {
+        postId: post.id,
+        remainingMs: remaining,
+      })
+      break
+    }
+    const youtubeBudgetMs = Math.min(YOUTUBE_UPLOAD_BUDGET_MS, Math.max(remaining - 5_000, 10_000))
+    results.push(
+      await publishClaimedPost(post, {
+        reelWaitMs: Math.min(30_000, remaining),
+        youtubeBudgetMs,
+      }),
+    )
+  }
   return NextResponse.json({ recovered: stale?.length ?? 0, claimed: results.length, results: results.map(({ id, status }) => ({ id, status })) })
 }

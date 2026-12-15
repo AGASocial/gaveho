@@ -28,16 +28,47 @@ export const YOUTUBE_UPLOADING_MARKER = 'youtube:uploading'
 export const YOUTUBE_CHUNK_SIZE = 8 * 1024 * 1024
 export const YOUTUBE_CHUNK_MULTIPLE = 256 * 1024
 
+/**
+ * Per-invocation upload time budget for YouTube (cron + agent routes use maxDuration 300).
+ * Reserve headroom so a final chunk can finish before the function is killed.
+ */
+export const YOUTUBE_UPLOAD_BUDGET_MS = 200_000
+/** Do not start a new chunk when less than this remains in the budget (or estimate from last chunk). */
+export const YOUTUBE_CHUNK_RESERVE_MS = 40_000
+
+/** Retry delays (ms) before attempts 2 and 3; jitter applied at call site. */
+export const YOUTUBE_RETRY_DELAYS_MS = [500, 1_500, 4_000] as const
+
 export const YOUTUBE_TITLE_MAX = 100
 export const YOUTUBE_DESCRIPTION_MAX = 5000
 export const YOUTUBE_TAGS_TOTAL_MAX = 500
 export const YOUTUBE_DEFAULT_CATEGORY = '28' // Science & Technology
 /** Fail the post when claim/publish attempts exceed this (publisher increments on each claim). */
 export const YOUTUBE_MAX_PUBLISH_ATTEMPTS = 30
-/** Fail when youtube_bytes_uploaded does not advance across this many consecutive resume claims. */
-export const YOUTUBE_MAX_STALL_CLAIMS = 3
+/** Fail when youtube_bytes_uploaded does not advance across this many consecutive no-progress claims. */
+export const YOUTUBE_MAX_STALL_CLAIMS = 5
 export const YOUTUBE_AUDIT_NOTE =
   'Until Google audits the YouTube API project, uploads are locked to private regardless of privacyStatus.'
+
+/** Injectable clock/fetch/sleep for tests; defaults preserve production behavior. */
+export type YouTubeUploadDeps = {
+  fetch?: typeof fetch
+  sleep?: (ms: number) => Promise<void>
+  now?: () => number
+  /** 0..1 random for retry jitter; default Math.random. */
+  random?: () => number
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
+function resolveDeps(deps?: YouTubeUploadDeps) {
+  return {
+    fetch: deps?.fetch ?? globalThis.fetch.bind(globalThis),
+    sleep: deps?.sleep ?? defaultSleep,
+    now: deps?.now ?? Date.now,
+    random: deps?.random ?? Math.random,
+  }
+}
 
 /** Per-post YouTube settings stored in gaveho_social_posts.youtube_options. */
 export type YouTubeOptions = {
@@ -472,6 +503,109 @@ export function assertYouTubeUploadSessionUri(rawUri: string): string {
   return url.href
 }
 
+/** HTTP statuses that should keep a resumable upload session for cron resume / per-request retry. */
+const YOUTUBE_TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504])
+
+/**
+ * Network/fetch/timeout only — not every unknown Error (those are programming bugs → fail).
+ * Matches TypeError('fetch failed'), AbortError, TimeoutError, ECONN*, and nested `cause`.
+ */
+function isNetworkishYouTubeError(e: unknown): boolean {
+  if (!(e instanceof Error)) return false
+  if (e.name === 'AbortError' || e.name === 'TimeoutError') return true
+  if (e instanceof TypeError) return true
+  const code = (e as NodeJS.ErrnoException).code
+  if (typeof code === 'string' && (code.startsWith('ECONN') || code === 'ETIMEDOUT' || code === 'ENOTFOUND')) {
+    return true
+  }
+  const cause = (e as { cause?: unknown }).cause
+  if (cause && cause !== e) return isNetworkishYouTubeError(cause)
+  return false
+}
+
+/**
+ * Parse Google's Resume Incomplete Range header (`bytes=0-N` → next offset N+1).
+ * Missing Range on a status query means Google has 0 bytes.
+ */
+export function parseResumeIncompleteOffset(
+  rangeHeader: string | null,
+  opts: { totalBytes: number; missingMeans: 'zero' | 'unchanged'; fallbackOffset: number },
+): number {
+  const m = /bytes=0-(\d+)/i.exec(rangeHeader ?? '')
+  if (!m) {
+    return opts.missingMeans === 'zero' ? 0 : clampUploadOffset(opts.fallbackOffset, opts.totalBytes)
+  }
+  return clampUploadOffset(Number(m[1]) + 1, opts.totalBytes)
+}
+
+export function clampUploadOffset(offset: number, totalBytes: number): number {
+  if (!Number.isFinite(offset) || offset < 0) return 0
+  if (offset > totalBytes) return totalBytes
+  return offset
+}
+
+/**
+ * Session-URI PUTs must use redirect:'manual', never 'follow' or 'error'.
+ * Google answers non-final chunks and status queries with HTTP 308 Resume Incomplete
+ * (Range header, no Location). Node undici treats any 308 as a redirect; redirect:'error'
+ * throws TypeError "unexpected redirect" and breaks multi-chunk uploads.
+ */
+function sessionUriFetchInit(headers: Record<string, string>, body?: BodyInit): RequestInit {
+  return {
+    method: 'PUT',
+    headers,
+    body,
+    cache: 'no-store',
+    redirect: 'manual',
+  }
+}
+
+function assertNotUnexpectedRedirect(res: Response, context: string) {
+  if (res.status === 308) return
+  if (res.status >= 300 && res.status < 400) {
+    throw new YouTubeApiError(
+      'unexpected_redirect',
+      `YouTube ${context} returned unexpected redirect HTTP ${res.status}.`,
+      res.status,
+      false,
+    )
+  }
+}
+
+function throwIfRetryableHttp(status: number, errBody: GoogleErrorBody['error']) {
+  if (status === 408 || status === 429 || status >= 500) {
+    const mapped = mapGoogleError(status, errBody)
+    throw new YouTubeApiError(mapped.code, mapped.message, status, true)
+  }
+}
+
+function isPerRequestRetryable(e: unknown): boolean {
+  if (isNetworkishYouTubeError(e)) return true
+  if (!(e instanceof YouTubeApiError)) return false
+  if (e.code === 'session_expired' || e.code === 'quotaExceeded' || e.code === 'invalid_grant') return false
+  return YOUTUBE_TRANSIENT_STATUSES.has(e.status) || e.status >= 500 || e.retryable
+}
+
+async function withYouTubeRetries<T>(
+  label: string,
+  deps: ReturnType<typeof resolveDeps>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  let last: unknown
+  for (let attempt = 0; attempt < YOUTUBE_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      return await fn()
+    } catch (e) {
+      last = e
+      if (!isPerRequestRetryable(e) || attempt >= YOUTUBE_RETRY_DELAYS_MS.length - 1) throw e
+      const base = YOUTUBE_RETRY_DELAYS_MS[attempt]!
+      const jittered = Math.round(base * (0.5 + deps.random()))
+      await deps.sleep(jittered)
+    }
+  }
+  throw last instanceof Error ? last : new Error(`${label} failed`)
+}
+
 /**
  * Query how many bytes YouTube already has (PUT with Content-Range bytes star/total).
  * 308 → incomplete offset; 200/201 → session already finished (parsed video id).
@@ -481,37 +615,44 @@ export async function queryUploadOffset(
   sessionUri: string,
   totalBytes: number,
   accessToken: string,
+  deps?: YouTubeUploadDeps,
 ): Promise<QueryUploadOffsetResult> {
+  const d = resolveDeps(deps)
   const safeUri = assertYouTubeUploadSessionUri(sessionUri)
-  const res = await fetch(safeUri, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Length': '0',
-      'Content-Range': `bytes */${totalBytes}`,
-    },
-    cache: 'no-store',
-    redirect: 'error',
-  })
-  if (res.status === 308) {
-    const range = res.headers.get('range') // bytes=0-N
-    const m = /bytes=0-(\d+)/.exec(range ?? '')
-    return { status: 'incomplete', bytesUploaded: m ? Number(m[1]) + 1 : 0 }
-  }
-  if (res.status === 200 || res.status === 201) {
-    const json = (await res.json().catch(() => ({}))) as { id?: string; status?: { privacyStatus?: string } }
-    const parsed = parseCompletedUploadBody(json)
-    return { status: 'complete', videoId: parsed.videoId, privacyStatus: parsed.privacyStatus }
-  }
-  if (res.status === 404 || res.status === 410) {
-    throw new YouTubeApiError(
-      'session_expired',
-      'La sesión de subida de YouTube expiró o ya no existe. Reintenta la publicación.',
-      res.status,
+  return withYouTubeRetries('queryUploadOffset', d, async () => {
+    const res = await d.fetch(
+      safeUri,
+      sessionUriFetchInit({
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Length': '0',
+        'Content-Range': `bytes */${totalBytes}`,
+      }),
     )
-  }
-  const err = (await res.json().catch(() => ({}))) as GoogleErrorBody
-  throw mapGoogleError(res.status, err.error)
+    assertNotUnexpectedRedirect(res, 'status query')
+    if (res.status === 308) {
+      const bytesUploaded = parseResumeIncompleteOffset(res.headers.get('range'), {
+        totalBytes,
+        missingMeans: 'zero',
+        fallbackOffset: 0,
+      })
+      return { status: 'incomplete', bytesUploaded }
+    }
+    if (res.status === 200 || res.status === 201) {
+      const json = (await res.json().catch(() => ({}))) as { id?: string; status?: { privacyStatus?: string } }
+      const parsed = parseCompletedUploadBody(json)
+      return { status: 'complete', videoId: parsed.videoId, privacyStatus: parsed.privacyStatus }
+    }
+    if (res.status === 404 || res.status === 410) {
+      throw new YouTubeApiError(
+        'session_expired',
+        'La sesión de subida de YouTube expiró o ya no existe. Reintenta la publicación.',
+        res.status,
+      )
+    }
+    const err = (await res.json().catch(() => ({}))) as GoogleErrorBody
+    throwIfRetryableHttp(res.status, err.error)
+    throw mapGoogleError(res.status, err.error)
+  })
 }
 
 export type UploadChunkResult =
@@ -526,37 +667,53 @@ export async function uploadResumableChunk(input: {
   total: number
   /** Same content type as resumable init (X-Upload-Content-Type). */
   contentType?: string
+  deps?: YouTubeUploadDeps
 }): Promise<UploadChunkResult> {
   const end = input.start + input.bytes.byteLength - 1
   const safeUri = assertYouTubeUploadSessionUri(input.sessionUri)
-  const res = await fetch(safeUri, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${input.accessToken}`,
-      'Content-Length': String(input.bytes.byteLength),
-      'Content-Range': `bytes ${input.start}-${end}/${input.total}`,
-      'Content-Type': input.contentType || 'video/mp4',
-    },
-    body: Buffer.from(input.bytes),
-    cache: 'no-store',
-    redirect: 'error',
-  })
-  if (res.status === 308) {
-    const range = res.headers.get('range')
-    const m = /bytes=0-(\d+)/.exec(range ?? '')
-    const next = m ? Number(m[1]) + 1 : end + 1
-    return { done: false, nextOffset: next }
-  }
-  if (res.status === 200 || res.status === 201) {
-    const json = (await res.json().catch(() => ({}))) as {
-      id?: string
-      status?: { privacyStatus?: string }
+  const d = resolveDeps(input.deps)
+  return withYouTubeRetries('uploadResumableChunk', d, async () => {
+    const res = await d.fetch(
+      safeUri,
+      sessionUriFetchInit(
+        {
+          Authorization: `Bearer ${input.accessToken}`,
+          'Content-Length': String(input.bytes.byteLength),
+          'Content-Range': `bytes ${input.start}-${end}/${input.total}`,
+          'Content-Type': input.contentType || 'video/mp4',
+        },
+        Buffer.from(input.bytes),
+      ),
+    )
+    assertNotUnexpectedRedirect(res, 'chunk PUT')
+    if (res.status === 308) {
+      // Prefer Range (Google may accept fewer bytes than sent). Never invent end+1 when Range is absent.
+      const nextOffset = parseResumeIncompleteOffset(res.headers.get('range'), {
+        totalBytes: input.total,
+        missingMeans: 'unchanged',
+        fallbackOffset: input.start,
+      })
+      return { done: false, nextOffset }
     }
-    if (!json.id) throw new YouTubeApiError('no_video_id', 'YouTube upload finished without a video id.')
-    return { done: true, videoId: json.id, privacyStatus: json.status?.privacyStatus ?? null }
-  }
-  const err = (await res.json().catch(() => ({}))) as GoogleErrorBody
-  throw mapGoogleError(res.status, err.error)
+    if (res.status === 200 || res.status === 201) {
+      const json = (await res.json().catch(() => ({}))) as {
+        id?: string
+        status?: { privacyStatus?: string }
+      }
+      if (!json.id) throw new YouTubeApiError('no_video_id', 'YouTube upload finished without a video id.')
+      return { done: true, videoId: json.id, privacyStatus: json.status?.privacyStatus ?? null }
+    }
+    if (res.status === 404 || res.status === 410) {
+      throw new YouTubeApiError(
+        'session_expired',
+        'La sesión de subida de YouTube expiró o ya no existe. Reintenta la publicación.',
+        res.status,
+      )
+    }
+    const err = (await res.json().catch(() => ({}))) as GoogleErrorBody
+    throwIfRetryableHttp(res.status, err.error)
+    throw mapGoogleError(res.status, err.error)
+  })
 }
 
 /**
@@ -573,9 +730,47 @@ export function assertYouTubeSourceVideoUrl(rawUrl: string): string {
   return href
 }
 
+async function fetchSourceRange(
+  videoUrl: string,
+  start: number,
+  end: number,
+  totalBytes: number,
+  deps: ReturnType<typeof resolveDeps>,
+): Promise<Uint8Array> {
+  return withYouTubeRetries('fetchSourceRange', deps, async () => {
+    const part = await deps.fetch(videoUrl, {
+      headers: { Range: `bytes=${start}-${end}` },
+      cache: 'no-store',
+      redirect: 'error',
+    })
+    if (part.status === 408 || part.status === 429 || part.status >= 500) {
+      throw new YouTubeApiError('source_range_http', `Source Range fetch HTTP ${part.status}`, part.status, true)
+    }
+    if (part.status !== 206 && !(part.status === 200 && start === 0 && end === totalBytes - 1)) {
+      throw new YouTubeApiError(
+        'source_range',
+        'Could not read the stored video for YouTube upload.',
+        part.status,
+        false,
+      )
+    }
+    const bytes = new Uint8Array(await part.arrayBuffer())
+    if (bytes.byteLength !== end - start + 1) {
+      throw new YouTubeApiError('source_changed', 'Stored video changed while uploading to YouTube.', 0, false)
+    }
+    return bytes
+  })
+}
+
+export type StreamResumableUploadResult = UploadChunkResult & {
+  bytesUploaded: number
+  chunksSent: number
+}
+
 /**
  * Stream a source video URL to YouTube in YOUTUBE_CHUNK_SIZE chunks without buffering the whole file.
- * Persists progress via onProgress. Stops when budgetMs elapses (caller resumes later).
+ * Persists progress via onProgress. Stops near the time budget (caller resumes later).
+ * On chunk PUT failure after retries, reconciles via status query before continuing or returning.
  */
 export async function streamResumableUpload(input: {
   sessionUri: string
@@ -590,49 +785,109 @@ export async function streamResumableUpload(input: {
   /** Fetch a byte range from the source (default: Range header against videoUrl). */
   fetchRange?: (start: number, end: number) => Promise<Uint8Array>
   onProgress?: (bytesUploaded: number) => Promise<void>
-}): Promise<UploadChunkResult & { bytesUploaded: number }> {
+  deps?: YouTubeUploadDeps
+  /** Reserve ms before deadline; default YOUTUBE_CHUNK_RESERVE_MS. */
+  reserveMs?: number
+}): Promise<StreamResumableUploadResult> {
   const chunkSize = input.chunkSize ?? YOUTUBE_CHUNK_SIZE
   if (chunkSize % YOUTUBE_CHUNK_MULTIPLE !== 0) {
     throw new Error('YouTube chunk size must be a multiple of 256 KiB.')
   }
+  const d = resolveDeps(input.deps)
   const safeUri = assertYouTubeUploadSessionUri(input.sessionUri)
   const safeVideoUrl = input.fetchRange ? input.videoUrl : assertYouTubeSourceVideoUrl(input.videoUrl)
-  const deadline = Date.now() + input.budgetMs
-  let offset = input.startOffset
+  const deadline = d.now() + input.budgetMs
+  const reserveMs = input.reserveMs ?? YOUTUBE_CHUNK_RESERVE_MS
+  let offset = clampUploadOffset(input.startOffset, input.totalBytes)
+  let chunksSent = 0
+  let lastChunkMs = 0
   const fetchRange =
     input.fetchRange ??
-    (async (start, end) => {
-      const part = await fetch(safeVideoUrl, {
-        headers: { Range: `bytes=${start}-${end}` },
-        cache: 'no-store',
-        redirect: 'error',
-      })
-      if (part.status !== 206 && !(part.status === 200 && start === 0 && end === input.totalBytes - 1)) {
-        throw new Error('Could not read the stored video for YouTube upload.')
-      }
-      const bytes = new Uint8Array(await part.arrayBuffer())
-      if (bytes.byteLength !== end - start + 1) throw new Error('Stored video changed while uploading to YouTube.')
-      return bytes
-    })
+    ((start: number, end: number) => fetchSourceRange(safeVideoUrl, start, end, input.totalBytes, d))
 
   while (offset < input.totalBytes) {
-    if (Date.now() >= deadline) return { done: false, nextOffset: offset, bytesUploaded: offset }
+    const remaining = deadline - d.now()
+    const need = Math.max(reserveMs, lastChunkMs > 0 ? Math.ceil(lastChunkMs * 1.25) : reserveMs)
+    if (remaining < need) {
+      return { done: false, nextOffset: offset, bytesUploaded: offset, chunksSent }
+    }
     const end = Math.min(offset + chunkSize, input.totalBytes) - 1
-    const bytes = await fetchRange(offset, end)
-    const result = await uploadResumableChunk({
-      sessionUri: safeUri,
-      accessToken: input.accessToken,
-      bytes,
-      start: offset,
-      total: input.totalBytes,
-      contentType: input.contentType,
-    })
-    if (result.done) return { ...result, bytesUploaded: input.totalBytes }
-    offset = result.nextOffset
-    await input.onProgress?.(offset)
+    const chunkStarted = d.now()
+    let bytes: Uint8Array
+    try {
+      bytes = await fetchRange(offset, end)
+    } catch (e) {
+      if (isPerRequestRetryable(e) || isNetworkishYouTubeError(e)) {
+        const reconciled = await reconcileAfterChunkFailure(safeUri, input.totalBytes, input.accessToken, d, offset)
+        if (reconciled.done) return { ...reconciled, bytesUploaded: input.totalBytes, chunksSent }
+        const next = clampUploadOffset(reconciled.nextOffset, input.totalBytes)
+        // Only continue when Google confirmed more bytes; otherwise surface for cron resume.
+        if (next > offset) {
+          offset = next
+          await input.onProgress?.(offset)
+          continue
+        }
+      }
+      throw e
+    }
+
+    try {
+      const result = await uploadResumableChunk({
+        sessionUri: safeUri,
+        accessToken: input.accessToken,
+        bytes,
+        start: offset,
+        total: input.totalBytes,
+        contentType: input.contentType,
+        deps: input.deps,
+      })
+      lastChunkMs = d.now() - chunkStarted
+      chunksSent++
+      if (result.done) return { ...result, bytesUploaded: input.totalBytes, chunksSent }
+      const next = clampUploadOffset(result.nextOffset, input.totalBytes)
+      if (next <= offset) {
+        // Google reported no forward progress — avoid a tight loop; let cron reconcile.
+        throw new YouTubeApiError(
+          'upload_no_progress',
+          'YouTube did not accept additional bytes for this chunk.',
+          308,
+          true,
+        )
+      }
+      offset = next
+      await input.onProgress?.(offset)
+    } catch (e) {
+      if (e instanceof YouTubeApiError && e.code === 'session_expired') throw e
+      if (isPerRequestRetryable(e) || isNetworkishYouTubeError(e)) {
+        const reconciled = await reconcileAfterChunkFailure(safeUri, input.totalBytes, input.accessToken, d, offset)
+        if (reconciled.done) return { ...reconciled, bytesUploaded: input.totalBytes, chunksSent }
+        const next = clampUploadOffset(reconciled.nextOffset, input.totalBytes)
+        if (next > offset) {
+          offset = next
+          await input.onProgress?.(offset)
+          lastChunkMs = d.now() - chunkStarted
+          continue
+        }
+      }
+      throw e
+    }
   }
   // Should have returned done:true from the last chunk.
   throw new YouTubeApiError('upload_incomplete', 'YouTube upload ended without a video id.')
+}
+
+async function reconcileAfterChunkFailure(
+  sessionUri: string,
+  totalBytes: number,
+  accessToken: string,
+  deps: ReturnType<typeof resolveDeps>,
+  fallbackOffset: number,
+): Promise<UploadChunkResult> {
+  const status = await queryUploadOffset(sessionUri, totalBytes, accessToken, deps)
+  if (status.status === 'complete') {
+    return { done: true, videoId: status.videoId, privacyStatus: status.privacyStatus }
+  }
+  return { done: false, nextOffset: status.bytesUploaded || fallbackOffset }
 }
 
 export async function addVideoToPlaylist(accessToken: string, playlistId: string, videoId: string) {
@@ -691,26 +946,6 @@ export async function fetchYouTubeVideoStatistics(
     }
   }
   return out
-}
-
-/** HTTP statuses that should keep a resumable upload session for cron resume. */
-const YOUTUBE_TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504])
-
-/**
- * Network/fetch/timeout only — not every unknown Error (those are programming bugs → fail).
- * Matches TypeError('fetch failed'), AbortError, TimeoutError, ECONN*, and nested `cause`.
- */
-function isNetworkishYouTubeError(e: unknown): boolean {
-  if (!(e instanceof Error)) return false
-  if (e.name === 'AbortError' || e.name === 'TimeoutError') return true
-  if (e instanceof TypeError) return true
-  const code = (e as NodeJS.ErrnoException).code
-  if (typeof code === 'string' && (code.startsWith('ECONN') || code === 'ETIMEDOUT' || code === 'ENOTFOUND')) {
-    return true
-  }
-  const cause = (e as { cause?: unknown }).cause
-  if (cause && cause !== e) return isNetworkishYouTubeError(cause)
-  return false
 }
 
 /**

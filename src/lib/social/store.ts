@@ -10,7 +10,7 @@ import {
   youtubeFinalizeDbFailureResult,
   YOUTUBE_SESSION_CLEAR,
 } from './youtube-store'
-import type { YouTubeOptions } from './youtube'
+import { YOUTUBE_UPLOAD_BUDGET_MS, type YouTubeOptions } from './youtube'
 import { type ApiHost, createReelContainer, publishInstagramMedia, publishReelContainer, refreshLongLivedToken, waitForReelContainer } from './instagram'
 
 export const SOCIAL_BUCKET = 'gaveho-social'
@@ -95,14 +95,20 @@ export const REEL_INLINE_WAIT_MS = 40_000
  * Publishes a post that the caller has already moved to status 'publishing'
  * (claimed atomically), then records the outcome. Reels that are still processing at Meta
  * after `reelWaitMs` stay in 'publishing' with their container_id; the cron resumes them.
+ * YouTube uses `youtubeBudgetMs` (default YOUTUBE_UPLOAD_BUDGET_MS), not the reel wait.
  */
-export async function publishClaimedPost(post: ClaimedPost, opts: { reelWaitMs?: number } = {}): Promise<PublishResult> {
+export async function publishClaimedPost(
+  post: ClaimedPost,
+  opts: { reelWaitMs?: number; youtubeBudgetMs?: number } = {},
+): Promise<PublishResult> {
   const db = supabaseAdmin()
   let platform: string | null = post.platform ?? null
   try {
     platform = platform ?? (await accountPlatform(post.account_id))
     if (platform === 'tiktok') return await publishTikTokClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
-    if (platform === 'youtube') return await publishYouTubeClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
+    if (platform === 'youtube') {
+      return await publishYouTubeClaimed(post, opts.youtubeBudgetMs ?? YOUTUBE_UPLOAD_BUDGET_MS)
+    }
     const account = await loadAccountWithToken(post.account_id)
     const api = { token: account.token, host: (account.api_host as ApiHost) ?? 'instagram' }
     let result: { mediaId: string; permalink: string | null }
