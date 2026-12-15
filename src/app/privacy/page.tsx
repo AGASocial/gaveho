@@ -13,23 +13,59 @@ export default function PrivacyPage() {
     <LegalPage
       command="cat legal/privacy.md"
       title="Privacy Policy"
-      intro="gaveho.com is the personal website of Gabriel Vega (AGA Social). It includes a blog, a public chat assistant on the blog, and GAVEHO Social, a private admin tool used to publish the operator's own videos and images to the operator's own Instagram and TikTok accounts. This policy describes what personal data is processed and why."
+      intro="gaveho.com is the personal website of Gabriel Vega (AGA Social). It includes a blog, a public chat assistant on the blog, and GAVEHO Social, a private admin tool used to publish the operator's own videos and images to the operator's own Instagram, TikTok and YouTube accounts. This policy describes what personal data is processed and why."
     >
       <Section title="Who we are">
         <p>gaveho.com and GAVEHO Social are operated by Gabriel Vega, who is responsible for the processing described here. Contact: <ContactEmail />.</p>
       </Section>
 
-      <Section title="Data received from TikTok and Instagram">
+      <Section title="Data received from TikTok, Instagram and YouTube">
         <p>When an account is connected to GAVEHO Social through TikTok Login Kit or the Instagram API, we receive and store:</p>
         <ul className={ul}>
           <li>Basic profile information: account ID, username and display name.</li>
           <li>Access and refresh tokens, with their expiry and granted scopes. Tokens are encrypted at rest.</li>
         </ul>
+        <p>When the operator connects a YouTube channel through Google OAuth, we receive the channel id and title and OAuth tokens (details in the Google / YouTube section).</p>
         <p>We do not receive or store passwords, direct messages or follower data.</p>
       </Section>
 
       <Section title="How this data is used">
         <p>Account data is used only to publish content that the account owner has chosen to publish, to check publishing status, and to keep the connection working (token refresh). It is not used for advertising or profiling, and it is not sold.</p>
+      </Section>
+
+      <Section title="Google / YouTube API Services">
+        <p>GAVEHO Social uses YouTube API Services.</p>
+        <p>
+          Google user data accessed via OAuth scopes{' '}
+          <code className="font-mono text-sm">https://www.googleapis.com/auth/youtube.upload</code> and{' '}
+          <code className="font-mono text-sm">https://www.googleapis.com/auth/youtube.readonly</code>: the channel id and title (and channel thumbnail), OAuth access and refresh tokens (stored encrypted server-side), the ids of videos uploaded through GAVEHO Social and basic statistics (views, likes, comments).
+        </p>
+        <p>This data is used only to upload the operator&apos;s own videos to the operator&apos;s own YouTube channel and to show publishing status and basic stats.</p>
+        <p>It is not sold, and it is not shared with anyone except Google, as needed to perform the uploads and read stats.</p>
+        <p>It is not used for advertising and not used to train AI models.</p>
+        <p>
+          GAVEHO Social&apos;s use and transfer of information received from Google APIs adheres to the{' '}
+          <a href="https://developers.google.com/terms/api-services-user-data-policy" className="text-emerald-600 dark:text-emerald-400 underline">
+            Google API Services User Data Policy
+          </a>
+          , including the Limited Use requirements.
+        </p>
+        <p>
+          Use of Google data is also described in the{' '}
+          <a href="http://www.google.com/policies/privacy" className="text-emerald-600 dark:text-emerald-400 underline">
+            Google Privacy Policy
+          </a>
+          .
+        </p>
+        <p>
+          Revoking access: the operator can revoke access in Google Account security settings at{' '}
+          <a href="https://security.google.com/settings/security/permissions" className="text-emerald-600 dark:text-emerald-400 underline">
+            https://security.google.com/settings/security/permissions
+          </a>
+          , or disconnect the YouTube account in GAVEHO Social, which deletes the stored tokens and attempts to revoke them at Google.
+        </p>
+        <p>Data deletion on request via <ContactEmail />.</p>
+        <p>Retention: tokens and channel data are kept while the channel is connected and deleted when the account is deleted or on a deletion request; records of uploaded videos (ids, status, stats) are kept with the post records until the posts or account are deleted.</p>
       </Section>
 
       <Section title="Uploaded content">
@@ -56,17 +92,17 @@ export default function PrivacyPage() {
           <li><strong>Supabase</strong>: database, authentication for the admin, and file storage.</li>
           <li><strong>Vercel AI Gateway</strong>, routing to <strong>Anthropic</strong> and <strong>OpenAI</strong>: generates captions from admin-uploaded images and caption context (account label, username, caption voice and notes), and processes blog chat messages.</li>
           <li><strong>Upstash</strong>: rate limiting for the blog chat, using visitors&apos; IP addresses.</li>
-          <li><strong>TikTok</strong> and <strong>Meta (Instagram)</strong>: receive the content you choose to publish, together with the account&apos;s access token.</li>
+          <li><strong>TikTok</strong>, <strong>Meta (Instagram)</strong> and <strong>Google (YouTube API Services)</strong>: receive the content you choose to publish, together with the account&apos;s access token.</li>
         </ul>
         <p>We do not sell personal data or share it with anyone else, except where required by law.</p>
       </Section>
 
       <Section title="Retention, deletion and disconnecting">
         <ul className={ul}>
-          <li><strong>Deleting</strong> an account in GAVEHO Social removes its stored tokens and its posts from the database. For TikTok accounts it also attempts to revoke the access token with TikTok, refreshing it first if it has expired. It then deletes the account&apos;s agent upload files that no remaining post references. Files still used by other accounts&apos; posts are kept until those posts are deleted. These steps are best-effort and never block the deletion.</li>
+          <li><strong>Deleting</strong> an account in GAVEHO Social removes its stored tokens and its posts from the database. For TikTok accounts it also attempts to revoke the access token with TikTok, refreshing it first if it has expired. For YouTube accounts it also attempts to revoke the tokens at Google. It then deletes the account&apos;s agent upload files that no remaining post references. Files still used by other accounts&apos; posts are kept until those posts are deleted. These steps are best-effort and never block the deletion.</li>
           <li>Images, covers and videos stored under <code className="font-mono text-sm">posts/</code> and <code className="font-mono text-sm">reels/</code> are not deleted when an account is deleted (see Uploaded content).</li>
           <li><strong>Deactivating</strong> an account stops publishing but keeps its tokens and posts until it is deleted.</li>
-          <li>Content that has already been published on TikTok or Instagram stays there. Remove it on those platforms.</li>
+          <li>Content that has already been published on TikTok, Instagram or YouTube stays there. Remove it on those platforms.</li>
         </ul>
       </Section>
 
@@ -75,7 +111,14 @@ export default function PrivacyPage() {
         <ol className="list-decimal pl-6 space-y-1">
           <li><strong>TikTok:</strong> open TikTok, go to Settings and privacy → Security and permissions → Apps and services, and remove GAVEHO Social.</li>
           <li><strong>Instagram:</strong> open Instagram, go to Settings → Apps and websites (or Accounts Center), and remove GAVEHO Social.</li>
-          <li><strong>And/or by email:</strong> send a deletion request to <ContactEmail /> with the subject &quot;Data deletion&quot; and your TikTok or Instagram username.</li>
+          <li>
+            <strong>YouTube:</strong> open{' '}
+            <a href="https://security.google.com/settings/security/permissions" className="text-emerald-600 dark:text-emerald-400 underline">
+              https://security.google.com/settings/security/permissions
+            </a>{' '}
+            and remove GAVEHO Social / access for the YouTube connection.
+          </li>
+          <li><strong>And/or by email:</strong> send a deletion request to <ContactEmail /> with the subject &quot;Data deletion&quot; and your TikTok, Instagram or YouTube username.</li>
         </ol>
         <p>Revoking access stops the tokens from working. On an email request, we will make reasonable efforts to delete the related data within 30 days and confirm by email.</p>
       </Section>
@@ -85,6 +128,7 @@ export default function PrivacyPage() {
         <ul className={ul}>
           <li>Supabase Auth session cookies, for signing in to the admin.</li>
           <li><code className="font-mono text-sm">gaveho_tiktok_oauth_state</code>, a short-lived cookie that protects the TikTok connection flow.</li>
+          <li><code className="font-mono text-sm">gaveho_youtube_oauth_state</code>, a short-lived cookie that protects the YouTube connection flow.</li>
           <li>A <code className="font-mono text-sm">theme</code> value in your browser&apos;s localStorage that remembers light or dark mode.</li>
         </ul>
       </Section>
