@@ -15,6 +15,7 @@
  * - After each run: purge snapshots older than INSIGHTS_RETENTION_DAYS (keep latest per post);
  *   purge failures are logged and non-fatal
  * - TikTok accounts: no API calls; insert skipped snapshots (token lacks video.list)
+ * - YouTube accounts: videos.list?part=statistics (batch ≤50); non-fatal on failure
  * - After Instagram insights (same run / "Actualizar ahora"): backfill missing reel
  *   thumbnail_url from Graph thumbnail_url → Storage thumbnails/<post_id>.jpg (bounded,
  *   time-budget aware; failures are non-fatal and do not fail the sync)
@@ -151,7 +152,7 @@ export type SyncAccount = {
   platform: string
   username: string | null
   label: string
-  api_host: ApiHost | 'tiktok'
+  api_host: ApiHost | 'tiktok' | 'youtube'
   access_token_encrypted: string
   is_active: boolean
 }
@@ -877,6 +878,79 @@ async function syncTikTokAccount(
   }
 }
 
+async function syncYouTubeAccount(
+  account: SyncAccount,
+  deps: InsightsSyncDeps,
+  opts: { lookbackDays: number; maxPosts: number; now: Date },
+): Promise<{ summary: AccountSyncSummary; rows: InsightsSnapshotInsert[] }> {
+  const username = accountDisplayName(account)
+  const posts = await deps.listPublishedPosts(account.id)
+  const presence = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
+  const selected = selectPostsForSync(
+    posts.filter((p) => Boolean(p.published_media_id)),
+    presence.captured,
+    opts.now,
+    opts.lookbackDays,
+    opts.maxPosts,
+  )
+  if (!selected.length) {
+    return { summary: { username, ok: 0, errors: 0, skipped: 0 }, rows: [] }
+  }
+
+  // Lazy import so Instagram-only runs don't load YouTube crypto/token paths unnecessarily.
+  const { fetchYouTubeInsightsForPosts } = await import('./youtube-store')
+  let insights: Awaited<ReturnType<typeof fetchYouTubeInsightsForPosts>>
+  try {
+    insights = await fetchYouTubeInsightsForPosts(account.id, selected)
+  } catch (err) {
+    console.error(
+      '[insights-sync] YouTube stats failed:',
+      account.id,
+      err instanceof Error ? err.message : err,
+    )
+    const rows = selected.map((p) => ({
+      post_id: p.id,
+      account_id: account.id,
+      status: 'error' as const,
+      error_code: 'meta_error' as const,
+      error_message: err instanceof Error ? err.message.slice(0, 300) : 'YouTube insights failed',
+      views: null,
+      reach: null,
+      likes: null,
+      comments: null,
+      saved: null,
+      shares: null,
+      total_interactions: null,
+      avg_watch_time_ms: null,
+      video_view_total_time_ms: null,
+      raw: null,
+    }))
+    return { summary: { username, ok: 0, errors: rows.length, skipped: 0, error_code: 'meta_error' }, rows }
+  }
+
+  const rows: InsightsSnapshotInsert[] = insights.map((row) => ({
+    post_id: row.postId,
+    account_id: account.id,
+    status: row.ok ? ('ok' as const) : ('error' as const),
+    error_code: row.ok ? null : ('media_not_found' as const),
+    error_message: row.ok ? null : 'YouTube video statistics not found.',
+    views: row.views,
+    reach: null,
+    likes: row.likes,
+    comments: row.comments,
+    saved: null,
+    shares: null,
+    total_interactions:
+      row.likes != null || row.comments != null ? (row.likes ?? 0) + (row.comments ?? 0) : null,
+    avg_watch_time_ms: null,
+    video_view_total_time_ms: null,
+    raw: null,
+  }))
+  const ok = rows.filter((r) => r.status === 'ok').length
+  const errors = rows.length - ok
+  return { summary: { username, ok, errors, skipped: 0 }, rows }
+}
+
 /** Orchestrator: per-account isolation; continues after one account fails.
  * Snapshots are inserted after each account so a mid-run timeout keeps completed work.
  * Stops starting new Meta work after the time budget or when lease renew fails.
@@ -907,6 +981,12 @@ export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<Sy
     try {
       if (account.platform === 'tiktok' || account.api_host === 'tiktok') {
         const result = await syncTikTokAccount(account, deps, { lookbackDays, maxPosts, now })
+        summaries.push(result.summary)
+        if (result.rows.length) {
+          inserted += await deps.insertSnapshots(result.rows)
+        }
+      } else if (account.platform === 'youtube' || account.api_host === 'youtube') {
+        const result = await syncYouTubeAccount(account, deps, { lookbackDays, maxPosts, now })
         summaries.push(result.summary)
         if (result.rows.length) {
           inserted += await deps.insertSnapshots(result.rows)
@@ -1123,7 +1203,7 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
       return typeof data === 'number' ? data : 0
     },
     async fetchInsights(account, token, post) {
-      if (account.api_host === 'tiktok') {
+      if (account.api_host === 'tiktok' || account.api_host === 'youtube') {
         throw new MetaApiError(10, 'unsupported')
       }
       return fetchInstagramMediaInsights(
@@ -1133,7 +1213,7 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
       )
     },
     async fetchMediaThumbnailUrl(account, token, mediaId) {
-      if (account.api_host === 'tiktok') return null
+      if (account.api_host === 'tiktok' || account.api_host === 'youtube') return null
       return fetchInstagramMediaThumbnailUrl({ token, host: account.api_host }, mediaId)
     },
     async storePostThumbnail(postId, sourceUrl) {

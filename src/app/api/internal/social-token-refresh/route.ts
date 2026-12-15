@@ -32,8 +32,18 @@ export async function GET(request: Request) {
     // are refreshed on demand when publishing.
     .or(`refresh_token_expires_at.is.null,refresh_token_expires_at.lt.${new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()}`)
   if (tiktokError) console.error('[social-token-refresh] could not load TikTok accounts')
+  // YouTube: refresh tokens last until revoked; refresh access tokens that expire within 1 day so long gaps don't lose them.
+  const { data: youtube, error: youtubeError } = await supabaseAdmin()
+    .from('gaveho_social_accounts')
+    .select('id')
+    .eq('platform', 'youtube')
+    .eq('is_active', true)
+    .eq('needs_reconnect', false)
+    .not('refresh_token_encrypted', 'is', null)
+    .or(`token_expires_at.is.null,token_expires_at.lt.${new Date(Date.now() + 24 * 3600 * 1000).toISOString()}`)
+  if (youtubeError) console.error('[social-token-refresh] could not load YouTube accounts')
   const results = []
-  for (const { id } of [...(data ?? []), ...(tiktok ?? [])]) {
+  for (const { id } of [...(data ?? []), ...(tiktok ?? []), ...(youtube ?? [])]) {
     try {
       results.push({ id, ...(await refreshAccountToken(id)), ok: true })
     } catch (err) {

@@ -2,18 +2,27 @@ import { supabaseAdmin } from '@/lib/supabase'
 import { decryptToken, encryptToken } from './crypto'
 import { publishTikTokPost, refreshTikTokAccount } from './tiktok-store'
 import type { TikTokOptions } from './tiktok'
+import { publishYouTubePost, refreshYouTubeAccount } from './youtube-store'
+import type { YouTubeOptions } from './youtube'
 import { type ApiHost, createReelContainer, publishInstagramMedia, publishReelContainer, refreshLongLivedToken, waitForReelContainer } from './instagram'
 
 export const SOCIAL_BUCKET = 'gaveho-social'
 export const ACCOUNT_PUBLIC_COLUMNS =
-  'id,platform,api_host,label,ig_user_id,username,caption_voice,token_expires_at,token_refreshed_at,is_active,created_at,updated_at'
+  'id,platform,api_host,label,ig_user_id,username,caption_voice,token_expires_at,token_refreshed_at,is_active,needs_reconnect,created_at,updated_at'
 
 export function socialMediaPrefix() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.replace(/\/$/, '')
   return url ? `${url}/storage/v1/object/public/${SOCIAL_BUCKET}/` : ''
 }
 
-type AccountRow = { id: string; platform: string; api_host: ApiHost | 'tiktok'; ig_user_id: string | null; access_token_encrypted: string; is_active: boolean }
+type AccountRow = {
+  id: string
+  platform: string
+  api_host: ApiHost | 'tiktok' | 'youtube'
+  ig_user_id: string | null
+  access_token_encrypted: string
+  is_active: boolean
+}
 
 async function loadAccountWithToken(accountId: string) {
   const { data, error } = await supabaseAdmin()
@@ -40,6 +49,9 @@ export type ClaimedPost = {
   container_created_at?: string | null
   platform?: string | null
   tiktok_options?: TikTokOptions | null
+  youtube_options?: YouTubeOptions | null
+  youtube_upload_session_uri?: string | null
+  youtube_bytes_uploaded?: number | null
 }
 
 export type PublishResult =
@@ -61,6 +73,7 @@ export async function publishClaimedPost(post: ClaimedPost, opts: { reelWaitMs?:
   try {
     const platform = post.platform ?? (await accountPlatform(post.account_id))
     if (platform === 'tiktok') return await publishTikTokClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
+    if (platform === 'youtube') return await publishYouTubeClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
     const account = await loadAccountWithToken(post.account_id)
     const api = { token: account.token, host: (account.api_host as ApiHost) ?? 'instagram' }
     let result: { mediaId: string; permalink: string | null }
@@ -150,9 +163,54 @@ async function publishTikTokClaimed(post: ClaimedPost, waitMs: number): Promise<
   return { id: post.id, status: 'published', permalink: outcome.permalink, mediaId: outcome.mediaId, delivery: outcome.delivery }
 }
 
+async function publishYouTubeClaimed(post: ClaimedPost, waitMs: number): Promise<PublishResult> {
+  const db = supabaseAdmin()
+  if (post.media_type !== 'reel') throw new Error('YouTube posts must be videos.')
+  const outcome = await publishYouTubePost(post, waitMs)
+  if (outcome.state === 'in_progress') {
+    await db
+      .from('gaveho_social_posts')
+      .update({
+        last_attempt_at: new Date().toISOString(),
+        youtube_bytes_uploaded: outcome.bytesUploaded,
+        youtube_upload_session_uri: outcome.sessionUri,
+      })
+      .eq('id', post.id)
+      .eq('status', 'publishing')
+    return {
+      id: post.id,
+      status: 'publishing',
+      containerId: post.container_id ?? 'youtube:uploading',
+      message: 'YouTube upload in progress; the publisher cron will continue it (runs every 15 minutes).',
+    }
+  }
+  const { error } = await db
+    .from('gaveho_social_posts')
+    .update({
+      status: 'published',
+      published_media_id: outcome.mediaId,
+      published_permalink: outcome.permalink,
+      published_at: new Date().toISOString(),
+      error: null,
+      youtube_options: outcome.youtube_options,
+      youtube_upload_session_uri: null,
+      youtube_bytes_uploaded: null,
+      container_id: outcome.mediaId,
+    })
+    .eq('id', post.id)
+    .eq('status', 'publishing')
+  if (error) throw error
+  return { id: post.id, status: 'published', permalink: outcome.permalink, mediaId: outcome.mediaId }
+}
+
 export async function refreshAccountToken(accountId: string) {
-  if ((await accountPlatform(accountId)) === 'tiktok') {
+  const platform = await accountPlatform(accountId)
+  if (platform === 'tiktok') {
     const { expiresAt } = await refreshTikTokAccount(accountId, true)
+    return { expiresAt }
+  }
+  if (platform === 'youtube') {
+    const { expiresAt } = await refreshYouTubeAccount(accountId, true)
     return { expiresAt }
   }
   const db = supabaseAdmin()

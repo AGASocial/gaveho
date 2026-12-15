@@ -25,6 +25,7 @@ function baseInput(overrides: Partial<CreatePostInput> = {}): CreatePostInput {
     thumbOffset: null,
     shareToFeed: true,
     tiktok: null,
+    youtube: null,
     alsoAccountIds: [ALSO],
     metadata: META,
     ...overrides,

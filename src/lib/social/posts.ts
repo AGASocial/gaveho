@@ -8,6 +8,7 @@ import {
 } from './post-metadata'
 import { type ClaimedPost, publishClaimedPost } from './store'
 import { defaultTikTokMode } from './tiktok'
+import { resolveYouTubeTitle, type YouTubeOptions } from './youtube'
 import type { CreatePostInput } from './validation'
 
 export const POST_LIST_COLUMNS =
@@ -37,10 +38,25 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
   const { data: account } = await db.from('gaveho_social_accounts').select('id,platform,is_active').eq('id', input.accountId).maybeSingle()
   if (!account?.is_active) throw new PostError(422, 'Account not found or disabled.')
   const tiktok = account.platform === 'tiktok'
-  if (tiktok && input.mediaType !== 'reel') throw new PostError(422, 'TikTok accounts only take videos (type reel).')
+  const youtube = account.platform === 'youtube'
+  if ((tiktok || youtube) && input.mediaType !== 'reel') {
+    throw new PostError(422, `${tiktok ? 'TikTok' : 'YouTube'} accounts only take videos (type reel).`)
+  }
   const queued = input.mode === 'now' && opts.enqueue
   const status = input.mode === 'draft' ? 'draft' : input.mode === 'schedule' || queued ? 'scheduled' : 'publishing'
   const hasMetadata = input.metadata != null && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+
+  let youtubeOptions: YouTubeOptions | null = null
+  if (youtube) {
+    youtubeOptions = { ...(input.youtube ?? {}) }
+    try {
+      youtubeOptions.title = resolveYouTubeTitle(youtubeOptions, input.caption)
+    } catch {
+      throw new PostError(422, 'youtube.title is required (or provide a caption whose first line is a valid title).')
+    }
+    if (!youtubeOptions.privacyStatus) youtubeOptions.privacyStatus = 'private'
+    if (youtubeOptions.madeForKids == null) youtubeOptions.madeForKids = false
+  }
 
   const row: Record<string, unknown> = {
     account_id: account.id,
@@ -51,9 +67,9 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
     cover_url: input.coverUrl,
     thumb_offset: input.thumbOffset,
     share_to_feed: input.shareToFeed,
-    // Only TikTok rows touch tiktok_options, so Instagram keeps working before the TikTok migration is applied.
-    // The delivery mode is resolved now (default: draft / inbox) so a scheduled post keeps it even if the default changes.
+    // Only TikTok/YouTube rows touch their options columns, so Instagram keeps working before those migrations are applied.
     ...(tiktok ? { tiktok_options: { ...(input.tiktok ?? {}), mode: input.tiktok?.mode ?? defaultTikTokMode() } } : {}),
+    ...(youtube && youtubeOptions ? { youtube_options: youtubeOptions } : {}),
     status,
     scheduled_at: queued ? new Date().toISOString() : input.scheduledAt,
     created_by: createdBy,
@@ -62,12 +78,12 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
   }
   if (hasMetadata) row.metadata = input.metadata
 
-  const selectCols = (withMeta: boolean) =>
-    tiktok
-      ? `${withMeta ? BASE_POST_COLUMNS_WITH_METADATA : BASE_POST_COLUMNS},tiktok_options`
-      : withMeta
-        ? BASE_POST_COLUMNS_WITH_METADATA
-        : BASE_POST_COLUMNS
+  const selectCols = (withMeta: boolean) => {
+    const base = withMeta ? BASE_POST_COLUMNS_WITH_METADATA : BASE_POST_COLUMNS
+    if (tiktok) return `${base},tiktok_options`
+    if (youtube) return `${base},youtube_options`
+    return base
+  }
 
   let { data: post, error } = await db
     .from('gaveho_social_posts')
@@ -145,12 +161,17 @@ export async function createSocialPosts(
   for (const id of ids) {
     const a = data?.find((x) => x.id === id)
     if (!a?.is_active) throw new PostError(422, 'Account not found or disabled.')
-    if (a.platform === 'tiktok' && input.mediaType !== 'reel') throw new PostError(422, 'TikTok accounts only take videos (type reel).')
+    if ((a.platform === 'tiktok' || a.platform === 'youtube') && input.mediaType !== 'reel') {
+      throw new PostError(422, `${a.platform === 'tiktok' ? 'TikTok' : 'YouTube'} accounts only take videos (type reel).`)
+    }
   }
   const outcomes: AccountOutcome[] = []
   for (const [i, id] of ids.entries()) {
     const platform = data?.find((x) => x.id === id)?.platform
-    const enqueue = i > 0 || (opts.enqueueTikTok === true && platform === 'tiktok')
+    // Extra accounts + TikTok/YouTube primary when enqueueTikTok: queue for the cron (Vercel time budget).
+    const enqueue =
+      i > 0 ||
+      (opts.enqueueTikTok === true && (platform === 'tiktok' || platform === 'youtube'))
     try {
       // Spread copies metadata onto every also_accounts row (independent DB inserts).
       const { post, result } = await createOne({ ...input, accountId: id, alsoAccountIds: [] }, createdBy, {
@@ -186,11 +207,14 @@ export async function listSocialPosts(filter: { status?: string; accountId?: str
     if (filter.accountIds) q = q.in('account_id', filter.accountIds)
     return q
   }
-  // Prefer metadata + tiktok_options; fall back when additive columns are missing.
-  let { data, error } = await run(`${POST_LIST_COLUMNS_WITH_METADATA},tiktok_options`)
+  // Prefer metadata + platform option columns; fall back when additive columns are missing.
+  let { data, error } = await run(`${POST_LIST_COLUMNS_WITH_METADATA},tiktok_options,youtube_options`)
   if (error && isUndefinedColumnError(error)) {
     const msg = (error.message ?? '').toLowerCase()
-    if (msg.includes('metadata')) {
+    if (msg.includes('youtube_options')) {
+      ;({ data, error } = await run(`${POST_LIST_COLUMNS_WITH_METADATA},tiktok_options`))
+    }
+    if (error && isUndefinedColumnError(error) && (error.message ?? '').toLowerCase().includes('metadata')) {
       ;({ data, error } = await run(`${POST_LIST_COLUMNS},tiktok_options`))
     }
   }

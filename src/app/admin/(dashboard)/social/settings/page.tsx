@@ -12,6 +12,7 @@ export default function AdminSocialSettingsPage() {
       <SocialAccounts
         encryptionConfigured={Boolean(process.env.SOCIAL_TOKEN_ENCRYPTION_KEY)}
         tiktokConfigured={Boolean(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET)}
+        youtubeConfigured={Boolean(process.env.GOOGLE_YOUTUBE_CLIENT_ID && process.env.GOOGLE_YOUTUBE_CLIENT_SECRET)}
       />
       <AgentKeys />
     </main>

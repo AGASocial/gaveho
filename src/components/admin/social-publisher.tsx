@@ -157,9 +157,11 @@ export function SocialPublisher() {
 
   const platformOf = (id: string) => accounts.find((a) => a.id === id)?.platform
   const primaryTikTok = platformOf(accountId) === 'tiktok'
-  const isReel = postType === 'reel' || primaryTikTok
+  const primaryYouTube = platformOf(accountId) === 'youtube'
+  const isReel = postType === 'reel' || primaryTikTok || primaryYouTube
   const targets = [accountId, ...alsoIds.filter((id) => id !== accountId)]
   const hasTikTok = targets.some((id) => platformOf(id) === 'tiktok')
+  const hasYouTube = targets.some((id) => platformOf(id) === 'youtube')
   const tiktokTarget = targets.find((id) => platformOf(id) === 'tiktok')
 
   // Load the TikTok creator's allowed privacy levels when a TikTok account is targeted.
@@ -265,7 +267,7 @@ export function SocialPublisher() {
           <Link href="/admin/social/settings" className="text-green-500 underline hover:no-underline">
             Ir a Configuración
           </Link>{' '}
-          para agregar Instagram o TikTok.
+          para agregar Instagram, TikTok o YouTube.
         </p>
       ) : null}
 
@@ -298,10 +300,10 @@ export function SocialPublisher() {
                 type="button"
                 size="sm"
                 variant={(t === 'reel') === isReel ? 'default' : 'outline'}
-                disabled={t === 'image' && primaryTikTok}
+                disabled={t === 'image' && (primaryTikTok || primaryYouTube)}
                 onClick={() => setPostType(t)}
               >
-                {t === 'image' ? 'Image / carousel' : primaryTikTok ? 'Video' : 'Reel'}
+                {t === 'image' ? 'Image / carousel' : primaryTikTok || primaryYouTube ? 'Video' : 'Reel'}
               </Button>
             ))}
           </div>
@@ -376,6 +378,15 @@ export function SocialPublisher() {
                         </label>
                       ))}
                   </div>
+                </div>
+              ) : null}
+              {hasYouTube ? (
+                <div className="space-y-2 border border-border rounded p-3">
+                  <p className="text-sm font-semibold">YouTube</p>
+                  <p className="text-xs text-muted-foreground">
+                    Las subidas van como privadas hasta que Google audite el proyecto de la API. Título = primera línea del caption (o
+                    campo youtube.title vía agent API).
+                  </p>
                 </div>
               ) : null}
               {hasTikTok ? (
@@ -523,8 +534,9 @@ export function SocialPublisher() {
                 <div className="flex-1 min-w-0 text-sm space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge className={statusColor[p.status]}>{p.status}</Badge>
+                    {p.platform ? <Badge variant="outline">{p.platform}</Badge> : null}
                     {p.platform === 'tiktok' && p.tiktok_options?.delivery === 'inbox' ? <Badge className="bg-pink-600">En la bandeja de TikTok</Badge> : null}
-                    {p.media_type === 'reel' ? <Badge className="bg-purple-600">reel</Badge> : null}
+                    {p.media_type === 'reel' ? <Badge className="bg-purple-600">{p.platform === 'youtube' ? 'video' : 'reel'}</Badge> : null}
                     <span className="text-muted-foreground">{p.account?.label}</span>
                     {p.media_urls.length > 1 ? <span className="text-muted-foreground">{p.media_urls.length} images</span> : null}
                     {p.scheduled_at && p.status === 'scheduled' ? (
