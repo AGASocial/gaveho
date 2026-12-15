@@ -10,7 +10,8 @@ import {
   youtubeFinalizeDbFailureResult,
   YOUTUBE_SESSION_CLEAR,
 } from './youtube-store'
-import type { YouTubeOptions } from './youtube'
+import { deferredClaimResetPatch } from './publisher-run'
+import { YOUTUBE_UPLOAD_BUDGET_MS, YouTubeApiError, type YouTubeOptions } from './youtube'
 import { type ApiHost, createReelContainer, publishInstagramMedia, publishReelContainer, refreshLongLivedToken, waitForReelContainer } from './instagram'
 
 export const SOCIAL_BUCKET = 'gaveho-social'
@@ -95,14 +96,20 @@ export const REEL_INLINE_WAIT_MS = 40_000
  * Publishes a post that the caller has already moved to status 'publishing'
  * (claimed atomically), then records the outcome. Reels that are still processing at Meta
  * after `reelWaitMs` stay in 'publishing' with their container_id; the cron resumes them.
+ * YouTube uses `youtubeBudgetMs` (default YOUTUBE_UPLOAD_BUDGET_MS), not the reel wait.
  */
-export async function publishClaimedPost(post: ClaimedPost, opts: { reelWaitMs?: number } = {}): Promise<PublishResult> {
+export async function publishClaimedPost(
+  post: ClaimedPost,
+  opts: { reelWaitMs?: number; youtubeBudgetMs?: number } = {},
+): Promise<PublishResult> {
   const db = supabaseAdmin()
   let platform: string | null = post.platform ?? null
   try {
     platform = platform ?? (await accountPlatform(post.account_id))
     if (platform === 'tiktok') return await publishTikTokClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
-    if (platform === 'youtube') return await publishYouTubeClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
+    if (platform === 'youtube') {
+      return await publishYouTubeClaimed(post, opts.youtubeBudgetMs ?? YOUTUBE_UPLOAD_BUDGET_MS)
+    }
     const account = await loadAccountWithToken(post.account_id)
     const api = { token: account.token, host: (account.api_host as ApiHost) ?? 'instagram' }
     let result: { mediaId: string; permalink: string | null }
@@ -203,7 +210,34 @@ async function publishTikTokClaimed(post: ClaimedPost, waitMs: number): Promise<
 async function publishYouTubeClaimed(post: ClaimedPost, waitMs: number): Promise<PublishResult> {
   const db = supabaseAdmin()
   if (post.media_type !== 'reel') throw new Error('YouTube posts must be videos.')
-  const outcome = await publishYouTubePost(post, waitMs)
+  let outcome: Awaited<ReturnType<typeof publishYouTubePost>>
+  try {
+    outcome = await publishYouTubePost(post, waitMs)
+  } catch (e) {
+    // Fresh claim with no session and not enough time to init: restore scheduled so stale recovery
+    // does not mark the row failed.
+    if (
+      e instanceof YouTubeApiError &&
+      e.code === 'insufficient_upload_budget' &&
+      !post.youtube_upload_session_uri &&
+      !post.container_id
+    ) {
+      await db
+        .from('gaveho_social_posts')
+        .update(deferredClaimResetPatch(post.publish_attempts))
+        .eq('id', post.id)
+        .eq('status', 'publishing')
+        .is('container_id', null)
+        .is('youtube_upload_session_uri', null)
+      return {
+        id: post.id,
+        status: 'publishing',
+        containerId: 'youtube:deferred',
+        message: 'YouTube upload deferred for lack of time budget; the publisher cron will retry.',
+      }
+    }
+    throw e
+  }
   if (outcome.state === 'in_progress') {
     await db
       .from('gaveho_social_posts')

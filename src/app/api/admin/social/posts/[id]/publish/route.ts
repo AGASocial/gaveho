@@ -2,9 +2,11 @@ import { NextResponse } from 'next/server'
 import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { type ClaimedPost, publishClaimedPost } from '@/lib/social/store'
+import { YOUTUBE_UPLOAD_BUDGET_MS } from '@/lib/social/youtube'
 import { YOUTUBE_FRESH_CLAIM_RESET } from '@/lib/social/youtube-store'
 
-export const maxDuration = 60
+// Align with agent + cron YouTube budgets (~200 s); was 60 and could start uploads under reserve.
+export const maxDuration = 300
 
 const STALE_PUBLISHING_MS = 15 * 60 * 1000
 
@@ -51,6 +53,8 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   const { data: post, error } = await claim.select('*').maybeSingle<ClaimedPost>()
   if (error) return NextResponse.json({ error: 'Could not claim post.' }, { status: 500, headers: noStoreHeaders })
   if (!post) return NextResponse.json({ error: 'Post is already publishing or published.' }, { status: 409, headers: noStoreHeaders })
-  const result = await publishClaimedPost(post)
+  const result = await publishClaimedPost(post, {
+    youtubeBudgetMs: YOUTUBE_UPLOAD_BUDGET_MS,
+  })
   return NextResponse.json(result, { status: result.status === 'published' ? 200 : result.status === 'publishing' ? 202 : 502, headers: noStoreHeaders })
 }

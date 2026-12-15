@@ -4,9 +4,13 @@ import {
   YOUTUBE_AUDIT_NOTE,
   YOUTUBE_CHUNK_MULTIPLE,
   YOUTUBE_CHUNK_SIZE,
+  YOUTUBE_CHUNK_RESERVE_MS,
   YOUTUBE_MAX_PUBLISH_ATTEMPTS,
   YOUTUBE_MAX_STALL_CLAIMS,
+  YOUTUBE_MIN_START_BUDGET_MS,
+  YOUTUBE_RETRY_DELAYS_MS,
   YOUTUBE_STATE_COOKIE,
+  YOUTUBE_UPLOAD_BUDGET_MS,
   YouTubeApiError,
   assertYouTubeSourceVideoUrl,
   assertYouTubeUploadSessionUri,
@@ -40,6 +44,7 @@ import {
   isYouTubeAccessTokenFresh,
   isYouTubeUploadCompletedFinalizeError,
   nextYouTubeStallCount,
+  nextYouTubeStallCountAfterInvocation,
   resolveYouTubeTransientResumeProgress,
   rethrowYouTubeRefreshFailure,
   selectGavehoAgentKeyForYouTubeGrant,
@@ -69,7 +74,13 @@ afterEach(() => {
   }
 })
 
-type Call = { url: string; method: string; headers: Record<string, string>; body: unknown }
+type Call = {
+  url: string
+  method: string
+  headers: Record<string, string>
+  body: unknown
+  redirect?: RequestRedirect
+}
 
 function mockFetch(handler: (call: Call) => Response | Promise<Response>) {
   const calls: Call[] = []
@@ -82,6 +93,7 @@ function mockFetch(handler: (call: Call) => Response | Promise<Response>) {
         Object.entries((init?.headers ?? {}) as Record<string, string>).map(([k, v]) => [k.toLowerCase(), v]),
       ),
       body: raw && raw.startsWith('{') ? JSON.parse(raw) : init?.body ?? null,
+      redirect: init?.redirect,
     }
     calls.push(call)
     return handler(call)
@@ -227,10 +239,11 @@ test('Alto1: queryUploadOffset returns parsed video on 200/201; fails clearly wi
 
 test('Alto1: queryUploadOffset incomplete 308 returns bytes; 404/410 → session_expired', async () => {
   const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=mid'
-  mockFetch(() => new Response(null, { status: 308, headers: { range: 'bytes=0-1023' } }))
+  const calls = mockFetch(() => new Response(null, { status: 308, headers: { range: 'bytes=0-1023' } }))
   const mid = await queryUploadOffset(session, 5000, 'tok')
   assert.equal(mid.status, 'incomplete')
   if (mid.status === 'incomplete') assert.equal(mid.bytesUploaded, 1024)
+  assert.equal(calls[0]?.redirect, 'manual')
 
   mockFetch(() => new Response(JSON.stringify({ error: { message: 'gone' } }), { status: 410 }))
   await assert.rejects(
@@ -405,14 +418,24 @@ test('Alto: transient resume increments stall; Math.max bytes; fails at stall ce
     }),
     { bytesUploaded: 1000, stallCount: 2 },
   )
-  // Third consecutive stall → stalled_upload Spanish error (do not return in_progress forever).
+  // Still under ceiling after a few no-progress claims.
+  assert.deepEqual(
+    resolveYouTubeTransientResumeProgress({
+      prevBytes: 1000,
+      localBytes: 1000,
+      persistedBytes: 1000,
+      stallCount: 2,
+    }),
+    { bytesUploaded: 1000, stallCount: 3 },
+  )
+  // Fifth consecutive no-progress claim → stalled_upload (do not return in_progress forever).
   assert.throws(
     () =>
       resolveYouTubeTransientResumeProgress({
         prevBytes: 1000,
         localBytes: 1000,
         persistedBytes: 1000,
-        stallCount: 2,
+        stallCount: 4,
       }),
     (e: unknown) =>
       e instanceof YouTubeApiError &&
@@ -512,7 +535,13 @@ test('Alto3: terminal failure clears YouTube session fields for a fresh retry', 
 
 test('Alto: attempt ceiling skipped for session resumes; fresh claim resets attempts', () => {
   assert.equal(YOUTUBE_MAX_PUBLISH_ATTEMPTS, 30)
-  assert.equal(YOUTUBE_MAX_STALL_CLAIMS, 3)
+  assert.equal(YOUTUBE_MAX_STALL_CLAIMS, 5)
+  assert.equal(YOUTUBE_UPLOAD_BUDGET_MS, 200_000)
+  assert.equal(YOUTUBE_CHUNK_RESERVE_MS, 40_000)
+  assert.equal(YOUTUBE_MIN_START_BUDGET_MS, 45_000)
+  assert.deepEqual([...YOUTUBE_RETRY_DELAYS_MS], [500, 1_500, 4_000])
+  // attempts = delays.length + 1 (four tries, three sleeps).
+  assert.equal(YOUTUBE_RETRY_DELAYS_MS.length + 1, 4)
   assert.doesNotThrow(() => assertYouTubeAttemptCeiling(30))
   assert.throws(
     () => assertYouTubeAttemptCeiling(31),
@@ -531,9 +560,37 @@ test('Alto: attempt ceiling skipped for session resumes; fresh claim resets atte
   assert.equal(nextYouTubeStallCount(100, 200, 2), 0)
   assert.equal(nextYouTubeStallCount(100, 100, 0), 1)
   assert.equal(nextYouTubeStallCount(100, 50, 1), 2)
-  assert.doesNotThrow(() => assertYouTubeStallCeiling(2))
+  // Budget-only zero-chunk invocation must not bump stall.
+  assert.equal(
+    nextYouTubeStallCountAfterInvocation({
+      prevBytes: 100,
+      bytesUploaded: 100,
+      stallCount: 2,
+      chunksSent: 0,
+    }),
+    2,
+  )
+  assert.equal(
+    nextYouTubeStallCountAfterInvocation({
+      prevBytes: 100,
+      bytesUploaded: 100,
+      stallCount: 2,
+      chunksSent: 1,
+    }),
+    3,
+  )
+  assert.equal(
+    nextYouTubeStallCountAfterInvocation({
+      prevBytes: 100,
+      bytesUploaded: 200,
+      stallCount: 2,
+      chunksSent: 1,
+    }),
+    0,
+  )
+  assert.doesNotThrow(() => assertYouTubeStallCeiling(4))
   assert.throws(
-    () => assertYouTubeStallCeiling(3),
+    () => assertYouTubeStallCeiling(5),
     (e: unknown) => e instanceof YouTubeApiError && e.code === 'stalled_upload' && /no avanzó/i.test(e.message),
   )
 })
