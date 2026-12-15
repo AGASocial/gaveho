@@ -28,7 +28,12 @@ alter table public.gaveho_social_posts
   add constraint gaveho_social_posts_platform_check check (platform in ('instagram', 'tiktok', 'youtube'));
 
 alter table public.gaveho_social_posts
-  add column if not exists youtube_options jsonb
+  add column if not exists youtube_options jsonb;
+
+-- Named check so it applies even when the column already existed without a check (ADD COLUMN IF NOT EXISTS skips inline checks).
+alter table public.gaveho_social_posts drop constraint if exists gaveho_social_posts_youtube_options_object_check;
+alter table public.gaveho_social_posts
+  add constraint gaveho_social_posts_youtube_options_object_check
   check (youtube_options is null or jsonb_typeof(youtube_options) = 'object');
 
 alter table public.gaveho_social_posts

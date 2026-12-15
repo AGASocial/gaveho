@@ -560,6 +560,20 @@ export async function uploadResumableChunk(input: {
 }
 
 /**
+ * Defense in depth for source video HEAD/Range fetches: public https + gaveho-social
+ * storage prefix (create path already enforces the prefix via parseCreatePost).
+ */
+export function assertYouTubeSourceVideoUrl(rawUrl: string): string {
+  const href = assertPublicHttpsUrl(rawUrl, 'YouTube video')
+  const base = process.env.NEXT_PUBLIC_SUPABASE_URL?.replace(/\/$/, '') ?? ''
+  const prefix = base ? `${base}/storage/v1/object/public/gaveho-social/` : ''
+  if (!prefix || !href.startsWith(prefix)) {
+    throw new SafeFetchError('YouTube video URLs must be public https URLs under the gaveho-social storage bucket.')
+  }
+  return href
+}
+
+/**
  * Stream a source video URL to YouTube in YOUTUBE_CHUNK_SIZE chunks without buffering the whole file.
  * Persists progress via onProgress. Stops when budgetMs elapses (caller resumes later).
  */
@@ -582,12 +596,13 @@ export async function streamResumableUpload(input: {
     throw new Error('YouTube chunk size must be a multiple of 256 KiB.')
   }
   const safeUri = assertYouTubeUploadSessionUri(input.sessionUri)
+  const safeVideoUrl = input.fetchRange ? input.videoUrl : assertYouTubeSourceVideoUrl(input.videoUrl)
   const deadline = Date.now() + input.budgetMs
   let offset = input.startOffset
   const fetchRange =
     input.fetchRange ??
     (async (start, end) => {
-      const part = await fetch(input.videoUrl, {
+      const part = await fetch(safeVideoUrl, {
         headers: { Range: `bytes=${start}-${end}` },
         cache: 'no-store',
         redirect: 'error',
@@ -678,10 +693,30 @@ export async function fetchYouTubeVideoStatistics(
   return out
 }
 
+/** HTTP statuses that should keep a resumable upload session for cron resume. */
+const YOUTUBE_TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504])
+
+/**
+ * Transient = cron should resume (keep session). Covers 408/429/5xx and plain fetch
+ * network/timeout errors. Never quotaExceeded or auth (invalid_grant / 401).
+ */
 export function isTransientYouTubeError(e: unknown) {
-  if (!(e instanceof YouTubeApiError)) return true
-  // quotaExceeded is intentionally not transient (retryable:false) — wait for the next day.
-  return e.status === 429 || e.status >= 500 || e.retryable
+  if (!(e instanceof YouTubeApiError)) return true // TypeError('fetch failed'), AbortError, etc.
+  if (e.code === 'quotaExceeded' || e.code === 'invalid_grant' || e.status === 401) return false
+  return YOUTUBE_TRANSIENT_STATUSES.has(e.status) || e.status >= 500 || e.retryable
+}
+
+/**
+ * Mid-upload catch decision: keep sessionUri so the publisher cron can resume.
+ * Call after auth/quota handling. Returns null when the error should fail the post.
+ */
+export function youtubeResumeOnTransientError(
+  e: unknown,
+  sessionUri: string | null | undefined,
+  bytesUploaded: number,
+): { state: 'in_progress'; bytesUploaded: number; sessionUri: string } | null {
+  if (!sessionUri || !isTransientYouTubeError(e)) return null
+  return { state: 'in_progress', bytesUploaded, sessionUri }
 }
 
 export function isYouTubeAuthError(e: unknown) {

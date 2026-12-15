@@ -5,6 +5,7 @@ import {
   addVideoToPlaylist,
   fetchYouTubeVideoStatistics,
   initResumableUpload,
+  assertYouTubeSourceVideoUrl,
   isLikelyYouTubeShort,
   isYouTubeAuthError,
   isYouTubeQuotaError,
@@ -13,6 +14,7 @@ import {
   resolveYouTubeDescription,
   resolveYouTubeTitle,
   streamResumableUpload,
+  youtubeResumeOnTransientError,
   YOUTUBE_AUDIT_NOTE,
   YOUTUBE_DEFAULT_CATEGORY,
   YOUTUBE_MAX_PUBLISH_ATTEMPTS,
@@ -332,7 +334,8 @@ export function assertYouTubeStallCeiling(stallCount: number) {
 }
 
 async function videoContentLength(videoUrl: string): Promise<{ size: number; contentType: string }> {
-  const head = await fetch(videoUrl, { method: 'HEAD', cache: 'no-store', redirect: 'error' })
+  const safeUrl = assertYouTubeSourceVideoUrl(videoUrl)
+  const head = await fetch(safeUrl, { method: 'HEAD', cache: 'no-store', redirect: 'error' })
   const size = Number(head.headers.get('content-length'))
   if (!head.ok || !Number.isFinite(size) || size <= 0) {
     throw new YouTubeApiError(
@@ -567,6 +570,9 @@ export async function publishYouTubePost(post: YouTubeClaimedPost, waitMs: numbe
         false,
       )
     }
+    // Transient mid-upload (429/5xx/network): keep session for cron resume; stall/attempt ceilings still bound it.
+    const resume = youtubeResumeOnTransientError(e, sessionUri, bytesUploaded)
+    if (resume) return resume
     throw e
   }
 }

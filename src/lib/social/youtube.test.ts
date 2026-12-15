@@ -8,6 +8,7 @@ import {
   YOUTUBE_MAX_STALL_CLAIMS,
   YOUTUBE_STATE_COOKIE,
   YouTubeApiError,
+  assertYouTubeSourceVideoUrl,
   assertYouTubeUploadSessionUri,
   buildYouTubeAuthorizeUrl,
   initResumableUpload,
@@ -24,6 +25,7 @@ import {
   youtubeAgentFields,
   youtubeConfig,
   youtubePermalink,
+  youtubeResumeOnTransientError,
 } from './youtube'
 import {
   CADENZA_AGENT_KEY_PREFIX,
@@ -301,6 +303,69 @@ test('quotaExceeded is retryable:false and not transient', () => {
   assert.equal(a.retryable, false)
   assert.equal(isTransientYouTubeError(q), false)
   assert.equal(isTransientYouTubeError(new YouTubeApiError('server', 'x', 503, true)), true)
+})
+
+test('Alto: isTransientYouTubeError covers 408/429/5xx + network; not quota or auth', () => {
+  for (const status of [408, 429, 500, 502, 503, 504]) {
+    assert.equal(
+      isTransientYouTubeError(new YouTubeApiError('tmp', 'x', status, false)),
+      true,
+      `status ${status} should be transient`,
+    )
+  }
+  assert.equal(isTransientYouTubeError(new TypeError('fetch failed')), true)
+  assert.equal(isTransientYouTubeError(new Error('network timeout')), true)
+  assert.equal(isTransientYouTubeError(new YouTubeApiError('quotaExceeded', 'Cuota', 403, false)), false)
+  assert.equal(isTransientYouTubeError(new YouTubeApiError('invalid_grant', 'revoked', 401, false)), false)
+  assert.equal(isTransientYouTubeError(new YouTubeApiError('badRequest', 'nope', 400, false)), false)
+  assert.equal(isTransientYouTubeError(new YouTubeApiError('session_expired', 'gone', 410, false)), false)
+})
+
+test('Alto: youtubeResumeOnTransientError keeps session for cron; non-transient returns null', () => {
+  const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=r'
+  const mid = youtubeResumeOnTransientError(new YouTubeApiError('backend', 'x', 503), session, 12_345)
+  assert.deepEqual(mid, { state: 'in_progress', bytesUploaded: 12_345, sessionUri: session })
+  assert.deepEqual(
+    youtubeResumeOnTransientError(new TypeError('fetch failed'), session, 100),
+    { state: 'in_progress', bytesUploaded: 100, sessionUri: session },
+  )
+  // No session yet → fail (do not invent a resume).
+  assert.equal(youtubeResumeOnTransientError(new YouTubeApiError('backend', 'x', 503), null, 0), null)
+  // Auth / quota / permanent client errors → fail (store clears session).
+  assert.equal(
+    youtubeResumeOnTransientError(new YouTubeApiError('invalid_grant', 'revoked', 401), session, 50),
+    null,
+  )
+  assert.equal(
+    youtubeResumeOnTransientError(new YouTubeApiError('quotaExceeded', 'Cuota', 403, false), session, 50),
+    null,
+  )
+  assert.equal(
+    youtubeResumeOnTransientError(new YouTubeApiError('badRequest', 'nope', 400), session, 50),
+    null,
+  )
+})
+
+test('Medio: assertYouTubeSourceVideoUrl requires public https under gaveho-social prefix', () => {
+  const prev = process.env.NEXT_PUBLIC_SUPABASE_URL
+  process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://xyz.supabase.co'
+  try {
+    const ok = 'https://xyz.supabase.co/storage/v1/object/public/gaveho-social/reels/a.mp4'
+    assert.equal(assertYouTubeSourceVideoUrl(ok), ok)
+    assert.throws(() => assertYouTubeSourceVideoUrl('http://xyz.supabase.co/storage/v1/object/public/gaveho-social/a.mp4'), SafeFetchError)
+    assert.throws(() => assertYouTubeSourceVideoUrl('https://localhost/x.mp4'), SafeFetchError)
+    assert.throws(
+      () => assertYouTubeSourceVideoUrl('https://evil.example.com/gaveho-social/a.mp4'),
+      SafeFetchError,
+    )
+    assert.throws(
+      () => assertYouTubeSourceVideoUrl('https://xyz.supabase.co/storage/v1/object/public/other-bucket/a.mp4'),
+      SafeFetchError,
+    )
+  } finally {
+    if (prev === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prev
+  }
 })
 
 test('Alto2: auto-grant selection is prefix-exact only; never Cadenza; name-only ignored', () => {
