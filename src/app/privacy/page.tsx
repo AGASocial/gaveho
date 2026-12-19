@@ -13,7 +13,7 @@ export default function PrivacyPage() {
     <LegalPage
       command="cat legal/privacy.md"
       title="Privacy Policy"
-      intro="gaveho.com is the personal website of Gabriel Vega (AGA Social). It includes a blog, a public chat assistant on the blog, and GAVEHO Social, a private admin tool used to publish the operator's own videos and images to the operator's own Instagram, TikTok and YouTube accounts. This policy describes what personal data is processed and why."
+      intro="gaveho.com is the personal website of Gabriel Vega (AGA Social). It includes a blog, a public chat assistant on the blog, the Kit de Agentes digital product, and GAVEHO Social, a private admin tool used to publish the operator's own videos and images to the operator's own Instagram, TikTok and YouTube accounts. This policy describes what personal data is processed and why."
     >
       <Section title="Who we are">
         <p>gaveho.com and GAVEHO Social are operated by Gabriel Vega, who is responsible for the processing described here. Contact: <ContactEmail />.</p>
@@ -76,6 +76,15 @@ export default function PrivacyPage() {
         </ul>
       </Section>
 
+      <Section title="Kit de Agentes (free template and digital product)">
+        <p>On <code className="font-mono text-sm">/kit</code> you can request a free template or buy the Kit de Agentes con Grok Bot. When you do:</p>
+        <ul className={ul}>
+          <li>If you request the free template, we store your email address, the form source, and timestamps. We use that address to send the template and, occasionally, practical notes about agents. You can ask to be removed by writing to <ContactEmail />.</li>
+          <li>If you buy the kit, Stripe processes the payment. We receive the checkout session id, your email, the amount, and the payment status so we can deliver access. We do not store your card number.</li>
+          <li>Kit files live in a private Supabase Storage bucket. Access is delivered with short-lived signed links and by email.</li>
+        </ul>
+      </Section>
+
       <Section title="Blog chat assistant">
         <p>The blog has a public chat assistant that answers questions about the blog&apos;s content. When you use it:</p>
         <ul className={ul}>
@@ -91,7 +100,9 @@ export default function PrivacyPage() {
           <li><strong>Vercel</strong>: hosting and request logs.</li>
           <li><strong>Supabase</strong>: database, authentication for the admin, and file storage.</li>
           <li><strong>Vercel AI Gateway</strong>, routing to <strong>Anthropic</strong> and <strong>OpenAI</strong>: generates captions from admin-uploaded images and caption context (account label, username, caption voice and notes), and processes blog chat messages.</li>
-          <li><strong>Upstash</strong>: rate limiting for the blog chat, using visitors&apos; IP addresses.</li>
+          <li><strong>Upstash</strong>: rate limiting for the blog chat and the kit forms, using visitors&apos; IP addresses.</li>
+          <li><strong>Stripe</strong>: processes one-time payments for the Kit de Agentes. Stripe receives the payment details you enter on its checkout page.</li>
+          <li><strong>Resend</strong>: sends the free template and the kit access email to the address you provide.</li>
           <li><strong>TikTok</strong>, <strong>Meta (Instagram)</strong> and <strong>Google (YouTube API Services)</strong>: receive the content you choose to publish, together with the account&apos;s access token.</li>
         </ul>
         <p>We do not sell personal data or share it with anyone else, except where required by law.</p>

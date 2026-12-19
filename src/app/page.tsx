@@ -1,5 +1,6 @@
 import Link from 'next/link'
 import { AgentChatWidget } from '@/components/agent-chat-widget'
+import { KitHomeHighlight } from '@/components/kit/home-highlight'
 
 const skillGroups = [
   { label: 'Frontend', skills: ['TypeScript', 'Next.js', 'Angular', 'React', 'Tailwind CSS'] },
@@ -81,6 +82,8 @@ export default function Home() {
           </Link>
         </div>
       </section>
+
+      <KitHomeHighlight />
 
       {/* Skills */}
       <section className="space-y-6">

@@ -1,6 +1,6 @@
 import Link from 'next/link'
 
-export const LEGAL_UPDATED = '2026-12-15'
+export const LEGAL_UPDATED = '2026-12-18'
 /** Placeholder contact address: change it here and it updates everywhere. */
 export const CONTACT_EMAIL = 'privacy@gaveho.com'
 export const CONTACT_URL = 'https://www.linkedin.com/in/gaveho/'
