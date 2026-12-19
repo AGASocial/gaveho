@@ -20,6 +20,18 @@ function json(status: number, body: unknown, extra?: Record<string, string>) {
   return NextResponse.json(body, { status, headers: { ...secureHeaders, ...extra } })
 }
 
+function isTrustedSignedDownloadUrl(signedUrl: string): boolean {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
+  if (!supabaseUrl) return false
+  try {
+    const signed = new URL(signedUrl)
+    const expected = new URL(supabaseUrl)
+    return signed.protocol === 'https:' && signed.hostname === expected.hostname
+  } catch {
+    return false
+  }
+}
+
 export async function GET(request: Request) {
   const limit = await checkKitRateLimit('download', kitClientIp(request))
   if (!limit.ok) return json(limit.status, { error: limit.error }, limit.headers)
@@ -34,6 +46,10 @@ export async function GET(request: Request) {
     if (!order) return json(404, { error: 'No encontrado.' }, limit.headers)
 
     const signedUrl = await createSignedKitUrl(KIT_PAID_OBJECT, 120, KIT_PAID_FILENAME)
+    if (!isTrustedSignedDownloadUrl(signedUrl)) {
+      console.error('[kit/download] signed URL host is not the configured Supabase host')
+      return json(500, { error: 'No pudimos preparar la descarga.' }, limit.headers)
+    }
     const response = NextResponse.redirect(signedUrl, 302)
     response.headers.set('Cache-Control', 'no-store')
     response.headers.set('Referrer-Policy', 'no-referrer')

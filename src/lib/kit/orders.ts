@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { siteBaseUrl } from '@/lib/blog/validation'
 import { supabaseAdmin } from '@/lib/supabase'
 import { sendKitOrderEmail } from './email'
-import { getStripe, isStripeConfigured } from './stripe'
+import { getStripe, getStripeKitPriceId, isStripeConfigured } from './stripe'
 import { isValidCheckoutSessionId, parseEmail } from './validation'
 
 export const KIT_BUCKET = 'gaveho-kit'
@@ -10,6 +10,9 @@ export const KIT_PAID_OBJECT = 'paid/kit-de-agentes-grok-bot.zip'
 export const KIT_FREE_OBJECT = 'free/plantilla-gratis-resumen-diario.pdf'
 export const KIT_PAID_FILENAME = 'kit-de-agentes-grok-bot.zip'
 export const KIT_FREE_FILENAME = 'plantilla-gratis-resumen-diario.pdf'
+export const KIT_PRODUCT_ID = 'gaveho-kit-agentes'
+
+const CHECKOUT_LINE_ITEM_EXPAND = ['line_items.data.price'] as const
 
 export type KitOrder = {
   id: string
@@ -34,6 +37,14 @@ export type PaidCheckoutSession = {
   amount_total?: number | null
   currency?: string | null
   payment_intent?: string | { id?: string } | null
+  metadata?: { product?: string | null } | null
+  line_items?: {
+    data?: Array<{ price?: { id?: string | null } | string | null }> | null
+  } | null
+}
+
+export type FulfillPaidCheckoutOptions = {
+  requireEmailDelivery?: boolean
 }
 
 type AdminClient = ReturnType<typeof supabaseAdmin>
@@ -68,6 +79,34 @@ function sessionEmail(session: PaidCheckoutSession): string | null {
   const raw = session.customer_details?.email || session.customer_email
   const parsed = parseEmail(raw ?? '')
   return parsed.ok ? parsed.email : null
+}
+
+function isSettledPaymentStatus(status: string | null | undefined): boolean {
+  return status === 'paid' || status === 'no_payment_required'
+}
+
+function lineItemPriceId(price: { id?: string | null } | string | null | undefined): string | null {
+  if (!price) return null
+  if (typeof price === 'string') return price
+  return price.id ?? null
+}
+
+/**
+ * Fail-closed check that a Checkout Session is this kit's one-time purchase.
+ * Requires expanded line items so the configured Stripe price id can be verified.
+ */
+export function isKitCheckoutSession(
+  session: PaidCheckoutSession | null | undefined,
+  expectedPriceId: string | null | undefined,
+): boolean {
+  if (!session?.id?.startsWith('cs_')) return false
+  if (session.mode !== 'payment') return false
+  if (!isSettledPaymentStatus(session.payment_status)) return false
+  if (session.metadata?.product !== KIT_PRODUCT_ID) return false
+  if (!expectedPriceId) return false
+  const items = session.line_items?.data
+  if (!items?.length) return false
+  return items.some((item) => lineItemPriceId(item.price) === expectedPriceId)
 }
 
 function isUniqueViolation(error: { code?: string } | null | undefined): boolean {
@@ -105,7 +144,9 @@ export async function getPaidOrderByToken(token: string): Promise<KitOrder | nul
 async function resolvePaidSession(session: PaidCheckoutSession): Promise<PaidCheckoutSession> {
   if (sessionEmail(session) || !isStripeConfigured()) return session
   try {
-    const full = await getStripe().checkout.sessions.retrieve(session.id)
+    const full = await getStripe().checkout.sessions.retrieve(session.id, {
+      expand: [...CHECKOUT_LINE_ITEM_EXPAND],
+    })
     return full as PaidCheckoutSession
   } catch (err) {
     console.error('[kit/orders] could not refresh checkout session:', err instanceof Error ? err.message : 'unknown')
@@ -159,9 +200,13 @@ async function releaseDeliveryClaim(orderId: string): Promise<void> {
  * Idempotent fulfillment shared by the Stripe webhook and /kit/gracias.
  * Does not overwrite an existing download_token or delivered_at.
  */
-export async function fulfillPaidCheckoutSession(session: PaidCheckoutSession): Promise<KitOrder> {
-  if (!session?.id?.startsWith('cs_') || session.mode !== 'payment' || session.payment_status !== 'paid') {
-    throw new Error('Checkout session is not a paid one-time payment.')
+export async function fulfillPaidCheckoutSession(
+  session: PaidCheckoutSession,
+  options?: FulfillPaidCheckoutOptions,
+): Promise<KitOrder> {
+  const expectedPriceId = getStripeKitPriceId()
+  if (!expectedPriceId || !isKitCheckoutSession(session, expectedPriceId)) {
+    throw new Error('Checkout session is not a paid kit order.')
   }
   if (!isValidCheckoutSessionId(session.id)) {
     throw new Error('Checkout session id is invalid.')
@@ -189,7 +234,11 @@ export async function fulfillPaidCheckoutSession(session: PaidCheckoutSession): 
   if (!result.sent) {
     await releaseDeliveryClaim(claimed.id)
     const latest = await fetchOrderBySessionId(resolved.id)
-    return latest ?? { ...claimed, delivered_at: null }
+    const unresolved = latest ?? { ...claimed, delivered_at: null }
+    if (options?.requireEmailDelivery && unresolved.delivered_at === null) {
+      throw new Error('Kit order email delivery failed.')
+    }
+    return unresolved
   }
 
   return claimed
@@ -212,7 +261,9 @@ export async function createSignedKitUrl(
 export async function retrieveCheckoutSession(sessionId: string): Promise<PaidCheckoutSession | null> {
   if (!isStripeConfigured() || !isValidCheckoutSessionId(sessionId)) return null
   try {
-    const session = await getStripe().checkout.sessions.retrieve(sessionId)
+    const session = await getStripe().checkout.sessions.retrieve(sessionId, {
+      expand: [...CHECKOUT_LINE_ITEM_EXPAND],
+    })
     return session as PaidCheckoutSession
   } catch (err) {
     console.error('[kit/orders] Stripe session retrieve failed:', err instanceof Error ? err.message : 'unknown')

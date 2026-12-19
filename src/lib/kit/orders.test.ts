@@ -1,13 +1,19 @@
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
+import type { KitEmailResult } from './email'
 import {
   fulfillPaidCheckoutSession,
+  isKitCheckoutSession,
   setKitOrdersDepsForTests,
   type KitOrder,
   type PaidCheckoutSession,
 } from './orders'
 
 type Store = { rows: KitOrder[]; insertAttempts: number }
+
+const KIT_PRICE_ID = 'price_kit_agentes_test'
+const previousPriceId = process.env.STRIPE_KIT_PRICE_ID
+process.env.STRIPE_KIT_PRICE_ID = KIT_PRICE_ID
 
 function clone(order: KitOrder): KitOrder {
   return { ...order }
@@ -113,10 +119,25 @@ const paidSession: PaidCheckoutSession = {
   amount_total: 3900,
   currency: 'usd',
   payment_intent: 'pi_test_1',
+  metadata: { product: 'gaveho-kit-agentes' },
+  line_items: { data: [{ price: { id: KIT_PRICE_ID } }] },
+}
+
+function withDeps(store: Store, sendOrderEmail: (opts: { to: string; accessUrl: string }) => Promise<KitEmailResult>) {
+  setKitOrdersDepsForTests({
+    admin: () => memoryAdmin(store) as never,
+    sendOrderEmail,
+  })
 }
 
 afterEach(() => {
   setKitOrdersDepsForTests(null)
+  process.env.STRIPE_KIT_PRICE_ID = KIT_PRICE_ID
+})
+
+test.after(() => {
+  if (previousPriceId === undefined) delete process.env.STRIPE_KIT_PRICE_ID
+  else process.env.STRIPE_KIT_PRICE_ID = previousPriceId
 })
 
 test('fulfillPaidCheckoutSession rejects unpaid or non-payment sessions', async () => {
@@ -130,12 +151,9 @@ test('fulfillPaidCheckoutSession rejects unpaid or non-payment sessions', async 
 test('fulfillment is idempotent and does not replace the download token', async () => {
   const store: Store = { rows: [], insertAttempts: 0 }
   const emails: string[] = []
-  setKitOrdersDepsForTests({
-    admin: () => memoryAdmin(store) as never,
-    sendOrderEmail: async ({ accessUrl }) => {
-      emails.push(accessUrl)
-      return { sent: true }
-    },
+  withDeps(store, async ({ accessUrl }) => {
+    emails.push(accessUrl)
+    return { sent: true }
   })
 
   const first = await fulfillPaidCheckoutSession(paidSession)
@@ -187,13 +205,10 @@ test('unique-violation race re-fetches the existing row', async () => {
 test('failed email releases the delivery claim so a retry can send', async () => {
   const store: Store = { rows: [], insertAttempts: 0 }
   let attempts = 0
-  setKitOrdersDepsForTests({
-    admin: () => memoryAdmin(store) as never,
-    sendOrderEmail: async () => {
-      attempts += 1
-      if (attempts === 1) return { sent: false, reason: 'down' }
-      return { sent: true }
-    },
+  withDeps(store, async () => {
+    attempts += 1
+    if (attempts === 1) return { sent: false, reason: 'down' }
+    return { sent: true }
   })
 
   const first = await fulfillPaidCheckoutSession(paidSession)
@@ -201,4 +216,84 @@ test('failed email releases the delivery claim so a retry can send', async () =>
   const second = await fulfillPaidCheckoutSession(paidSession)
   assert.ok(second.delivered_at)
   assert.equal(attempts, 2)
+})
+
+test('isKitCheckoutSession rejects foreign product metadata', () => {
+  const foreign = { ...paidSession, metadata: { product: 'cadenza-plan' } }
+  assert.equal(isKitCheckoutSession(foreign, KIT_PRICE_ID), false)
+  assert.equal(isKitCheckoutSession({ ...paidSession, metadata: {} }, KIT_PRICE_ID), false)
+})
+
+test('fulfillPaidCheckoutSession rejects foreign product metadata', async () => {
+  const store: Store = { rows: [], insertAttempts: 0 }
+  withDeps(store, async () => ({ sent: true }))
+  await assert.rejects(() =>
+    fulfillPaidCheckoutSession({ ...paidSession, metadata: { product: 'cadenza-plan' } }),
+  )
+  assert.equal(store.rows.length, 0)
+})
+
+test('isKitCheckoutSession rejects a mismatched price id', () => {
+  const wrongPrice = {
+    ...paidSession,
+    line_items: { data: [{ price: { id: 'price_other_product' } }] },
+  }
+  assert.equal(isKitCheckoutSession(wrongPrice, KIT_PRICE_ID), false)
+  assert.equal(isKitCheckoutSession(paidSession, ''), false)
+  assert.equal(isKitCheckoutSession(paidSession, null), false)
+})
+
+test('fulfillPaidCheckoutSession rejects a mismatched price id', async () => {
+  const store: Store = { rows: [], insertAttempts: 0 }
+  withDeps(store, async () => ({ sent: true }))
+  await assert.rejects(() =>
+    fulfillPaidCheckoutSession({
+      ...paidSession,
+      line_items: { data: [{ price: { id: 'price_other_product' } }] },
+    }),
+  )
+  assert.equal(store.rows.length, 0)
+})
+
+test('fulfillPaidCheckoutSession fails closed when STRIPE_KIT_PRICE_ID is unset', async () => {
+  delete process.env.STRIPE_KIT_PRICE_ID
+  const store: Store = { rows: [], insertAttempts: 0 }
+  withDeps(store, async () => ({ sent: true }))
+  await assert.rejects(() => fulfillPaidCheckoutSession(paidSession))
+  assert.equal(store.rows.length, 0)
+})
+
+test('no_payment_required 100% coupon sessions fulfill like paid orders', async () => {
+  const store: Store = { rows: [], insertAttempts: 0 }
+  const emails: string[] = []
+  withDeps(store, async ({ to }) => {
+    emails.push(to)
+    return { sent: true }
+  })
+
+  const couponSession: PaidCheckoutSession = {
+    ...paidSession,
+    payment_status: 'no_payment_required',
+    amount_total: 0,
+    payment_intent: null,
+  }
+  assert.equal(isKitCheckoutSession(couponSession, KIT_PRICE_ID), true)
+  const order = await fulfillPaidCheckoutSession(couponSession)
+  assert.equal(store.rows.length, 1)
+  assert.equal(order.amount_cents, 0)
+  assert.equal(order.status, 'paid')
+  assert.ok(order.delivered_at)
+  assert.equal(emails.length, 1)
+})
+
+test('requireEmailDelivery throws when the order email fails to send', async () => {
+  const store: Store = { rows: [], insertAttempts: 0 }
+  withDeps(store, async () => ({ sent: false, reason: 'down' }))
+
+  await assert.rejects(
+    () => fulfillPaidCheckoutSession(paidSession, { requireEmailDelivery: true }),
+    /email delivery failed/i,
+  )
+  assert.equal(store.rows.length, 1)
+  assert.equal(store.rows[0]?.delivered_at, null)
 })

@@ -142,6 +142,7 @@ function clientFor(kind: KitRateLimitKind): LimitClient | null {
 
 export function kitClientIp(request: Request): string {
   return (
+    request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() ||
     request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
     request.headers.get('x-real-ip')?.trim() ||
     'unknown'

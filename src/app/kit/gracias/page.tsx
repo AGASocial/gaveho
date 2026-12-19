@@ -3,10 +3,11 @@ import Link from 'next/link'
 import {
   fulfillPaidCheckoutSession,
   getPaidOrderBySessionId,
+  isKitCheckoutSession,
   retrieveCheckoutSession,
   type KitOrder,
 } from '@/lib/kit/orders'
-import { isStripeConfigured } from '@/lib/kit/stripe'
+import { getStripeKitPriceId, isStripeConfigured } from '@/lib/kit/stripe'
 import { isValidCheckoutSessionId } from '@/lib/kit/validation'
 import { KIT_CONTACT_EMAIL } from '@/lib/kit/copy'
 
@@ -51,9 +52,14 @@ async function resolveGraciasState(sessionId: string | undefined): Promise<Graci
     let order = await getPaidOrderBySessionId(sessionId)
     if (!order && isStripeConfigured()) {
       const session = await retrieveCheckoutSession(sessionId)
-      if (session?.payment_status === 'paid' && session.mode === 'payment') {
-        order = await fulfillPaidCheckoutSession(session)
-      } else if (session && session.payment_status !== 'paid') {
+      const expectedPriceId = getStripeKitPriceId()
+      if (session && expectedPriceId && isKitCheckoutSession(session, expectedPriceId)) {
+        order = await fulfillPaidCheckoutSession(session, { requireEmailDelivery: false })
+      } else if (
+        session &&
+        session.payment_status !== 'paid' &&
+        session.payment_status !== 'no_payment_required'
+      ) {
         return { kind: 'unpaid' }
       }
     }
