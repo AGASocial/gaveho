@@ -7,8 +7,9 @@ import { ThemeToggle } from '@/components/theme-toggle'
 
 const links = [
   { href: '/', label: 'Home' },
+  { href: '/kit', label: 'Kit' },
   { href: '/blog', label: 'Blog' },
-  { href: '#projects', label: 'Projects' },
+  { href: '/#projects', label: 'Projects' },
 ]
 
 export function Nav() {
