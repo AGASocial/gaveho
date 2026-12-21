@@ -15,6 +15,8 @@ import {
   displayMediaType,
   formatChicago,
   formatWatchSeconds,
+  storyCaptureState,
+  storyStatusLabel,
   type InsightSnapshot,
   type RendimientoPayload,
   type RendimientoPost,
@@ -297,6 +299,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   const [styleFilter, setStyleFilter] = useState('')
   const [seriesFilter, setSeriesFilter] = useState('')
   const [tagFilter, setTagFilter] = useState('')
+  const [mediaTypeFilter, setMediaTypeFilter] = useState('')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
   const [sortKey, setSortKey] = useState<SortKey>('views')
@@ -396,6 +399,9 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
     if (styleFilter) rows = rows.filter((p) => p.style === styleFilter)
     if (seriesFilter) rows = rows.filter((p) => p.series === seriesFilter)
     if (tagFilter) rows = rows.filter((p) => p.tags.includes(tagFilter))
+    if (mediaTypeFilter) {
+      rows = rows.filter((p) => displayMediaType(p.media_type, p.media_urls, p.platform) === mediaTypeFilter)
+    }
     if (fromDate) {
       rows = rows.filter((p) => {
         const key = chicagoDateKey(p.published_at)
@@ -433,6 +439,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
     styleFilter,
     seriesFilter,
     tagFilter,
+    mediaTypeFilter,
     fromDate,
     toDate,
     sortKey,
@@ -619,6 +626,21 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
           </select>
         </label>
         <label className="flex flex-col gap-1">
+          <span className="text-xs text-muted-foreground">Tipo</span>
+          <select
+            className="h-8 rounded-lg border border-border bg-background px-2"
+            value={mediaTypeFilter}
+            onChange={(e) => setMediaTypeFilter(e.target.value)}
+          >
+            <option value="">Todos</option>
+            <option value="reel">Reel</option>
+            <option value="imagen">Imagen</option>
+            <option value="carrusel">Carrusel</option>
+            <option value="story">Story</option>
+            <option value="video">Video</option>
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
           <span className="text-xs text-muted-foreground">Categoría</span>
           <select
             className="h-8 rounded-lg border border-border bg-background px-2"
@@ -731,8 +753,10 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
               <th className="p-2">{sortLabel('reach', 'Alcance')}</th>
               <th className="p-2">{sortLabel('likes', 'Likes')}</th>
               <th className="p-2">{sortLabel('comments', 'Coment.')}</th>
+              <th className="p-2">Respuestas</th>
               <th className="p-2">{sortLabel('saved', 'Guardados')}</th>
               <th className="p-2">{sortLabel('shares', 'Shares')}</th>
+              <th className="p-2">Navegación</th>
               <th className="p-2">{sortLabel('avg_watch_time_ms', 'Watch')}</th>
               <th className="p-2">{sortLabel('captured_at', 'Capturado')}</th>
             </tr>
@@ -741,6 +765,9 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
             {filtered.map((p) => {
               const open = expanded === p.id
               const type = displayMediaType(p.media_type, p.media_urls, p.platform)
+              const isStory = p.media_type === 'story'
+              const storyLabel = storyStatusLabel(p)
+              const storyState = storyCaptureState(p)
               const history = historyByPost[p.id] ?? p.history
               const loadingHistory = historyLoading === p.id
               return (
@@ -757,9 +784,19 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                     </td>
                     <td className="p-2 whitespace-nowrap">{formatChicago(p.published_at)}</td>
                     <td className="p-2">
-                      <Badge variant="secondary" className="text-[0.65rem]">
-                        {type}
-                      </Badge>
+                      <div className="flex flex-col gap-1 items-start">
+                        <Badge variant="secondary" className="text-[0.65rem]">
+                          {type}
+                        </Badge>
+                        {storyLabel && (
+                          <Badge
+                            variant={storyState === 'expired_no_data' || storyState === 'no_media_id' ? 'destructive' : 'secondary'}
+                            className="text-[0.65rem] font-normal"
+                          >
+                            {storyLabel}
+                          </Badge>
+                        )}
+                      </div>
                     </td>
                     <td className="p-2" onClick={(e) => e.stopPropagation()}>
                       <RendimientoThumb post={p} />
@@ -793,15 +830,25 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                     </td>
                     <td className="p-2"><MetricCell value={p.latest?.views} /></td>
                     <td className="p-2"><MetricCell value={p.latest?.reach} /></td>
-                    <td className="p-2"><MetricCell value={p.latest?.likes} /></td>
-                    <td className="p-2"><MetricCell value={p.latest?.comments} /></td>
-                    <td className="p-2"><MetricCell value={p.latest?.saved} /></td>
+                    <td className="p-2">{isStory ? <span className="text-muted-foreground">—</span> : <MetricCell value={p.latest?.likes} />}</td>
+                    <td className="p-2">{isStory ? <span className="text-muted-foreground">—</span> : <MetricCell value={p.latest?.comments} />}</td>
+                    <td className="p-2">{isStory ? <MetricCell value={p.latest?.replies} /> : <span className="text-muted-foreground">—</span>}</td>
+                    <td className="p-2">{isStory ? <span className="text-muted-foreground">—</span> : <MetricCell value={p.latest?.saved} />}</td>
                     <td className="p-2"><MetricCell value={p.latest?.shares} /></td>
-                    <td className="p-2 whitespace-nowrap">{formatWatchSeconds(p.latest?.avg_watch_time_ms)}</td>
+                    <td className="p-2">
+                      {isStory ? (
+                        <MetricCell value={p.latest?.navigation ?? p.latest?.exits} />
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
+                    <td className="p-2 whitespace-nowrap">
+                      {isStory ? <span className="text-muted-foreground">—</span> : formatWatchSeconds(p.latest?.avg_watch_time_ms)}
+                    </td>
                     <td className="p-2 whitespace-nowrap">
                       <div className="flex flex-col gap-0.5 items-start">
                         <span>{formatChicago(p.latest?.captured_at)}</span>
-                        {p.latest && p.latest.status !== 'ok' && (
+                        {p.latest && p.latest.status !== 'ok' && p.latest.error_code !== 'story_insufficient_viewers' && (
                           <Badge
                             variant="destructive"
                             className="text-[0.65rem]"
@@ -816,7 +863,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                   </tr>
                   {open && (
                     <tr className="bg-muted/10">
-                      <td colSpan={17} className="p-3">
+                      <td colSpan={19} className="p-3">
                         {loadingHistory && (
                           <p className="text-xs text-muted-foreground flex items-center gap-1.5 mb-2">
                             <Loader2 className="size-3 animate-spin" /> Cargando historial…
@@ -826,6 +873,35 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                           <p className="text-xs text-red-400 mb-2">{historyError}</p>
                         )}
                         <div className="flex flex-wrap gap-6 items-start">
+                          {isStory && (
+                            <div className="min-w-[14rem]">
+                              <p className="text-xs text-muted-foreground mb-1">Métricas de la historia</p>
+                              <dl className="grid grid-cols-[9rem_1fr] gap-x-2 gap-y-0.5 text-xs">
+                                <dt className="text-muted-foreground">Vistas</dt>
+                                <dd><MetricCell value={p.latest?.views} /></dd>
+                                <dt className="text-muted-foreground">Alcance</dt>
+                                <dd><MetricCell value={p.latest?.reach} /></dd>
+                                <dt className="text-muted-foreground">Respuestas</dt>
+                                <dd><MetricCell value={p.latest?.replies} /></dd>
+                                <dt className="text-muted-foreground">Compartidos</dt>
+                                <dd><MetricCell value={p.latest?.shares} /></dd>
+                                <dt className="text-muted-foreground">Navegación</dt>
+                                <dd><MetricCell value={p.latest?.navigation} /></dd>
+                                <dt className="text-muted-foreground">Avanzar</dt>
+                                <dd><MetricCell value={p.latest?.taps_forward} /></dd>
+                                <dt className="text-muted-foreground">Retroceder</dt>
+                                <dd><MetricCell value={p.latest?.taps_back} /></dd>
+                                <dt className="text-muted-foreground">Siguiente historia</dt>
+                                <dd><MetricCell value={p.latest?.swipe_forward} /></dd>
+                                <dt className="text-muted-foreground">Salidas</dt>
+                                <dd><MetricCell value={p.latest?.exits} /></dd>
+                                <dt className="text-muted-foreground">Visitas al perfil</dt>
+                                <dd><MetricCell value={p.latest?.profile_visits} /></dd>
+                                <dt className="text-muted-foreground">Seguidores</dt>
+                                <dd><MetricCell value={p.latest?.follows} /></dd>
+                              </dl>
+                            </div>
+                          )}
                           <div>
                             <p className="text-xs text-muted-foreground mb-1">Historial de vistas</p>
                             <Sparkline
@@ -843,8 +919,8 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                                   <th className="pr-3 py-1">Estado</th>
                                   <th className="pr-3 py-1">Vistas</th>
                                   <th className="pr-3 py-1">Alcance</th>
-                                  <th className="pr-3 py-1">Likes</th>
-                                  <th className="pr-3 py-1">Watch</th>
+                                  <th className="pr-3 py-1">{isStory ? 'Respuestas' : 'Likes'}</th>
+                                  <th className="pr-3 py-1">{isStory ? 'Salidas' : 'Watch'}</th>
                                 </tr>
                               </thead>
                               <tbody>
@@ -861,8 +937,12 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                                     <td className="pr-3 py-1">{h.status}{h.error_code ? ` (${h.error_code})` : ''}</td>
                                     <td className="pr-3 py-1"><MetricCell value={h.views} /></td>
                                     <td className="pr-3 py-1"><MetricCell value={h.reach} /></td>
-                                    <td className="pr-3 py-1"><MetricCell value={h.likes} /></td>
-                                    <td className="pr-3 py-1">{formatWatchSeconds(h.avg_watch_time_ms)}</td>
+                                    <td className="pr-3 py-1">
+                                      {isStory ? <MetricCell value={h.replies} /> : <MetricCell value={h.likes} />}
+                                    </td>
+                                    <td className="pr-3 py-1">
+                                      {isStory ? <MetricCell value={h.exits} /> : formatWatchSeconds(h.avg_watch_time_ms)}
+                                    </td>
                                   </tr>
                                 ))}
                               </tbody>
@@ -884,7 +964,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
             })}
             {filtered.length === 0 && (
               <tr>
-                <td colSpan={17} className="p-6 text-center text-muted-foreground">
+                <td colSpan={19} className="p-6 text-center text-muted-foreground">
                   No hay posts publicados con estos filtros.
                 </td>
               </tr>

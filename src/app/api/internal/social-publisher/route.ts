@@ -8,6 +8,7 @@ import {
   shouldDeferClaimedPost,
   youtubeBudgetForRemaining,
 } from '@/lib/social/publisher-run'
+import { syncActiveStoryInsights, type StoryInsightsSyncSummary } from '@/lib/social/insights-sync'
 
 // Reels may poll Meta for up to 30 s each; YouTube uses ~200 s budget (shared across the run).
 export const maxDuration = 300
@@ -94,5 +95,30 @@ export async function GET(request: Request) {
       }),
     )
   }
-  return NextResponse.json({ recovered: stale?.length ?? 0, claimed: results.length, results: results.map(({ id, status }) => ({ id, status })) })
+
+  let storyInsights: StoryInsightsSyncSummary | { skipped: true; reason: 'time_budget' } | { error: true } | undefined
+  const remainingAfterPublish = runDeadline - Date.now()
+  if (remainingAfterPublish >= 15_000) {
+    try {
+      storyInsights = await syncActiveStoryInsights({
+        maxDurationMs: remainingAfterPublish,
+        now: new Date(),
+      })
+    } catch (err) {
+      console.error(
+        '[social-publisher] story insights capture failed:',
+        err instanceof Error ? err.message : err,
+      )
+      storyInsights = { error: true }
+    }
+  } else {
+    storyInsights = { skipped: true, reason: 'time_budget' }
+  }
+
+  return NextResponse.json({
+    recovered: stale?.length ?? 0,
+    claimed: results.length,
+    results: results.map(({ id, status }) => ({ id, status })),
+    storyInsights,
+  })
 }

@@ -26,6 +26,7 @@ import {
   fetchInstagramMediaInsights,
   fetchInstagramMediaThumbnailUrl,
   isClearInsightsPermissionLoss,
+  isInsufficientStoryViewersError,
   isMetaMediaNotFoundMessage,
   type InstagramInsights,
 } from './instagram-insights'
@@ -41,10 +42,33 @@ import { supabaseAdmin } from '@/lib/supabase'
 
 /** Post columns including thumbnail_url (migration may not be applied yet). */
 export const SYNC_POST_COLS_WITH_THUMB =
+  'id,account_id,platform,media_type,published_media_id,published_at,published_permalink,thumbnail_url,story_metrics_finalized_at'
+/** Fallback select when story_metrics_finalized_at is not migrated yet. */
+export const SYNC_POST_COLS_WITH_THUMB_NO_STORY =
   'id,account_id,platform,media_type,published_media_id,published_at,published_permalink,thumbnail_url'
 /** Fallback select when thumbnail_url column is missing. */
 export const SYNC_POST_COLS_NO_THUMB =
   'id,account_id,platform,media_type,published_media_id,published_at,published_permalink'
+
+export const STORY_INSIGHT_COLUMNS = [
+  'replies',
+  'navigation',
+  'taps_forward',
+  'taps_back',
+  'exits',
+  'swipe_forward',
+  'follows',
+  'profile_visits',
+] as const
+
+/** Unfinalized published Instagram Stories processed per pre-24h capture run. */
+export const STORY_SYNC_LIMIT = 25
+export const STORY_LIFETIME_MS = 24 * 60 * 60 * 1000
+export const STORY_FINALIZE_AFTER_MS = (24 * 60 + 30) * 60 * 1000
+const STORY_AGE_30M_MS = 30 * 60 * 1000
+const STORY_AGE_20H_MS = 20 * 60 * 60 * 1000
+const STORY_AGE_23H45M_MS = (23 * 60 + 45) * 60 * 1000
+const STORY_CAPTURE_EVERY_2H_MS = 2 * 60 * 60 * 1000
 
 /**
  * Merge lookback / uncaptured / missing-thumbs rows by id.
@@ -65,6 +89,7 @@ export function mergePublishedPostRows(
       published_at: row.published_at ?? null,
       published_permalink: row.published_permalink ?? null,
       thumbnail_url: row.thumbnail_url ?? null,
+      story_metrics_finalized_at: row.story_metrics_finalized_at ?? null,
     }
     const prev = byId.get(row.id)
     if (!prev) {
@@ -76,6 +101,8 @@ export function mergePublishedPostRows(
       ...next,
       // Keep whichever side already has a durable thumb / skip marker.
       thumbnail_url: next.thumbnail_url ?? prev.thumbnail_url ?? null,
+      story_metrics_finalized_at:
+        next.story_metrics_finalized_at ?? prev.story_metrics_finalized_at ?? null,
     })
   }
   return [...byId.values()]
@@ -101,6 +128,8 @@ export type InsightsErrorCode =
   | 'rate_limited'
   | 'unsupported_platform'
   | 'youtube_error'
+  | 'story_insufficient_viewers'
+  | 'story_expired'
 
 /** Latest-snapshot error codes that must not burn Meta quota on daily lookback refresh. */
 export const TERMINAL_INSIGHTS_ERROR_CODES: ReadonlySet<InsightsErrorCode> = new Set([
@@ -112,6 +141,8 @@ export type SnapshotPresence = {
   captured: Set<string>
   /** Latest snapshot is terminal (e.g. media_not_found) — skip lookback re-fetch. */
   terminal: Set<string>
+  /** Posts that already have at least one status='ok' snapshot (Story preservation). */
+  ok?: Set<string>
 }
 
 export type InsightsSnapshotInsert = {
@@ -129,6 +160,14 @@ export type InsightsSnapshotInsert = {
   total_interactions: number | null
   avg_watch_time_ms: number | null
   video_view_total_time_ms: number | null
+  replies?: number | null
+  navigation?: number | null
+  taps_forward?: number | null
+  taps_back?: number | null
+  exits?: number | null
+  swipe_forward?: number | null
+  follows?: number | null
+  profile_visits?: number | null
   raw: InstagramInsights['metrics'] | null
 }
 
@@ -168,6 +207,8 @@ export type SyncPost = {
   published_permalink: string | null
   /** Stable Storage URL for reel cover frames; null until backfilled. */
   thumbnail_url: string | null
+  /** Set when Story metrics are frozen after the 24 h window. */
+  story_metrics_finalized_at?: string | null
 }
 
 export type ContentLogRow = {
@@ -219,6 +260,13 @@ export function classifyInsightsError(error: unknown): ClassifiedInsightsError {
         error_code: 'rate_limited',
         error_message: 'Límite de solicitudes de Instagram alcanzado; se pausó esta cuenta.',
         fatal: true,
+      }
+    }
+    if (isInsufficientStoryViewersError(error)) {
+      return {
+        error_code: 'story_insufficient_viewers',
+        error_message: 'La historia tiene menos de 5 vistas; Instagram aún no muestra insights.',
+        fatal: false,
       }
     }
     // Graph 10 / 200 first: clear permission loss is fatal; never media_not_found.
@@ -282,6 +330,14 @@ export function mapMetricsToSnapshot(
     total_interactions: m.total_interactions ?? null,
     avg_watch_time_ms: m.ig_reels_avg_watch_time ?? null,
     video_view_total_time_ms: m.ig_reels_video_view_total_time ?? null,
+    replies: m.replies ?? null,
+    navigation: m.navigation ?? null,
+    taps_forward: m.taps_forward ?? null,
+    taps_back: m.taps_back ?? null,
+    exits: m.exits ?? null,
+    swipe_forward: m.swipe_forward ?? null,
+    follows: m.follows ?? null,
+    profile_visits: m.profile_visits ?? null,
     raw: m,
   }
 }
@@ -306,6 +362,14 @@ export function errorSnapshot(
     total_interactions: null,
     avg_watch_time_ms: null,
     video_view_total_time_ms: null,
+    replies: null,
+    navigation: null,
+    taps_forward: null,
+    taps_back: null,
+    exits: null,
+    swipe_forward: null,
+    follows: null,
+    profile_visits: null,
     raw: null,
   }
 }
@@ -327,8 +391,113 @@ export function skippedTikTokSnapshot(postId: string, accountId: string): Insigh
     total_interactions: null,
     avg_watch_time_ms: null,
     video_view_total_time_ms: null,
+    replies: null,
+    navigation: null,
+    taps_forward: null,
+    taps_back: null,
+    exits: null,
+    swipe_forward: null,
+    follows: null,
+    profile_visits: null,
     raw: null,
   }
+}
+
+export function skippedStorySnapshot(
+  postId: string,
+  accountId: string,
+  errorCode: 'story_expired' | 'story_insufficient_viewers',
+): InsightsSnapshotInsert {
+  return {
+    post_id: postId,
+    account_id: accountId,
+    status: 'skipped',
+    error_code: errorCode,
+    error_message:
+      errorCode === 'story_expired'
+        ? 'La historia expiró antes de capturar métricas.'
+        : 'La historia tiene menos de 5 vistas; Instagram aún no muestra insights.',
+    views: null,
+    reach: null,
+    likes: null,
+    comments: null,
+    saved: null,
+    shares: null,
+    total_interactions: null,
+    avg_watch_time_ms: null,
+    video_view_total_time_ms: null,
+    replies: null,
+    navigation: null,
+    taps_forward: null,
+    taps_back: null,
+    exits: null,
+    swipe_forward: null,
+    follows: null,
+    profile_visits: null,
+    raw: null,
+  }
+}
+
+/** Never insert a newer error/skipped Story row over a prior ok snapshot (latest view uses max captured_at). */
+export function shouldInsertStoryFailureSnapshot(hasOkSnapshot: boolean): boolean {
+  return !hasOkSnapshot
+}
+
+export type StoryLatestSnapshot = {
+  captured_at: string
+  status?: string | null
+}
+
+export type StorySyncAction =
+  | 'skip_finalized'
+  | 'skip_no_media_id'
+  | 'wait'
+  | 'sync'
+  | 'final_sync'
+  | 'finalize'
+
+/**
+ * Pre-24h Story capture cadence. Pure / unit-tested.
+ * `finalize` after 24 h still goes through the ok-snapshot preservation rule.
+ */
+export function classifyStorySyncAction(input: {
+  publishedAt: string | null
+  publishedMediaId: string | null
+  latestSnapshot: StoryLatestSnapshot | null
+  finalizedAt: string | null
+  now: Date
+  force: boolean
+}): StorySyncAction {
+  if (input.finalizedAt) return 'skip_finalized'
+  if (!input.publishedMediaId) return 'skip_no_media_id'
+  if (!input.publishedAt) return input.force ? 'sync' : 'wait'
+
+  const age = input.now.getTime() - new Date(input.publishedAt).getTime()
+  const capturedAt = input.latestSnapshot?.captured_at
+    ? new Date(input.latestSnapshot.captured_at).getTime()
+    : null
+  const msSinceCapture = capturedAt != null && Number.isFinite(capturedAt)
+    ? input.now.getTime() - capturedAt
+    : null
+  const due = (minIntervalMs: number) =>
+    !input.latestSnapshot ||
+    msSinceCapture == null ||
+    msSinceCapture >= minIntervalMs ||
+    input.force
+
+  if (age < STORY_AGE_30M_MS) return input.force ? 'sync' : 'wait'
+  if (age < STORY_AGE_20H_MS) return due(STORY_CAPTURE_EVERY_2H_MS) ? 'sync' : 'wait'
+  if (age < STORY_AGE_23H45M_MS) return due(STORY_AGE_30M_MS) ? 'sync' : 'wait'
+  if (age < STORY_FINALIZE_AFTER_MS) return due(STORY_AGE_30M_MS) ? 'final_sync' : 'finalize'
+  return 'finalize'
+}
+
+export function stripStoryInsightColumns<T extends Record<string, unknown>>(row: T): T {
+  const next = { ...row }
+  for (const col of STORY_INSIGHT_COLUMNS) {
+    delete next[col]
+  }
+  return next
 }
 
 /** Strip www, trailing slash, and query/hash so permalinks match content-log URLs.
@@ -540,6 +709,10 @@ export type InsightsSyncDeps = {
    * Called once at end of sync; failures must not fail the run.
    */
   purgeOldSnapshots?: () => Promise<number>
+  /** True when the post already has at least one status='ok' snapshot. */
+  hasOkSnapshot?: (postId: string) => Promise<boolean>
+  /** Stamp story_metrics_finalized_at so capture jobs stop polling Meta. */
+  finalizeStoryMetrics?: (postId: string) => Promise<void>
   now?: () => Date
   /** Absolute deadline; defaults to now + INSIGHTS_SYNC_TIME_BUDGET_MS. */
   deadlineAt?: Date
@@ -696,6 +869,183 @@ async function backfillReelThumbnails(
   }
 }
 
+async function resolveHasOkSnapshot(
+  postId: string,
+  deps: InsightsSyncDeps,
+  presence: SnapshotPresence,
+): Promise<boolean> {
+  if (deps.hasOkSnapshot) {
+    try {
+      return await deps.hasOkSnapshot(postId)
+    } catch (err) {
+      console.error(
+        '[insights-sync] ok snapshot lookup failed:',
+        postId,
+        err instanceof Error ? err.message : err,
+      )
+    }
+  }
+  return presence.ok?.has(postId) === true
+}
+
+async function stampStoryFinalized(postId: string, deps: InsightsSyncDeps): Promise<void> {
+  if (!deps.finalizeStoryMetrics) return
+  try {
+    await deps.finalizeStoryMetrics(postId)
+  } catch (err) {
+    console.error(
+      '[insights-sync] story finalize failed:',
+      postId,
+      err instanceof Error ? err.message : err,
+    )
+  }
+}
+
+type StoryProcessResult = {
+  rows: InsightsSnapshotInsert[]
+  ok: number
+  errors: number
+  skipped: number
+  fatalCode?: InsightsErrorCode
+  stoppedEarly?: 'time_budget' | 'lease_lost'
+}
+
+/**
+ * Daily / "Actualizar ahora" Story pass:
+ * finalized → skip; >=24h → preserve ok snapshot and stamp; <24h → fetch Story metrics.
+ */
+async function syncAccountStories(
+  account: SyncAccount,
+  token: string,
+  stories: SyncPost[],
+  deps: InsightsSyncDeps,
+  opts: {
+    now: Date
+    deadlineAt: Date
+    concurrency: number
+    presence: SnapshotPresence
+    skipMeta?: boolean
+    nowFn?: () => Date
+  },
+): Promise<StoryProcessResult> {
+  const rows: InsightsSnapshotInsert[] = []
+  let ok = 0
+  let errors = 0
+  let skipped = 0
+  let fatalCode: InsightsErrorCode | undefined
+  let stop = false
+  let stoppedEarly: 'time_budget' | 'lease_lost' | undefined
+
+  for (let i = 0; i < stories.length && !stop; i += opts.concurrency) {
+    const clock = deps.now?.() ?? new Date()
+    if (clock.getTime() >= opts.deadlineAt.getTime()) {
+      stoppedEarly = 'time_budget'
+      break
+    }
+    const batch = stories.slice(i, i + opts.concurrency)
+    const batchResults = await mapPool(batch, opts.concurrency, async (post) => {
+      if (stop) return null
+      return processDailyStoryPost(account, token, post, deps, {
+        now: opts.nowFn?.() ?? opts.now,
+        skipMeta: opts.skipMeta,
+        presence: opts.presence,
+      })
+    })
+    for (const result of batchResults) {
+      if (!result) continue
+      if (result.row) rows.push(result.row)
+      if (result.kind === 'ok') ok++
+      else if (result.kind === 'error') errors++
+      else if (result.kind === 'skipped') skipped++
+      if (result.fatalCode) {
+        stop = true
+        fatalCode = result.fatalCode
+      }
+    }
+  }
+
+  return {
+    rows,
+    ok,
+    errors,
+    skipped,
+    ...(fatalCode ? { fatalCode } : {}),
+    ...(stoppedEarly ? { stoppedEarly } : {}),
+  }
+}
+
+async function processDailyStoryPost(
+  account: SyncAccount,
+  token: string,
+  post: SyncPost,
+  deps: InsightsSyncDeps,
+  opts: { now: Date; skipMeta?: boolean; presence: SnapshotPresence },
+): Promise<{
+  row?: InsightsSnapshotInsert
+  kind: 'ok' | 'error' | 'skipped' | 'none'
+  fatalCode?: InsightsErrorCode
+} | null> {
+  if (post.story_metrics_finalized_at) return { kind: 'none' }
+
+  const publishedMs = post.published_at ? new Date(post.published_at).getTime() : NaN
+  const age = Number.isFinite(publishedMs) ? opts.now.getTime() - publishedMs : 0
+  const expired = Number.isFinite(publishedMs) && age >= STORY_LIFETIME_MS
+
+  if (!post.published_media_id) {
+    if (expired) {
+      const hasOk = await resolveHasOkSnapshot(post.id, deps, opts.presence)
+      if (!hasOk) {
+        await stampStoryFinalized(post.id, deps)
+        return { row: skippedStorySnapshot(post.id, account.id, 'story_expired'), kind: 'skipped' }
+      }
+      await stampStoryFinalized(post.id, deps)
+    }
+    return { kind: 'none' }
+  }
+
+  if (expired || opts.skipMeta) {
+    if (!expired) return { kind: 'none' }
+    const hasOk = await resolveHasOkSnapshot(post.id, deps, opts.presence)
+    await stampStoryFinalized(post.id, deps)
+    if (hasOk) return { kind: 'none' }
+    return { row: skippedStorySnapshot(post.id, account.id, 'story_expired'), kind: 'skipped' }
+  }
+
+  try {
+    const insights = await deps.fetchInsights(account, token, post)
+    return { row: mapMetricsToSnapshot(post.id, account.id, insights), kind: 'ok' }
+  } catch (err) {
+    const classified = classifyInsightsError(err)
+    const hasOk = await resolveHasOkSnapshot(post.id, deps, opts.presence)
+
+    if (classified.error_code === 'story_insufficient_viewers') {
+      if (!shouldInsertStoryFailureSnapshot(hasOk)) return { kind: 'none' }
+      return {
+        row: skippedStorySnapshot(post.id, account.id, 'story_insufficient_viewers'),
+        kind: 'skipped',
+      }
+    }
+
+    if (classified.error_code === 'media_not_found') {
+      await stampStoryFinalized(post.id, deps)
+      if (hasOk) return { kind: 'none' }
+      return { row: skippedStorySnapshot(post.id, account.id, 'story_expired'), kind: 'skipped' }
+    }
+
+    if (!shouldInsertStoryFailureSnapshot(hasOk)) {
+      return {
+        kind: 'none',
+        ...(classified.fatal ? { fatalCode: classified.error_code } : {}),
+      }
+    }
+    return {
+      row: errorSnapshot(post.id, account.id, classified),
+      kind: 'error',
+      ...(classified.fatal ? { fatalCode: classified.error_code } : {}),
+    }
+  }
+}
+
 async function syncInstagramAccount(
   account: SyncAccount,
   deps: InsightsSyncDeps,
@@ -715,9 +1065,11 @@ async function syncInstagramAccount(
 }> {
   const username = accountDisplayName(account)
   const posts = await deps.listPublishedPosts(account.id)
+  const storyPosts = posts.filter((p) => p.platform === 'instagram' && p.media_type === 'story')
+  const feedPosts = posts.filter((p) => p.media_type !== 'story')
   const presence = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
   const selected = selectPostsForSync(
-    posts,
+    feedPosts,
     presence.captured,
     opts.now,
     opts.lookbackDays,
@@ -725,12 +1077,33 @@ async function syncInstagramAccount(
     { terminalErrorPostIds: presence.terminal },
   )
 
+  const pendingStories = storyPosts.filter((p) => !p.story_metrics_finalized_at)
   const needsToken =
     selected.length > 0 ||
-    selectPostsForThumbnailBackfill(posts as ThumbnailBackfillPost[], opts.maxThumbnails).length > 0
+    pendingStories.some((p) => Boolean(p.published_media_id)) ||
+    selectPostsForThumbnailBackfill(feedPosts as ThumbnailBackfillPost[], opts.maxThumbnails).length > 0
 
   if (!needsToken) {
-    return { summary: { username, ok: 0, errors: 0, skipped: 0 }, rows: [] }
+    if (!pendingStories.length) {
+      return { summary: { username, ok: 0, errors: 0, skipped: 0 }, rows: [] }
+    }
+    const storyOnly = await syncAccountStories(account, '', pendingStories, deps, {
+      now: opts.now,
+      deadlineAt: opts.deadlineAt,
+      concurrency: opts.concurrency,
+      presence,
+      skipMeta: true,
+    })
+    return {
+      summary: {
+        username,
+        ok: storyOnly.ok,
+        errors: storyOnly.errors,
+        skipped: storyOnly.skipped,
+      },
+      rows: storyOnly.rows,
+      ...(storyOnly.stoppedEarly ? { stoppedEarly: storyOnly.stoppedEarly } : {}),
+    }
   }
 
   let token: string
@@ -743,9 +1116,8 @@ async function syncInstagramAccount(
       fatal: true,
     }
     // One row surfaces the account error for banners; do not retire unattempted posts.
-    const rows = selected.length
-      ? [errorSnapshot(selected[0].id, account.id, classified)]
-      : []
+    // Never stamp a Story with a newer error row — that would hide a prior ok snapshot.
+    const rows = selected.length ? [errorSnapshot(selected[0].id, account.id, classified)] : []
     return {
       summary: {
         username,
@@ -761,6 +1133,7 @@ async function syncInstagramAccount(
   const rows: InsightsSnapshotInsert[] = []
   let ok = 0
   let errors = 0
+  let skipped = 0
   let fatalCode: InsightsErrorCode | undefined
   let stop = false
   let stoppedEarly: 'time_budget' | 'lease_lost' | undefined
@@ -823,11 +1196,26 @@ async function syncInstagramAccount(
     }
   }
 
+  if (stoppedEarly !== 'lease_lost' && !fatalCode && pendingStories.length) {
+    const storyResult = await syncAccountStories(account, token, pendingStories, deps, {
+      now: opts.now,
+      deadlineAt: opts.deadlineAt,
+      concurrency: opts.concurrency,
+      presence,
+    })
+    rows.push(...storyResult.rows)
+    ok += storyResult.ok
+    errors += storyResult.errors
+    skipped += storyResult.skipped
+    if (storyResult.fatalCode) fatalCode = storyResult.fatalCode
+    if (storyResult.stoppedEarly) stoppedEarly = storyResult.stoppedEarly
+  }
+
   // Thumbnail backfill: even when insights already exist / lookback skipped the post.
   // Skip entirely on lease_lost; on time_budget still attempt while deadline remains.
   // Skip Meta when insights already hit a fatal auth/rate-limit error.
   if (stoppedEarly !== 'lease_lost') {
-    const thumbResult = await backfillReelThumbnails(account, token, posts, deps, {
+    const thumbResult = await backfillReelThumbnails(account, token, feedPosts, deps, {
       concurrency: opts.concurrency,
       maxThumbnails: opts.maxThumbnails,
       deadlineAt: opts.deadlineAt,
@@ -843,7 +1231,7 @@ async function syncInstagramAccount(
       username,
       ok,
       errors,
-      skipped: 0,
+      skipped,
       ...(fatalCode ? { error_code: fatalCode } : {}),
     },
     rows,
@@ -1099,6 +1487,7 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
           .or(`published_at.gte.${lookbackIso},published_at.is.null`)
           .order('published_at', { ascending: false, nullsFirst: false })
           .limit(MAX_POSTS_PER_ACCOUNT * 2)
+
       const missingThumbsQuery = (cols: string) =>
         db
           .from('gaveho_social_posts')
@@ -1135,21 +1524,49 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
           (lookbackErr && isUndefinedColumnError(lookbackErr)) ||
           (missingThumbsErr && isUndefinedColumnError(missingThumbsErr))
         ) {
+          const msg = `${lookbackErr?.message ?? ''} ${missingThumbsErr?.message ?? ''}`.toLowerCase()
+          const retryCols = msg.includes('story_metrics_finalized_at')
+            ? SYNC_POST_COLS_WITH_THUMB_NO_STORY
+            : SYNC_POST_COLS_NO_THUMB
           console.warn(
-            '[insights-sync] thumbnail_url column missing; continuing without thumbnail backfill select',
+            '[insights-sync] additive post column missing; retrying published-post select',
+            retryCols === SYNC_POST_COLS_NO_THUMB ? 'without thumbnail_url' : 'without story_metrics_finalized_at',
           )
-          const retry = await lookbackQuery(SYNC_POST_COLS_NO_THUMB)
+          let retry = await lookbackQuery(retryCols)
+          if (retry.error && isUndefinedColumnError(retry.error)) {
+            retry = await lookbackQuery(SYNC_POST_COLS_NO_THUMB)
+          }
           if (retry.error) throw new Error('Could not load published posts.')
           lookback = retry.data ?? []
-          if (uncapturedErr) throw new Error('Could not load published posts.')
-          uncaptured = (uc as unknown[] | null) ?? []
-          missingThumbs = []
+          if (uncapturedErr) {
+            if (isUndefinedColumnError(uncapturedErr)) {
+              console.warn('[insights-sync] uncaptured RPC unavailable; continuing with lookback posts')
+              uncaptured = []
+            } else {
+              throw new Error('Could not load published posts.')
+            }
+          } else {
+            uncaptured = (uc as unknown[] | null) ?? []
+          }
+          missingThumbs = retryCols === SYNC_POST_COLS_NO_THUMB ? [] : (mt ?? [])
+          if (retryCols === SYNC_POST_COLS_WITH_THUMB_NO_STORY && missingThumbsErr && isUndefinedColumnError(missingThumbsErr)) {
+            missingThumbs = []
+          }
         } else {
-          if (lookbackErr || uncapturedErr || missingThumbsErr) {
+          if (lookbackErr || missingThumbsErr) {
             throw new Error('Could not load published posts.')
           }
+          if (uncapturedErr) {
+            if (isUndefinedColumnError(uncapturedErr)) {
+              console.warn('[insights-sync] uncaptured RPC unavailable; continuing with lookback posts')
+              uncaptured = []
+            } else {
+              throw new Error('Could not load published posts.')
+            }
+          } else {
+            uncaptured = (uc as unknown[] | null) ?? []
+          }
           lookback = lb ?? []
-          uncaptured = (uc as unknown[] | null) ?? []
           missingThumbs = mt ?? []
         }
       }
@@ -1161,20 +1578,22 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
       ])
     },
     async listPostIdsWithSnapshots(postIds) {
-      if (!postIds.length) return { captured: new Set(), terminal: new Set() }
+      if (!postIds.length) return { captured: new Set(), terminal: new Set(), ok: new Set() }
       const captured = new Set<string>()
       const terminal = new Set<string>()
+      const ok = new Set<string>()
       // Latest view: one row per post — avoids PostgREST max_rows truncating
       // duplicate snapshot rows as the table grows (daily inserts).
       for (const chunk of chunkIds(postIds, 100)) {
         const { data, error } = await supabaseAdmin()
           .from('gaveho_social_post_insights_latest')
-          .select('post_id, error_code')
+          .select('post_id, error_code, status')
           .in('post_id', chunk)
         if (error) throw new Error('Could not load existing insights.')
         for (const r of data ?? []) {
-          const row = r as { post_id: string; error_code: string | null }
+          const row = r as { post_id: string; error_code: string | null; status: string | null }
           captured.add(row.post_id)
+          if (row.status === 'ok') ok.add(row.post_id)
           if (
             row.error_code &&
             TERMINAL_INSIGHTS_ERROR_CODES.has(row.error_code as InsightsErrorCode)
@@ -1183,13 +1602,21 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
           }
         }
       }
-      return { captured, terminal }
+      return { captured, terminal, ok }
     },
     async insertSnapshots(rows) {
-      const { data, error } = await supabaseAdmin()
-        .from('gaveho_social_post_insights')
-        .insert(rows)
-        .select('id')
+      const db = supabaseAdmin()
+      const { data, error } = await db.from('gaveho_social_post_insights').insert(rows).select('id')
+      if (error && isUndefinedColumnError(error)) {
+        console.warn('[insights-sync] Story insight columns missing; inserting without them')
+        const stripped = rows.map((row) => stripStoryInsightColumns(row as unknown as Record<string, unknown>))
+        const retry = await db.from('gaveho_social_post_insights').insert(stripped).select('id')
+        if (retry.error) {
+          console.error('[insights-sync] insert failed:', retry.error.message)
+          throw new Error('Could not insert insight snapshots.')
+        }
+        return retry.data?.length ?? 0
+      }
       if (error) {
         console.error('[insights-sync] insert failed:', error.message)
         throw new Error('Could not insert insight snapshots.')
@@ -1248,6 +1675,34 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
         }
         console.error('[insights-sync] thumbnail skip marker failed:', error.message)
         throw new Error('Could not mark thumbnail skipped.')
+      }
+    },
+    async hasOkSnapshot(postId) {
+      const { data, error } = await supabaseAdmin()
+        .from('gaveho_social_post_insights')
+        .select('id')
+        .eq('post_id', postId)
+        .eq('status', 'ok')
+        .limit(1)
+      if (error) {
+        console.error('[insights-sync] ok snapshot lookup failed:', error.message)
+        return false
+      }
+      return (data?.length ?? 0) > 0
+    },
+    async finalizeStoryMetrics(postId) {
+      const { error } = await supabaseAdmin()
+        .from('gaveho_social_posts')
+        .update({ story_metrics_finalized_at: new Date().toISOString() })
+        .eq('id', postId)
+        .is('story_metrics_finalized_at', null)
+      if (error) {
+        if (isUndefinedColumnError(error)) {
+          console.warn('[insights-sync] story_metrics_finalized_at missing; skip finalize stamp')
+          return
+        }
+        console.error('[insights-sync] story finalize failed:', error.message)
+        throw new Error('Could not finalize story metrics.')
       }
     },
     decrypt: decryptToken,
@@ -1334,4 +1789,255 @@ export async function runInsightsSync(): Promise<SyncSummary> {
     deps.renewLease = renewLease
     return syncSocialPostInsights(deps)
   }, createInsightsSyncLock())
+}
+
+export type StoryInsightsSyncSummary = {
+  scanned: number
+  synced: number
+  finalized: number
+  skipped: number
+  errors: number
+  partial?: boolean
+}
+
+export type ActiveStoryRow = SyncPost & {
+  story_metrics_finalized_at: string | null
+}
+
+export type StoryCaptureDeps = {
+  listActiveStories: () => Promise<ActiveStoryRow[]>
+  loadLatestSnapshot: (postId: string) => Promise<StoryLatestSnapshot | null>
+  hasOkSnapshot: (postId: string) => Promise<boolean>
+  loadAccount: (accountId: string) => Promise<SyncAccount | null>
+  fetchInsights: (account: SyncAccount, token: string, post: SyncPost) => Promise<InstagramInsights>
+  insertSnapshots: (rows: InsightsSnapshotInsert[]) => Promise<number>
+  finalizeStoryMetrics: (postId: string) => Promise<void>
+  decrypt: (encrypted: string) => string
+}
+
+const emptyStorySummary = (): StoryInsightsSyncSummary => ({
+  scanned: 0,
+  synced: 0,
+  finalized: 0,
+  skipped: 0,
+  errors: 0,
+})
+
+async function createDefaultStoryCaptureDeps(): Promise<StoryCaptureDeps> {
+  const base = createDefaultInsightsSyncDeps()
+  return {
+    async listActiveStories() {
+      const { data, error } = await supabaseAdmin()
+        .from('gaveho_social_posts')
+        .select(
+          'id,account_id,platform,media_type,published_media_id,published_at,published_permalink,thumbnail_url,story_metrics_finalized_at',
+        )
+        .eq('platform', 'instagram')
+        .eq('media_type', 'story')
+        .eq('status', 'published')
+        .is('story_metrics_finalized_at', null)
+        .order('published_at', { ascending: false, nullsFirst: false })
+        .limit(STORY_SYNC_LIMIT)
+      if (error) {
+        if (isUndefinedColumnError(error)) {
+          console.warn('[insights-sync] story metrics columns missing; skip active story capture')
+          return []
+        }
+        throw new Error('Could not load active stories.')
+      }
+      return ((data ?? []) as Array<Partial<ActiveStoryRow> & Pick<ActiveStoryRow, 'id'>>).map((row) => ({
+        id: row.id,
+        account_id: row.account_id ?? '',
+        platform: row.platform ?? 'instagram',
+        media_type: row.media_type ?? 'story',
+        published_media_id: row.published_media_id ?? null,
+        published_at: row.published_at ?? null,
+        published_permalink: row.published_permalink ?? null,
+        thumbnail_url: row.thumbnail_url ?? null,
+        story_metrics_finalized_at: row.story_metrics_finalized_at ?? null,
+      }))
+    },
+    async loadLatestSnapshot(postId) {
+      const { data, error } = await supabaseAdmin()
+        .from('gaveho_social_post_insights_latest')
+        .select('captured_at,status')
+        .eq('post_id', postId)
+        .maybeSingle<{ captured_at: string; status: string }>()
+      if (error) {
+        console.error('[insights-sync] latest story snapshot:', error.message)
+        return null
+      }
+      return data ? { captured_at: data.captured_at, status: data.status } : null
+    },
+    hasOkSnapshot: (postId) => base.hasOkSnapshot!(postId),
+    async loadAccount(accountId) {
+      const { data, error } = await supabaseAdmin()
+        .from('gaveho_social_accounts')
+        .select('id,platform,username,label,api_host,access_token_encrypted,is_active')
+        .eq('id', accountId)
+        .maybeSingle<SyncAccount>()
+      if (error || !data || !data.is_active) return null
+      return data
+    },
+    fetchInsights: (account, token, post) => base.fetchInsights(account, token, post),
+    insertSnapshots: (rows) => base.insertSnapshots(rows),
+    finalizeStoryMetrics: (postId) => base.finalizeStoryMetrics!(postId),
+    decrypt: base.decrypt,
+  }
+}
+
+async function finalizeStoryWithPreservation(
+  post: ActiveStoryRow,
+  deps: StoryCaptureDeps,
+  summary: StoryInsightsSyncSummary,
+): Promise<void> {
+  const hasOk = await deps.hasOkSnapshot(post.id)
+  if (!hasOk) {
+    await deps.insertSnapshots([skippedStorySnapshot(post.id, post.account_id, 'story_expired')])
+    summary.skipped++
+  }
+  await deps.finalizeStoryMetrics(post.id)
+  summary.finalized++
+}
+
+/**
+ * Pre-24h Story capture used by the 15-minute publisher cron.
+ * Indexed lookup; returns immediately when no unfinalized Stories exist.
+ * Never throws — callers wrap again so publishing cannot be disrupted.
+ */
+export async function syncActiveStoryInsights(opts: {
+  maxDurationMs: number
+  now?: Date
+  deps?: StoryCaptureDeps
+}): Promise<StoryInsightsSyncSummary> {
+  const summary = emptyStorySummary()
+  const started = Date.now()
+  const budget = Math.max(0, opts.maxDurationMs)
+  const now = opts.now ?? new Date()
+
+  try {
+    const deps = opts.deps ?? (await createDefaultStoryCaptureDeps())
+    const stories = await deps.listActiveStories()
+    summary.scanned = stories.length
+    if (!stories.length) return summary
+
+    const tokenByAccount = new Map<string, string | null>()
+
+    for (const post of stories) {
+      if (Date.now() - started >= budget) {
+        summary.partial = true
+        break
+      }
+      try {
+        const latest = await deps.loadLatestSnapshot(post.id)
+        const action = classifyStorySyncAction({
+          publishedAt: post.published_at,
+          publishedMediaId: post.published_media_id,
+          latestSnapshot: latest,
+          finalizedAt: post.story_metrics_finalized_at,
+          now,
+          force: false,
+        })
+
+        if (action === 'skip_finalized' || action === 'wait' || action === 'skip_no_media_id') {
+          if (action === 'skip_no_media_id') {
+            const publishedMs = post.published_at ? new Date(post.published_at).getTime() : NaN
+            if (Number.isFinite(publishedMs) && now.getTime() - publishedMs >= STORY_LIFETIME_MS) {
+              await finalizeStoryWithPreservation(post, deps, summary)
+            }
+          }
+          continue
+        }
+
+        const age = post.published_at
+          ? now.getTime() - new Date(post.published_at).getTime()
+          : 0
+
+        if (action === 'finalize') {
+          // Keep polling until the Story is actually 24 h old so a recent capture is not frozen early.
+          if (age < STORY_LIFETIME_MS) continue
+          await finalizeStoryWithPreservation(post, deps, summary)
+          continue
+        }
+
+        let token = tokenByAccount.get(post.account_id)
+        if (token === undefined) {
+          const account = await deps.loadAccount(post.account_id)
+          if (!account) {
+            tokenByAccount.set(post.account_id, null)
+            summary.errors++
+            continue
+          }
+          try {
+            token = deps.decrypt(account.access_token_encrypted)
+            tokenByAccount.set(post.account_id, token)
+          } catch {
+            tokenByAccount.set(post.account_id, null)
+            summary.errors++
+            continue
+          }
+        }
+        if (!token) {
+          summary.errors++
+          continue
+        }
+        const account = await deps.loadAccount(post.account_id)
+        if (!account) {
+          summary.errors++
+          continue
+        }
+
+        try {
+          const insights = await deps.fetchInsights(account, token, post)
+          await deps.insertSnapshots([mapMetricsToSnapshot(post.id, post.account_id, insights)])
+          summary.synced++
+        } catch (err) {
+          const classified = classifyInsightsError(err)
+          const hasOk = await deps.hasOkSnapshot(post.id)
+
+          if (classified.error_code === 'story_insufficient_viewers') {
+            if (shouldInsertStoryFailureSnapshot(hasOk)) {
+              await deps.insertSnapshots([
+                skippedStorySnapshot(post.id, post.account_id, 'story_insufficient_viewers'),
+              ])
+              summary.skipped++
+            }
+            continue
+          }
+
+          if (classified.error_code === 'media_not_found' || age >= STORY_LIFETIME_MS) {
+            await finalizeStoryWithPreservation(post, deps, summary)
+            continue
+          }
+
+          if (shouldInsertStoryFailureSnapshot(hasOk)) {
+            await deps.insertSnapshots([errorSnapshot(post.id, post.account_id, classified)])
+            summary.errors++
+          }
+          if (classified.fatal) break
+          continue
+        }
+
+        if (action === 'final_sync' && age >= STORY_LIFETIME_MS) {
+          await deps.finalizeStoryMetrics(post.id)
+          summary.finalized++
+        }
+      } catch (err) {
+        console.error(
+          '[insights-sync] active story capture failed:',
+          post.id,
+          err instanceof Error ? err.message : err,
+        )
+        summary.errors++
+      }
+    }
+  } catch (err) {
+    console.error(
+      '[insights-sync] active story sync failed:',
+      err instanceof Error ? err.message : err,
+    )
+    summary.errors++
+  }
+
+  return summary
 }
