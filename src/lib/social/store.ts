@@ -15,9 +15,11 @@ import { YOUTUBE_UPLOAD_BUDGET_MS, YouTubeApiError, type YouTubeOptions } from '
 import {
   type ApiHost,
   createReelContainer,
+  finalizeAlreadyPublishedContainer,
   formatStoryPublishError,
   publishInstagramMedia,
   publishReelContainer,
+  readContainerStatusCode,
   refreshLongLivedToken,
   waitForReelContainer,
 } from './instagram'
@@ -107,12 +109,25 @@ export const REEL_INLINE_WAIT_MS = 40_000
  * after `reelWaitMs` stay in 'publishing' with their container_id; the cron resumes them.
  * YouTube uses `youtubeBudgetMs` (default YOUTUBE_UPLOAD_BUDGET_MS), not the reel wait.
  */
+async function persistPublishingContainer(postId: string, containerId: string) {
+  const { data, error } = await supabaseAdmin()
+    .from('gaveho_social_posts')
+    .update({ container_id: containerId, container_created_at: new Date().toISOString() })
+    .eq('id', postId)
+    .eq('status', 'publishing')
+    .select('id')
+  if (error) throw error
+  if (!data?.length) throw new Error('Could not save the Instagram container id.')
+}
+
 export async function publishClaimedPost(
   post: ClaimedPost,
   opts: { reelWaitMs?: number; youtubeBudgetMs?: number } = {},
 ): Promise<PublishResult> {
   const db = supabaseAdmin()
   let platform: string | null = post.platform ?? null
+  let metaPublished = false
+  let liveContainerId: string | null = post.container_id ?? null
   try {
     platform = platform ?? (await accountPlatform(post.account_id))
     if (platform === 'tiktok') return await publishTikTokClaimed(post, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
@@ -125,7 +140,10 @@ export async function publishClaimedPost(
     if (post.media_type === 'reel') {
       let containerId = post.container_id ?? null
       if (containerId && post.container_created_at && Date.now() - new Date(post.container_created_at).getTime() > CONTAINER_TTL_MS) {
-        throw new Error('Instagram media container expired before the video finished processing. Retry to upload again.')
+        const expiredStatus = await readContainerStatusCode(api, containerId).catch(() => undefined)
+        if (expiredStatus !== 'PUBLISHED') {
+          throw new Error('Instagram media container expired before the video finished processing. Retry to upload again.')
+        }
       }
       if (!containerId) {
         containerId = await createReelContainer({
@@ -137,19 +155,46 @@ export async function publishClaimedPost(
           thumbOffset: post.thumb_offset,
           shareToFeed: post.share_to_feed ?? true,
         })
-        const { error } = await db
-          .from('gaveho_social_posts')
-          .update({ container_id: containerId, container_created_at: new Date().toISOString() })
-          .eq('id', post.id)
-          .eq('status', 'publishing')
-        if (error) throw error
+        await persistPublishingContainer(post.id, containerId)
       }
+      liveContainerId = containerId
       const state = await waitForReelContainer(api, containerId, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
       if (state === 'in_progress') {
         await db.from('gaveho_social_posts').update({ last_attempt_at: new Date().toISOString() }).eq('id', post.id).eq('status', 'publishing')
         return { id: post.id, status: 'publishing', containerId, message: 'Instagram is still processing the video; the publisher cron will finish it (runs every 15 minutes).' }
       }
-      result = await publishReelContainer({ ...api, igUserId: account.ig_user_id!, containerId })
+      if (state === 'published') {
+        metaPublished = true
+        result = await finalizeAlreadyPublishedContainer({
+          ...api,
+          igUserId: account.ig_user_id!,
+          containerId,
+          kind: 'reel',
+          containerCreatedAt: post.container_created_at,
+        })
+      } else {
+        try {
+          result = await publishReelContainer({ ...api, igUserId: account.ig_user_id!, containerId })
+          metaPublished = true
+        } catch (cause) {
+          const status = await readContainerStatusCode(api, containerId).catch(() => undefined)
+          if (status === 'PUBLISHED') {
+            metaPublished = true
+            result = await finalizeAlreadyPublishedContainer({
+              ...api,
+              igUserId: account.ig_user_id!,
+              containerId,
+              kind: 'reel',
+              containerCreatedAt: post.container_created_at,
+            })
+          } else if (status == null) {
+            await db.from('gaveho_social_posts').update({ last_attempt_at: new Date().toISOString() }).eq('id', post.id).eq('status', 'publishing')
+            return { id: post.id, status: 'publishing', containerId, message: 'Instagram publish result is unconfirmed; the publisher cron will finish it (runs every 15 minutes).' }
+          } else {
+            throw cause
+          }
+        }
+      }
     } else if (post.media_type === 'story') {
       const outcome = await advanceStoryPublish({
         api: { ...api, igUserId: account.ig_user_id! },
@@ -158,14 +203,11 @@ export async function publishClaimedPost(
         containerCreatedAt: post.container_created_at,
         waitMs: opts.reelWaitMs ?? REEL_INLINE_WAIT_MS,
         onContainerCreated: async (containerId) => {
-          const { error } = await db
-            .from('gaveho_social_posts')
-            .update({ container_id: containerId, container_created_at: new Date().toISOString() })
-            .eq('id', post.id)
-            .eq('status', 'publishing')
-          if (error) throw error
+          liveContainerId = containerId
+          await persistPublishingContainer(post.id, containerId)
         },
       })
+      liveContainerId = outcome.containerId
       if (outcome.state === 'in_progress') {
         await db.from('gaveho_social_posts').update({ last_attempt_at: new Date().toISOString() }).eq('id', post.id).eq('status', 'publishing')
         return {
@@ -177,13 +219,21 @@ export async function publishClaimedPost(
             : 'Instagram is still processing the story; the publisher cron will finish it (runs every 15 minutes).',
         }
       }
+      metaPublished = true
       result = { mediaId: outcome.mediaId, permalink: outcome.permalink }
     } else {
       result = await publishInstagramMedia({ ...api, igUserId: account.ig_user_id!, imageUrls: post.media_urls, caption: post.caption })
+      metaPublished = true
     }
     const { error } = await db
       .from('gaveho_social_posts')
-      .update({ status: 'published', published_media_id: result.mediaId, published_permalink: result.permalink, published_at: new Date().toISOString(), error: null })
+      .update({
+        status: 'published',
+        published_media_id: result.mediaId || null,
+        published_permalink: result.permalink,
+        published_at: new Date().toISOString(),
+        error: null,
+      })
       .eq('id', post.id)
       .eq('status', 'publishing')
     if (error) throw error
@@ -192,6 +242,20 @@ export async function publishClaimedPost(
     const message =
       post.media_type === 'story' ? formatStoryPublishError(cause) : cause instanceof Error ? cause.message : 'Publishing failed.'
     console.error('[social] publish failed', { postId: post.id, message })
+    // Meta already accepted the Story/Reel: keep container_id so retry finalizes instead of posting again.
+    if (metaPublished && (post.media_type === 'story' || post.media_type === 'reel')) {
+      await db
+        .from('gaveho_social_posts')
+        .update({ last_attempt_at: new Date().toISOString(), error: message.slice(0, 1000) })
+        .eq('id', post.id)
+        .eq('status', 'publishing')
+      return {
+        id: post.id,
+        status: 'publishing',
+        containerId: liveContainerId ?? post.container_id ?? 'published',
+        message: 'Instagram already published this post; the publisher cron will save the result (runs every 15 minutes).',
+      }
+    }
     // Drop container; for YouTube clear session only when the upload did not already complete
     // (completed upload + DB finalize failure must keep session URI for idempotent resume).
     const clearYouTubeSession = shouldClearYouTubeSessionOnPublishFailure(platform, cause)

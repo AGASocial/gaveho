@@ -117,8 +117,12 @@ export async function downloadImage(rawUrl: string) {
   return (await safeDownload(rawUrl, { maxBytes: MAX_SOURCE_BYTES, timeoutMs: 15_000, label: 'Image', acceptContentType: imageTypeOk })).bytes
 }
 
-async function downloadVideo(rawUrl: string) {
-  return (await safeDownload(rawUrl, { maxBytes: MAX_VIDEO_BYTES, timeoutMs: 120_000, label: 'Video', acceptContentType: videoTypeOk })).bytes
+export function maxVideoIngestBytes(kind: VideoInspectKind = 'reel') {
+  return kind === 'story' ? MAX_STORY_VIDEO_BYTES : MAX_VIDEO_BYTES
+}
+
+async function downloadVideo(rawUrl: string, kind: VideoInspectKind = 'reel') {
+  return (await safeDownload(rawUrl, { maxBytes: maxVideoIngestBytes(kind), timeoutMs: 120_000, label: 'Video', acceptContentType: videoTypeOk })).bytes
 }
 
 /** HEADs a stored object in the public bucket: size and content type, or null when missing. */
@@ -217,8 +221,8 @@ export const videoPathRe = /^reels\/\d{4}\/\d{2}\/[0-9a-f-]{36}\.(mp4|mov)$/
 /** Accepts a public https URL or base64 ({data, contentType}); validates (no transcoding) and stores the video as-is. */
 export async function ingestVideo(video: VideoInput, kind: VideoInspectKind = 'reel'): Promise<{ mediaUrl: string; mediaPath: string; info: VideoInfo }> {
   let source: Buffer
-  if (typeof video === 'string') source = await downloadVideo(video)
-  else if (video && typeof video === 'object' && typeof video.url === 'string') source = await downloadVideo(video.url)
+  if (typeof video === 'string') source = await downloadVideo(video, kind)
+  else if (video && typeof video === 'object' && typeof video.url === 'string') source = await downloadVideo(video.url, kind)
   else if (video && typeof video === 'object' && typeof video.data === 'string') {
     if (typeof video.contentType === 'string' && !['video/mp4', 'video/quicktime'].includes(video.contentType)) {
       throw new Error('contentType must be video/mp4 or video/quicktime.')

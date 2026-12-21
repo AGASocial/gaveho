@@ -37,11 +37,16 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
       // A stuck row keeps its container / TikTok publish_id / YouTube session so the retry resumes.
       // Fresh claim from draft/scheduled/failed clears YouTube session and resets publish_attempts
       // so a post is never permanently dead after the attempt ceiling.
+      // Instagram Stories/Reels keep container_id: if Meta already published, retry must finalize
+      // that container instead of creating a new one.
       ...(stale
         ? { publish_attempts: (current.publish_attempts ?? 0) + 1 }
         : {
-            container_id: null,
-            container_created_at: null,
+            ...(current.platform !== 'tiktok' &&
+            current.platform !== 'youtube' &&
+            (current.media_type === 'story' || current.media_type === 'reel')
+              ? {}
+              : { container_id: null, container_created_at: null }),
             ...(current.platform === 'youtube'
               ? YOUTUBE_FRESH_CLAIM_RESET
               : { publish_attempts: (current.publish_attempts ?? 0) + 1 }),

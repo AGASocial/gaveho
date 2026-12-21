@@ -255,6 +255,12 @@ test('insights metric list uses views (not impressions/plays) and reel extras', 
   assert.deepEqual(reel, [...MEDIA_INSIGHTS_METRICS, ...REEL_INSIGHTS_EXTRA_METRICS])
   assert.ok(reel.includes('ig_reels_avg_watch_time'))
   assert.ok(reel.includes('ig_reels_video_view_total_time'))
+
+  const story = insightsMetricsForMediaType('story')
+  assert.deepEqual(story, ['views', 'reach', 'replies', 'navigation', 'shares', 'total_interactions'])
+  assert.ok(!story.includes('likes'))
+  assert.ok(!story.includes('comments'))
+  assert.ok(!story.includes('saved'))
 })
 
 test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 502; never leaks raw message', () => {

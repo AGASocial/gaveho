@@ -59,9 +59,25 @@ test('stories: one jpeg or mp4/mov, caption optional even when publishing', () =
   assert.equal(parseCreatePost({ ...photo, mediaUrls: [prefix + 'a.jpg', prefix + 'b.jpg'] }, prefix, now).ok, false)
   assert.equal(parseCreatePost({ ...photo, mediaUrls: [prefix + 'posts/a.png'] }, prefix, now).ok, false)
   const missing = parseCreatePost({ ...photo, mediaUrls: [] }, prefix, now)
-  if (!missing.ok) assert.match(missing.error, /photo or a video/)
+  if (!missing.ok) {
+    assert.match(missing.error, /photo or a video/)
+    assert.equal(missing.status, 400)
+  }
   const many = parseCreatePost({ ...photo, mediaUrls: [prefix + 'a.jpg', prefix + 'b.jpg'] }, prefix, now)
-  if (!many.ok) assert.match(many.error, /single photo or a single video/)
+  if (!many.ok) {
+    assert.match(many.error, /single photo or a single video/)
+    assert.equal(many.status, 400)
+  }
+  const cross = parseCreatePost(
+    { ...photo, alsoAccountIds: ['22222222-2222-4222-8222-222222222222'] },
+    prefix,
+    now,
+  )
+  assert.equal(cross.ok, false)
+  if (!cross.ok) {
+    assert.equal(cross.status, 400)
+    assert.match(cross.error, /cross-posted/)
+  }
 })
 
 test('parseCreatePost validates metadata (admin create path)', () => {

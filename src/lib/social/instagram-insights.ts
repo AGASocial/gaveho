@@ -41,11 +41,31 @@ export const REEL_INSIGHTS_EXTRA_METRICS = [
   'ig_reels_video_view_total_time',
 ] as const
 
+/** Story metrics (FEED likes/comments/saved are incompatible with STORY). */
+export const STORY_INSIGHTS_METRICS = [
+  'views',
+  'reach',
+  'replies',
+  'navigation',
+  'shares',
+  'total_interactions',
+] as const
+
+/** Story fallback when Meta rejects the full Story metric list. */
+export const CORE_STORY_INSIGHTS_METRICS = ['views', 'reach', 'replies'] as const
+
 export function insightsMetricsForMediaType(mediaType: string): string[] {
   if (mediaType === 'reel') {
     return [...MEDIA_INSIGHTS_METRICS, ...REEL_INSIGHTS_EXTRA_METRICS]
   }
+  if (mediaType === 'story') {
+    return [...STORY_INSIGHTS_METRICS]
+  }
   return [...MEDIA_INSIGHTS_METRICS]
+}
+
+export function insightsFallbackMetricsForMediaType(mediaType: string): string[] {
+  return mediaType === 'story' ? [...CORE_STORY_INSIGHTS_METRICS] : [...CORE_MEDIA_INSIGHTS_METRICS]
 }
 
 /** True when Meta rejects the request because a requested metric is unsupported for that media. */
@@ -122,6 +142,8 @@ export type InstagramInsights = {
     saved?: number
     shares?: number
     total_interactions?: number
+    replies?: number
+    navigation?: number
     ig_reels_avg_watch_time?: number
     ig_reels_video_view_total_time?: number
   }
@@ -236,7 +258,7 @@ export async function fetchInstagramMediaInsights(
   mediaType: string,
 ): Promise<InstagramInsights> {
   const metrics = insightsMetricsForMediaType(mediaType)
-  const core = [...CORE_MEDIA_INSIGHTS_METRICS]
+  const core = insightsFallbackMetricsForMediaType(mediaType)
 
   try {
     const response = await requestMediaInsights(api, mediaId, metrics)

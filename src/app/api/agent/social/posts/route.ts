@@ -184,7 +184,7 @@ export async function POST(request: Request) {
   // Validate everything except the media first, so bad requests do not upload anything.
   const placeholders = reel || (story && video) ? [`${prefix}pending-0.mp4`] : images.map((_, i) => `${prefix}pending-${i}.jpg`)
   const precheck = parseCreatePost({ ...candidate, mediaUrls: placeholders, coverUrl: cover ? `${prefix}pending-cover.jpg` : null }, prefix)
-  if (!precheck.ok) return err(422, precheck.error.replace('Invalid mode.', "mode must be 'draft', 'schedule' or 'publish_now'.").replace('thumbOffset', 'thumb_offset').replace('shareToFeed', 'share_to_feed'))
+  if (!precheck.ok) return err(precheck.status, precheck.error.replace('Invalid mode.', "mode must be 'draft', 'schedule' or 'publish_now'.").replace('thumbOffset', 'thumb_offset').replace('shareToFeed', 'share_to_feed'))
 
   const mediaUrls: string[] = []
   let coverUrl: string | null = null
@@ -239,7 +239,7 @@ export async function POST(request: Request) {
         }
       : candidate.youtube
   const parsed = parseCreatePost({ ...candidate, tiktok: tiktokInput, youtube: youtubeInput, mediaUrls, coverUrl }, prefix)
-  if (!parsed.ok) return err(422, parsed.error)
+  if (!parsed.ok) return err(parsed.status, parsed.error)
   try {
     // Extra accounts are queued for the cron (never published inline), so one request publishes inline at most once.
     // YouTube uploads are resumable; give inline attempt a solid budget, cron finishes the rest.

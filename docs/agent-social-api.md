@@ -305,7 +305,7 @@ curl -s -X POST "$GAVEHO/api/agent/social/posts" \
 
 | field | type | notes |
 | --- | --- | --- |
-| `caption` | string | ≤ 2200 chars; required (non-empty) when the resulting status is `scheduled`. Only on `draft` / `scheduled`. |
+| `caption` | string | ≤ 2200 chars; required (non-empty) when the resulting status is `scheduled`, unless `media_type` is `story`. Only on `draft` / `scheduled`. |
 | `scheduled_at` | ISO 8601 or `null` | Must be at least 1 minute in the future. Set to `null` to move a scheduled post back to draft. Only on `draft` / `scheduled`. |
 | `status` | `draft` \| `scheduled` | Pause (`draft`) or schedule a draft. Only on `draft` / `scheduled`. |
 | `metadata` | object or `null` | Allowed on **any** status (including `published` / `publishing` / `failed`) so you can backfill. See semantics below. |
@@ -323,7 +323,7 @@ on those statuses succeeds (and is independent of publisher claim races).
 - `metadata_replace` without `metadata` → `422`.
 
 Unknown fields return `422`. At least one field must be provided. For editable fields, the final
-resulting state is validated: `scheduled` always requires a non-null future `scheduled_at` and a caption.
+resulting state is validated: `scheduled` always requires a non-null future `scheduled_at` and a caption, unless `media_type` is `story`.
 
 Editable-field updates are race-safe: if the scheduler picks up the post between load and PATCH, you get `409`.
 **Combined patches** (caption/status + metadata) apply **editable fields first**, then metadata — so a `409`
@@ -418,6 +418,8 @@ Images/carousels and reels:
 Reels also request:
 - `ig_reels_avg_watch_time`
 - `ig_reels_video_view_total_time`
+
+Stories request Story metrics (`views`, `reach`, `replies`, `navigation`, `shares`, `total_interactions`). If Meta rejects that list, the fallback is `views`, `reach`, `replies` — not Feed metrics such as likes/comments/saved. Story insights are only available for 24 hours.
 
 ```bash
 curl -s "$GAVEHO/api/agent/social/posts/{id}/insights" \

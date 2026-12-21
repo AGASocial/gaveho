@@ -310,6 +310,17 @@ export function SocialPublisher() {
                 onClick={() => {
                   setPostType(t)
                   if (t !== 'reel') setAlsoIds([])
+                  if (t === 'story') {
+                    setMedia((m) => m.slice(0, 1))
+                    setVideo((v) =>
+                      v &&
+                      v.info.durationSeconds >= 3 &&
+                      v.info.durationSeconds <= 60 &&
+                      v.info.sizeBytes <= MAX_STORY_VIDEO_BYTES
+                        ? v
+                        : null,
+                    )
+                  }
                 }}
               >
                 {t === 'image' ? 'Image / carousel' : t === 'story' ? 'Story' : primaryTikTok || primaryYouTube ? 'Video' : 'Reel'}
@@ -321,7 +332,25 @@ export function SocialPublisher() {
             <div className="space-y-3">
               <div className="flex gap-2" role="radiogroup" aria-label="story media">
                 {(['photo', 'video'] as const).map((k) => (
-                  <Button key={k} type="button" size="sm" variant={storyKind === k ? 'default' : 'outline'} onClick={() => setStoryKind(k)}>
+                  <Button
+                    key={k}
+                    type="button"
+                    size="sm"
+                    variant={storyKind === k ? 'default' : 'outline'}
+                    onClick={() => {
+                      setStoryKind(k)
+                      if (k === 'video') {
+                        setVideo((v) =>
+                          v &&
+                          v.info.durationSeconds >= 3 &&
+                          v.info.durationSeconds <= 60 &&
+                          v.info.sizeBytes <= MAX_STORY_VIDEO_BYTES
+                            ? v
+                            : null,
+                        )
+                      }
+                    }}
+                  >
                     {k === 'photo' ? 'Photo' : 'Video'}
                   </Button>
                 ))}

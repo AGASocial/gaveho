@@ -9,6 +9,8 @@ import {
 import { type ClaimedPost, publishClaimedPost } from './store'
 import { defaultTikTokMode } from './tiktok'
 import { resolveYouTubeTitle, type YouTubeOptions } from './youtube'
+import { isStoryVideoUrl } from './instagram'
+import { httpReader, inspectVideo, VideoError } from './video'
 import { storyPlatformError, type CreatePostInput } from './validation'
 
 export const POST_LIST_COLUMNS =
@@ -19,6 +21,16 @@ export const POST_LIST_COLUMNS_WITH_METADATA = `${POST_LIST_COLUMNS},metadata`
 export class PostError extends Error {
   constructor(readonly status: number, message: string) {
     super(message)
+  }
+}
+
+/** Reject stored Story videos that exceed 3–60 s or 100 MB (admin create reuses already-uploaded URLs). */
+export async function enforceStoryVideoLimits(mediaUrl: string) {
+  if (!isStoryVideoUrl(mediaUrl)) return
+  try {
+    await inspectVideo(await httpReader(mediaUrl), 'story')
+  } catch (e) {
+    throw new PostError(422, e instanceof VideoError ? e.message : 'Could not read the story video.')
   }
 }
 
@@ -44,6 +56,7 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
   if (input.mediaType === 'story') {
     const storyErr = storyPlatformError(account.platform)
     if (storyErr) throw new PostError(400, storyErr)
+    await enforceStoryVideoLimits(input.mediaUrls[0])
   }
   if ((tiktok || youtube) && input.mediaType !== 'reel') {
     throw new PostError(422, `${tiktok ? 'TikTok' : 'YouTube'} accounts only take videos (type reel).`)
@@ -161,6 +174,9 @@ export async function createSocialPosts(
   deps: CreateSocialPostsDeps = {},
 ): Promise<AccountOutcome[]> {
   const createOne = deps.createOne ?? createSocialPost
+  if (input.mediaType === 'story' && input.alsoAccountIds.some((id) => id !== input.accountId)) {
+    throw new PostError(400, 'Stories cannot be cross-posted with alsoAccountIds; publish the story on one Instagram account.')
+  }
   const ids = [input.accountId, ...input.alsoAccountIds.filter((id) => id !== input.accountId)]
   const data =
     (await (deps.loadAccounts

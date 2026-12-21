@@ -7,6 +7,7 @@ import {
   formatStoryPublishError,
   isStoryVideoUrl,
   MetaApiError,
+  waitForReelContainer,
   waitForStoryContainer,
 } from './instagram'
 import { advanceStoryPublish } from './story-publish'
@@ -160,6 +161,167 @@ test('formatStoryPublishError mentions a professional account on permission fail
   const msg = formatStoryPublishError(new MetaApiError(200, 'Permissions error'))
   assert.match(msg, /Business or professional Instagram account/)
   assert.equal(formatStoryPublishError(new Error('timeout')), 'timeout')
+  assert.equal(
+    formatStoryPublishError(new MetaApiError(10, '(#10) An unexpected error has occurred')),
+    'Meta API error 10: (#10) An unexpected error has occurred',
+  )
+  assert.equal(
+    formatStoryPublishError(new MetaApiError(100, 'Unsupported get request. Object with ID does not exist')),
+    'Meta API error 100: Unsupported get request. Object with ID does not exist',
+  )
+})
+
+test('waitForStoryContainer returns published without treating it as ready-to-publish', async () => {
+  mockGraph(() => ({ json: { status_code: 'PUBLISHED' } }))
+  assert.equal(await waitForStoryContainer({ token: 'tok', host: 'instagram' }, 'c1', 1000, 1, true), 'published')
+})
+
+test('advanceStoryPublish: PUBLISHED container finalizes and never calls media_publish', async () => {
+  const calls = mockGraph((call) => {
+    if (call.method === 'POST' && call.url.endsWith('/media')) return { json: { id: 'should-not-create' } }
+    if (call.url.includes('status_code')) return { json: { status_code: 'PUBLISHED' } }
+    if (call.url.includes('/media_publish')) return { json: { id: 'should-not-republish' } }
+    if (call.url.includes('/stories')) {
+      return { json: { data: [{ id: 'story-media-9', permalink: 'https://instagram.com/stories/x/9', timestamp: '2026-12-20T18:00:00+0000' }] } }
+    }
+    if (call.url.includes('fields=id,permalink')) return { json: { id: 'story-media-9', permalink: 'https://instagram.com/stories/x/9' } }
+    return { json: {} }
+  })
+  const resumed = await advanceStoryPublish({
+    api: { token: 'tok', host: 'instagram', igUserId: '1784' },
+    mediaUrl: 'https://cdn.example/posts/a.jpg',
+    containerId: 'ctr-published',
+    containerCreatedAt: '2026-12-20T17:59:00.000Z',
+    waitMs: 1000,
+  })
+  assert.equal(resumed.state, 'published')
+  if (resumed.state === 'published') {
+    assert.equal(resumed.mediaId, 'story-media-9')
+    assert.equal(resumed.permalink, 'https://instagram.com/stories/x/9')
+  }
+  assert.equal(
+    calls.some((c) => c.url.includes('/media_publish')),
+    false,
+  )
+  assert.equal(
+    calls.some((c) => c.method === 'POST' && c.url.endsWith('/media')),
+    false,
+  )
+})
+
+test('advanceStoryPublish: PUBLISHED without lookup still skips media_publish', async () => {
+  const calls = mockGraph((call) => {
+    if (call.url.includes('status_code')) return { json: { status_code: 'PUBLISHED' } }
+    if (call.url.includes('/media_publish')) return { json: { id: 'dup' } }
+    if (call.url.includes('/stories')) return { json: { data: [] } }
+    return { json: {} }
+  })
+  const resumed = await advanceStoryPublish({
+    api: { token: 'tok', host: 'instagram', igUserId: '1784' },
+    mediaUrl: 'https://cdn.example/posts/a.jpg',
+    containerId: 'ctr-published',
+    containerCreatedAt: new Date().toISOString(),
+    waitMs: 1000,
+  })
+  assert.equal(resumed.state, 'published')
+  if (resumed.state === 'published') {
+    assert.equal(resumed.mediaId, '')
+    assert.equal(resumed.permalink, null)
+  }
+  assert.equal(
+    calls.some((c) => c.url.includes('/media_publish')),
+    false,
+  )
+})
+
+test('waitForReelContainer returns published so resume cannot media_publish again', async () => {
+  mockGraph(() => ({ json: { status_code: 'PUBLISHED' } }))
+  assert.equal(await waitForReelContainer({ token: 'tok', host: 'instagram' }, 'reel-c', 1000, 1), 'published')
+})
+
+test('advanceStoryPublish: media_publish error after Meta PUBLISHED finalizes without a second publish', async () => {
+  let publishCalls = 0
+  const calls = mockGraph((call) => {
+    if (call.url.includes('/media_publish')) {
+      publishCalls += 1
+      return { status: 500, json: { error: { message: 'upstream timeout', code: 2 } } }
+    }
+    if (call.url.includes('status_code')) {
+      return { json: { status_code: publishCalls ? 'PUBLISHED' : 'FINISHED' } }
+    }
+    if (call.url.includes('/stories')) {
+      return { json: { data: [{ id: 'story-media-2', permalink: 'https://instagram.com/stories/x/2', timestamp: '2026-12-20T18:00:00+0000' }] } }
+    }
+    if (call.url.includes('fields=id,permalink')) return { json: { id: 'story-media-2', permalink: 'https://instagram.com/stories/x/2' } }
+    return { json: {} }
+  })
+  const resumed = await advanceStoryPublish({
+    api: { token: 'tok', host: 'instagram', igUserId: '1784' },
+    mediaUrl: 'https://cdn.example/posts/a.jpg',
+    containerId: 'ctr-finished',
+    containerCreatedAt: '2026-12-20T17:59:00.000Z',
+    waitMs: 1000,
+  })
+  assert.equal(resumed.state, 'published')
+  if (resumed.state === 'published') assert.equal(resumed.mediaId, 'story-media-2')
+  assert.equal(publishCalls, 1)
+  assert.equal(
+    calls.filter((c) => c.url.includes('/media_publish')).length,
+    1,
+  )
+})
+
+test('advanceStoryPublish: unreadable status after media_publish keeps the container', async () => {
+  let publishCalls = 0
+  mockGraph((call) => {
+    if (call.url.includes('/media_publish')) {
+      publishCalls += 1
+      return { status: 500, json: { error: { message: 'upstream timeout', code: 2 } } }
+    }
+    if (call.url.includes('status_code')) {
+      if (publishCalls) return { status: 500, json: { error: { message: 'status unavailable', code: 2 } } }
+      return { json: { status_code: 'FINISHED' } }
+    }
+    return { json: {} }
+  })
+  const resumed = await advanceStoryPublish({
+    api: { token: 'tok', host: 'instagram', igUserId: '1784' },
+    mediaUrl: 'https://cdn.example/posts/a.jpg',
+    containerId: 'ctr-keep',
+    containerCreatedAt: new Date().toISOString(),
+    waitMs: 1000,
+  })
+  assert.equal(resumed.state, 'in_progress')
+  if (resumed.state === 'in_progress') assert.equal(resumed.containerId, 'ctr-keep')
+  assert.equal(publishCalls, 1)
+})
+
+test('advanceStoryPublish: expired PUBLISHED container finalizes instead of creating a new Story', async () => {
+  const calls = mockGraph((call) => {
+    if (call.method === 'POST' && call.url.endsWith('/media')) return { json: { id: 'should-not-create' } }
+    if (call.url.includes('status_code')) return { json: { status_code: 'PUBLISHED' } }
+    if (call.url.includes('/media_publish')) return { json: { id: 'should-not-republish' } }
+    if (call.url.includes('/stories')) return { json: { data: [] } }
+    return { json: {} }
+  })
+  const resumed = await advanceStoryPublish({
+    api: { token: 'tok', host: 'instagram', igUserId: '1784' },
+    mediaUrl: 'https://cdn.example/posts/a.jpg',
+    containerId: 'ctr-old',
+    containerCreatedAt: '2026-12-01T00:00:00.000Z',
+    waitMs: 1000,
+  })
+  assert.equal(resumed.state, 'published')
+  assert.equal(
+    calls.some((c) => c.url.includes('/media_publish') || (c.method === 'POST' && c.url.endsWith('/media'))),
+    false,
+  )
+})
+
+test('admin Story/Reel retry keeps container_id so a published container is not replaced', () => {
+  const src = readFileSync(path.join(process.cwd(), 'src/app/api/admin/social/posts/[id]/publish/route.ts'), 'utf8')
+  assert.match(src, /current\.media_type === 'story' \|\| current\.media_type === 'reel'/)
+  assert.match(src, /container_id: null/)
 })
 
 test('stories migration allows media_type story and reclaims in-flight story containers', () => {
