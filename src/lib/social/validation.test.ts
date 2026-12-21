@@ -49,6 +49,37 @@ test('reels: one mp4/mov video, optional cover/thumb offset, share_to_feed defau
   assert.equal(parseCreatePost({ ...base, mediaUrls: [prefix + 'reels/v.mp4'] }, prefix, now).ok, false)
 })
 
+test('stories: one jpeg or mp4/mov, caption optional even when publishing', () => {
+  const photo = { ...base, mediaType: 'story', mediaUrls: [prefix + 'posts/a.jpg'], caption: '', mode: 'now' }
+  const okPhoto = parseCreatePost(photo, prefix, now)
+  assert.ok(okPhoto.ok && okPhoto.value.mediaType === 'story' && okPhoto.value.caption === '')
+  const video = parseCreatePost({ ...photo, mediaUrls: [prefix + 'reels/2026/11/v.mp4'], mode: 'schedule', scheduledAt: '2026-11-03T00:00:00Z' }, prefix, now)
+  assert.ok(video.ok && video.value.mediaType === 'story')
+  assert.equal(parseCreatePost({ ...photo, mediaUrls: [] }, prefix, now).ok, false)
+  assert.equal(parseCreatePost({ ...photo, mediaUrls: [prefix + 'a.jpg', prefix + 'b.jpg'] }, prefix, now).ok, false)
+  assert.equal(parseCreatePost({ ...photo, mediaUrls: [prefix + 'posts/a.png'] }, prefix, now).ok, false)
+  const missing = parseCreatePost({ ...photo, mediaUrls: [] }, prefix, now)
+  if (!missing.ok) {
+    assert.match(missing.error, /photo or a video/)
+    assert.equal(missing.status, 400)
+  }
+  const many = parseCreatePost({ ...photo, mediaUrls: [prefix + 'a.jpg', prefix + 'b.jpg'] }, prefix, now)
+  if (!many.ok) {
+    assert.match(many.error, /single photo or a single video/)
+    assert.equal(many.status, 400)
+  }
+  const cross = parseCreatePost(
+    { ...photo, alsoAccountIds: ['22222222-2222-4222-8222-222222222222'] },
+    prefix,
+    now,
+  )
+  assert.equal(cross.ok, false)
+  if (!cross.ok) {
+    assert.equal(cross.status, 400)
+    assert.match(cross.error, /cross-posted/)
+  }
+})
+
 test('parseCreatePost validates metadata (admin create path)', () => {
   const good = parseCreatePost({ ...base, metadata: { producer: 'claude', tags: ['a'] } }, prefix, now)
   assert.equal(good.ok, true)

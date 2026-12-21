@@ -5,7 +5,7 @@ import { createSocialPosts, listSocialPosts, multiStatus, outcomeStatus, PostErr
 import { socialMediaPrefix } from '@/lib/social/store'
 import { parseCreatePost } from '@/lib/social/validation'
 
-export const maxDuration = 60
+export const maxDuration = 300
 
 export async function GET() {
   const guard = await requireAdminApi()
@@ -21,7 +21,7 @@ export async function POST(request: Request) {
   const admin = await requireAdminApi()
   if (admin instanceof NextResponse) return admin
   const parsed = parseCreatePost(await request.json().catch(() => null), socialMediaPrefix())
-  if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 422, headers: noStoreHeaders })
+  if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: parsed.status, headers: noStoreHeaders })
   try {
     // Instagram publishes inline with a short reel wait; TikTok and extra accounts are queued for the cron so
     // the request stays well inside maxDuration (no row left in 'publishing' without a container).

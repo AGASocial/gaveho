@@ -52,7 +52,7 @@ Returns `id, label, username, platform, api_host, is_active, caption_voice, ...`
 | field | type | notes |
 | --- | --- | --- |
 | `account` | string | username (`gaveho_ai`, `cadenza.ops`, `@` optional), label, or account id |
-| `caption` | string | ≤ 2200 chars; required unless `mode` is `draft` |
+| `caption` | string | ≤ 2200 chars; required unless `mode` is `draft` or `type` is `story` (Meta ignores captions on Stories) |
 | `images` | array (1–10) | each item is a public `https://` URL (string or `{ "url" }`), `{ "media_path": "agent/…" }` from a [direct upload](#large-files-direct-upload), or `{ "data": "<base64>", "contentType": "image/png" }`. 2 or more images make a carousel. |
 | `mode` | `draft` \| `schedule` \| `publish_now` | default `draft` |
 | `scheduled_at` | ISO 8601 | required for `schedule`; must be at least 1 minute in the future |
@@ -111,9 +111,48 @@ curl -sS -X POST "$BASE/api/agent/social/posts" -H "Authorization: Bearer $KEY" 
 
 Publishing a reel: we create a `REELS` container, then poll Meta's `status_code` for up to ~60 s.
 
-- `201` + `permalink`: published.
+- `201` + `permalink`: published. Once Meta marks the container `PUBLISHED`, the post is saved as published even if the media id is unknown. `media_id` is taken only from the `media_publish` response (or a previously stored id). It is never inferred from the account media list. If the id is missing, `media_id` is `null` and insights are skipped.
 - `202` + `status: "publishing"`: Meta is still processing the video. The post keeps its `container_id`; the publisher cron (every 15 min) resumes polling and publishes it. Check with `GET /api/agent/social/posts`.
-- `502` + `error`: Meta returned `ERROR`/`EXPIRED` (or another failure). The post is `failed`; containers older than ~23 h are treated as expired.
+- `502` + `error`: Meta returned `ERROR`/`EXPIRED` (or another failure). The post is `failed`. After ~23 h we re-check the container: `PUBLISHED` (or a stored media id) still finalizes the post. Confirmed `ERROR`/`EXPIRED` clears the container so a later retry can upload again. A token error, “object does not exist”, an unreadable container older than 24 h, or any other unconfirmed status marks the post `failed` and **keeps** `container_id`. Check the Instagram account before retrying; retry resumes that container and does not create a new one unless Meta confirms `ERROR`/`EXPIRED`. Transient Graph/network errors keep `publishing` until the 24 h bound.
+
+## Stories
+
+Same endpoint, `POST /api/agent/social/posts`, with `"type": "story"` (alias `media_type`). Instagram only: TikTok or YouTube accounts return **400**. A story is **one** photo or **one** video (multiple images, mixed photo+video, or no media → **400**). `also_accounts` is not supported for stories.
+
+Meta requires a **Business / professional Instagram account** connected with publishing permission (`instagram_content_publish`). If Meta rejects the container for permission or unsupported account type, the post fails with a message that mentions that requirement. **Interactive stickers and links are not supported** via the API (user mentions without a sticker are a Meta feature we do not currently send). Stories expire after 24 hours.
+
+Caption is **optional** for `draft`, `schedule` and `publish_now`. If you send a caption it is stored on the post for the admin list, but it is **not** sent to Meta.
+
+| field | |
+|---|---|
+| `images` / `image_url` / `media_path` (JPEG) | photo story: exactly one image. Same formats and normalization as feed images (stored JPEG, ≤ 2160 px, < 4 MB). 9:16 is recommended. |
+| `video` / `video_url` / `media_path` (MP4/MOV) | video story: exactly one video. Validated like reels, with Story limits: MP4 or MOV, 3–60 s, ≤ 100 MB. Direct upload `media_path` works the same way as Reels, but the Story cap is 100 MB (the signed upload itself still allows up to 300 MB). |
+| `caption` | optional |
+
+```bash
+# Photo story (draft)
+curl -sS -X POST "$GAVEHO/api/agent/social/posts" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"account":"gaveho_ai","type":"story","images":["https://example.com/story.jpg"],"mode":"draft"}'
+
+# Video story via direct upload, publish now, no caption
+curl -sS -X POST "$GAVEHO/api/agent/social/posts" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"account":"gaveho_ai","type":"story","media_path":"agent/<account_id>/<uuid>.mp4","mode":"publish_now"}'
+
+# Schedule a photo story
+curl -sS -X POST "$GAVEHO/api/agent/social/posts" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"account":"gaveho_ai","type":"story","image_url":"https://example.com/story.jpg","mode":"schedule","scheduled_at":"2026-12-22T15:00:00Z"}'
+```
+
+Publishing a story: we create a `STORIES` container (`image_url` or `video_url`), poll `status_code` until `FINISHED` (video processing can outlast the request, same resume-from-cron path as Reels), then `media_publish`.
+
+- `201` + `permalink` / `media_id` when Meta returns them (story permalinks are not always available). Once Meta marks the container `PUBLISHED`, the post is saved as published even if the media id cannot be resolved. Unknown ids are stored as `null`; they are not guessed from `/stories`.
+- `202` + `status: "publishing"`: Meta is still processing. The post keeps `container_id`; the publisher cron resumes it.
+- `502` + `error`: Meta rejected the story or processing failed. Container TTL matches Reels: confirmed `ERROR`/`EXPIRED` may clear the container; an unconfirmed TTL failure keeps `container_id` and asks the operator to check Instagram before retrying.
+
+`GET /api/agent/social/posts` returns `media_type: "story"`. `PATCH` on a draft/scheduled story may leave `caption` empty.
 
 ## Large files: direct upload
 
@@ -127,7 +166,7 @@ straight to Supabase Storage in three steps. Nothing large goes through Vercel.
 | `account` | username, label or id; must be an account your key is allowed to use (`403` otherwise) |
 | `filename` | original file name (informational; the stored name is server-chosen) |
 | `content_type` | `video/mp4`, `video/quicktime` or `image/jpeg` (PNG is not accepted by the bucket: send PNGs as URL/base64, they are converted to JPEG) |
-| `size_bytes` | file size; videos ≤ 300 MB, images ≤ 25 MB |
+| `size_bytes` | file size; videos ≤ 300 MB, images ≤ 25 MB. A Story video is still rejected later if it is over 100 MB. |
 
 Response `201`:
 
@@ -148,7 +187,9 @@ the token in the URL authorizes exactly this one path). The URL is valid for 2 h
 **3. Create the post** with `media_path`. The server checks that the path is under `agent/<account_id>/` of the
 post's account (another account's upload → `403`), that the object exists (`422` if you skipped step 2), and that
 its size is within the limits (videos ≤ 300 MB, images ≤ 25 MB; the declared `size_bytes` is not
-re-checked) and its content type matches the declared one; videos are then validated (MP4/MOV, 3 s–15 min, video track) as above.
+re-checked) and its content type matches the declared one; videos are then validated (MP4/MOV, video track).
+Reel videos: 3 s–15 min, ≤ 300 MB. Story videos: 3–60 s, ≤ 100 MB.
+A Story `media_path` is additionally capped at 100 MB and 3–60 s when the post is created.
 
 ```bash
 export GAVEHO_KEY="<your gsk_ key>"
@@ -266,7 +307,7 @@ curl -s -X POST "$GAVEHO/api/agent/social/posts" \
 
 | field | type | notes |
 | --- | --- | --- |
-| `caption` | string | ≤ 2200 chars; required (non-empty) when the resulting status is `scheduled`. Only on `draft` / `scheduled`. |
+| `caption` | string | ≤ 2200 chars; required (non-empty) when the resulting status is `scheduled`, unless `media_type` is `story`. Only on `draft` / `scheduled`. |
 | `scheduled_at` | ISO 8601 or `null` | Must be at least 1 minute in the future. Set to `null` to move a scheduled post back to draft. Only on `draft` / `scheduled`. |
 | `status` | `draft` \| `scheduled` | Pause (`draft`) or schedule a draft. Only on `draft` / `scheduled`. |
 | `metadata` | object or `null` | Allowed on **any** status (including `published` / `publishing` / `failed`) so you can backfill. See semantics below. |
@@ -284,7 +325,7 @@ on those statuses succeeds (and is independent of publisher claim races).
 - `metadata_replace` without `metadata` → `422`.
 
 Unknown fields return `422`. At least one field must be provided. For editable fields, the final
-resulting state is validated: `scheduled` always requires a non-null future `scheduled_at` and a caption.
+resulting state is validated: `scheduled` always requires a non-null future `scheduled_at` and a caption, unless `media_type` is `story`.
 
 Editable-field updates are race-safe: if the scheduler picks up the post between load and PATCH, you get `409`.
 **Combined patches** (caption/status + metadata) apply **editable fields first**, then metadata — so a `409`
@@ -379,6 +420,8 @@ Images/carousels and reels:
 Reels also request:
 - `ig_reels_avg_watch_time`
 - `ig_reels_video_view_total_time`
+
+Stories request Story metrics (`views`, `reach`, `replies`, `navigation`, `shares`, `total_interactions`). If Meta rejects that list, the fallback is `views`, `reach`, `replies` — not Feed metrics such as likes/comments/saved. Story insights are only available for 24 hours.
 
 ```bash
 curl -s "$GAVEHO/api/agent/social/posts/{id}/insights" \

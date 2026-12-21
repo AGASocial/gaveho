@@ -218,12 +218,75 @@ export async function createReelContainer(input: { token: string; host: ApiHost;
   return id
 }
 
-/** Polls a container until FINISHED or the budget runs out. Throws on ERROR/EXPIRED. */
+export type ContainerPollState = 'finished' | 'published' | 'in_progress'
+
+/** Meta transient / rate-limit codes. Anything else from Graph is treated as a client error. */
+const TRANSIENT_META_CODES = new Set([1, 2, 4, 17, 32, 613, 80004, 9007])
+
+/** True when Graph/network failed without a definitive Meta client error. */
+export function isTransientGraphFailure(cause: unknown): boolean {
+  if (!(cause instanceof MetaApiError)) return true
+  if (TRANSIENT_META_CODES.has(cause.code)) return true
+  return cause.code === 429 || cause.code >= 500
+}
+
+/** True for Meta 4xx-style errors that will not succeed on retry (token, permission, invalid param). */
+export function isDefinitiveMetaClientError(cause: unknown): boolean {
+  return cause instanceof MetaApiError && !isTransientGraphFailure(cause)
+}
+
+/** True when waitFor* reported a container Meta marked ERROR or EXPIRED. */
+export function isDefinitiveContainerProcessingError(cause: unknown): boolean {
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '')
+  return /\((ERROR|EXPIRED)\b/.test(raw)
+}
+
+/** True when the TTL path confirmed Meta marked the container ERROR or EXPIRED. */
+export function isInstagramContainerExpiredError(cause: unknown): boolean {
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '')
+  return /media container expired/i.test(raw)
+}
+
+/** Operator guidance when a Story/Reel container cannot be confirmed after TTL or retry. */
+export const IG_CONTAINER_CHECK_ACCOUNT_ERROR =
+  'Could not confirm whether Instagram already published this Story or Reel. Check the Instagram account before retrying. Retry will resume the existing container and will not upload again unless Meta reports the container as ERROR or EXPIRED.'
+
+export class InstagramContainerKeepError extends Error {
+  constructor(message = IG_CONTAINER_CHECK_ACCOUNT_ERROR) {
+    super(message)
+    this.name = 'InstagramContainerKeepError'
+  }
+}
+
+/** True when publish must fail without clearing container_id. */
+export function isInstagramContainerKeepError(cause: unknown): boolean {
+  if (cause instanceof InstagramContainerKeepError) return true
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '')
+  return /Check the Instagram account before retrying/i.test(raw)
+}
+
+async function pollContainerStatus(api: { token: string; host: ApiHost }, containerId: string) {
+  try {
+    return await metaRequest<{ status_code?: string; status?: string }>(api, `${containerId}?fields=status_code,status`)
+  } catch (cause) {
+    // Resume must not fail the row on a blip: media_publish may already have succeeded.
+    if (isDefinitiveMetaClientError(cause)) throw cause
+    return null
+  }
+}
+
+/** Polls a container until FINISHED, PUBLISHED, or the budget runs out. Throws on ERROR/EXPIRED. */
 export async function waitForReelContainer(api: { token: string; host: ApiHost }, containerId: string, budgetMs: number, intervalMs = 5000) {
   const deadline = Date.now() + budgetMs
   for (;;) {
-    const c = await metaRequest<{ status_code?: string; status?: string }>(api, `${containerId}?fields=status_code,status`)
-    if (c.status_code === 'FINISHED' || c.status_code === 'PUBLISHED') return 'finished' as const
+    const c = await pollContainerStatus(api, containerId)
+    if (!c) {
+      if (Date.now() + intervalMs > deadline) return 'in_progress' as const
+      await new Promise((r) => setTimeout(r, intervalMs))
+      continue
+    }
+    if (c.status_code === 'PUBLISHED') return 'published' as const
+    if (c.status_code === 'FINISHED') return 'finished' as const
     if (c.status_code === 'ERROR' || c.status_code === 'EXPIRED') {
       throw new Error(`Instagram could not process the video (${c.status_code}${c.status ? `: ${c.status}` : ''}). Check codec (H.264/HEVC + AAC), 3 s–15 min, ≤ 300 MB.`)
     }
@@ -232,9 +295,125 @@ export async function waitForReelContainer(api: { token: string; host: ApiHost }
   }
 }
 
+export async function readContainerStatusCode(api: { token: string; host: ApiHost }, containerId: string) {
+  const c = await metaRequest<{ status_code?: string }>(api, `${containerId}?fields=status_code`)
+  return c.status_code
+}
+
+async function readPublishedMedia(
+  api: { token: string; host: ApiHost },
+  mediaId: string,
+  fallbackPermalink: string | null,
+): Promise<{ mediaId: string; permalink: string | null }> {
+  const media = await metaRequest<{ id: string; permalink?: string }>(
+    api,
+    `${encodeURIComponent(mediaId)}?fields=id,permalink`,
+  ).catch(() => ({ id: mediaId, permalink: fallbackPermalink ?? undefined }))
+  return { mediaId: media.id || mediaId, permalink: media.permalink ?? fallbackPermalink }
+}
+
+/**
+ * Finalize a container Meta already marked PUBLISHED. Never calls media_publish.
+ * Uses only the media id stored from the media_publish response. Does not infer an id
+ * from /stories or /media — a wrong id would point insights at another post.
+ */
+export async function finalizeAlreadyPublishedContainer(input: {
+  token: string
+  host: ApiHost
+  publishedMediaId?: string | null
+  publishedPermalink?: string | null
+}): Promise<{ mediaId: string; permalink: string | null }> {
+  if (input.publishedMediaId) {
+    return readPublishedMedia({ token: input.token, host: input.host }, input.publishedMediaId, input.publishedPermalink ?? null)
+  }
+  return { mediaId: '', permalink: input.publishedPermalink ?? null }
+}
+
 export async function publishReelContainer(input: { token: string; host: ApiHost; igUserId: string; containerId: string }) {
   const api: Api = { token: input.token, host: input.host }
   const published = await publishContainer(api, input.igUserId, input.containerId)
   const media = await metaRequest<{ id: string; permalink?: string }>(api, `${published.id}?fields=id,permalink`).catch(() => ({ id: published.id, permalink: undefined }))
   return { mediaId: published.id, permalink: media.permalink ?? null }
+}
+
+// ── Stories ──────────────────────────────────────────────────────────────────
+// Photo and video stories use media_type=STORIES. Captions are ignored by Meta
+// and are never sent. Video stories poll status_code like Reels.
+
+export type StoryContainerInput = { imageUrl?: string | null; videoUrl?: string | null }
+
+const VIDEO_URL_RE = /\.(mp4|mov)(?:$|[?#])/i
+
+/** True when a stored media URL looks like a video story (MP4/MOV). */
+export function isStoryVideoUrl(url: string | null | undefined): boolean {
+  return typeof url === 'string' && VIDEO_URL_RE.test(url)
+}
+
+/** Same params on graph.facebook.com and graph.instagram.com. Caption is never sent. */
+export async function createStoryContainer(input: { token: string; host: ApiHost; igUserId: string } & StoryContainerInput) {
+  const videoUrl = input.videoUrl?.trim() || null
+  const imageUrl = input.imageUrl?.trim() || null
+  if ((videoUrl && imageUrl) || (!videoUrl && !imageUrl)) {
+    throw new Error('A story needs either an image_url or a video_url.')
+  }
+  const params = new URLSearchParams({ media_type: 'STORIES' })
+  if (videoUrl) params.set('video_url', videoUrl)
+  else params.set('image_url', imageUrl!)
+  const { id } = await metaRequest<{ id: string }>({ token: input.token, host: input.host }, `${input.igUserId}/media`, params)
+  return id
+}
+
+/** Polls a story container until FINISHED or the budget runs out. Throws on ERROR/EXPIRED. */
+export async function waitForStoryContainer(
+  api: { token: string; host: ApiHost },
+  containerId: string,
+  budgetMs: number,
+  intervalMs = 5000,
+  video = false,
+) {
+  const deadline = Date.now() + budgetMs
+  for (;;) {
+    const c = await pollContainerStatus(api, containerId)
+    if (!c) {
+      if (Date.now() + intervalMs > deadline) return 'in_progress' as const
+      await new Promise((r) => setTimeout(r, intervalMs))
+      continue
+    }
+    if (c.status_code === 'PUBLISHED') return 'published' as const
+    if (c.status_code === 'FINISHED') return 'finished' as const
+    if (c.status_code === 'ERROR' || c.status_code === 'EXPIRED') {
+      const hint = video
+        ? ' Check codec (H.264/HEVC + AAC), 3–60 s, ≤ 100 MB, MP4 or MOV.'
+        : ' Check that the image is a public JPEG.'
+      throw new Error(`Instagram could not process the story (${c.status_code}${c.status ? `: ${c.status}` : ''}).${hint}`)
+    }
+    if (Date.now() + intervalMs > deadline) return 'in_progress' as const
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+}
+
+export async function publishStoryContainer(input: { token: string; host: ApiHost; igUserId: string; containerId: string }) {
+  return publishReelContainer(input)
+}
+
+const STORY_ACCOUNT_HINT =
+  'Instagram Stories via the API require a Business or professional Instagram account that is connected properly (instagram_content_publish). Interactive stickers and links are not supported.'
+
+/** True for Meta permission / professional-account failures — not generic (#10) noise or timeouts. */
+export function isStoryAccountPermissionError(cause: unknown): boolean {
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '')
+  if (/professional account|business account|instagram_content_publish/i.test(raw)) return true
+  if (!(cause instanceof MetaApiError)) return false
+  if (cause.code !== 10 && cause.code !== 200) return false
+  if (/\(#10\) An unexpected error has occurred/i.test(raw)) return false
+  return /permission|not authorized|does not have (?:the )?(?:permission|capability)|access (?:is )?(?:denied|blocked)|OAuthException/i.test(
+    raw,
+  )
+}
+
+/** Turns a Meta error into a user-facing story publish failure. */
+export function formatStoryPublishError(cause: unknown): string {
+  const raw = cause instanceof Error ? cause.message : 'Publishing the story failed.'
+  if (isStoryAccountPermissionError(cause)) return `${raw} ${STORY_ACCOUNT_HINT}`
+  return raw
 }

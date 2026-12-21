@@ -9,7 +9,9 @@ import {
 import { type ClaimedPost, publishClaimedPost } from './store'
 import { defaultTikTokMode } from './tiktok'
 import { resolveYouTubeTitle, type YouTubeOptions } from './youtube'
-import type { CreatePostInput } from './validation'
+import { isStoryVideoUrl } from './instagram'
+import { httpReader, inspectVideo, VideoError } from './video'
+import { storyPlatformError, type CreatePostInput } from './validation'
 
 export const POST_LIST_COLUMNS =
   'id,account_id,platform,caption,media_urls,media_type,cover_url,thumb_offset,share_to_feed,status,scheduled_at,published_at,published_media_id,published_permalink,error,created_at,account:gaveho_social_accounts(label,username)'
@@ -19,6 +21,43 @@ export const POST_LIST_COLUMNS_WITH_METADATA = `${POST_LIST_COLUMNS},metadata`
 export class PostError extends Error {
   constructor(readonly status: number, message: string) {
     super(message)
+  }
+}
+
+const STORY_MIGRATION_MESSAGE =
+  'Stories need the Instagram Stories migration (media_type story). Apply supabase/migrations/20261221003836_gaveho_social_stories.sql, then retry.'
+
+/** True when insert failed because media_type=story is not allowed yet (migration not applied). */
+export function isStoryMediaTypeCheckError(
+  error: { code?: string; message?: string } | null | undefined,
+  mediaType?: string | null,
+): boolean {
+  if (!error || mediaType !== 'story') return false
+  const msg = (error.message ?? '').toLowerCase()
+  const checkFailed = error.code === '23514' || msg.includes('check constraint')
+  if (!checkFailed) return false
+  return (
+    msg.includes('gaveho_social_posts_media_type_check') ||
+    msg.includes('media_type') ||
+    msg.includes('gaveho_social_posts_story_')
+  )
+}
+
+function storyInsertErrorStatus(error: { code?: string; message?: string } | null | undefined, mediaType?: string | null) {
+  return isStoryMediaTypeCheckError(error, mediaType) ? 503 : 500
+}
+
+function storyInsertErrorMessage(error: { code?: string; message?: string } | null | undefined, mediaType?: string | null) {
+  return isStoryMediaTypeCheckError(error, mediaType) ? STORY_MIGRATION_MESSAGE : 'Could not save post.'
+}
+
+/** Reject stored Story videos that exceed 3–60 s or 100 MB (admin create reuses already-uploaded URLs). */
+export async function enforceStoryVideoLimits(mediaUrl: string) {
+  if (!isStoryVideoUrl(mediaUrl)) return
+  try {
+    await inspectVideo(await httpReader(mediaUrl), 'story')
+  } catch (e) {
+    throw new PostError(422, e instanceof VideoError ? e.message : 'Could not read the story video.')
   }
 }
 
@@ -41,6 +80,11 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
   if (!account?.is_active) throw new PostError(422, 'Account not found or disabled.')
   const tiktok = account.platform === 'tiktok'
   const youtube = account.platform === 'youtube'
+  if (input.mediaType === 'story') {
+    const storyErr = storyPlatformError(account.platform)
+    if (storyErr) throw new PostError(400, storyErr)
+    await enforceStoryVideoLimits(input.mediaUrls[0])
+  }
   if ((tiktok || youtube) && input.mediaType !== 'reel') {
     throw new PostError(422, `${tiktok ? 'TikTok' : 'YouTube'} accounts only take videos (type reel).`)
   }
@@ -114,7 +158,7 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
     if (hasMetadata && isMetadataStorageUnavailableError(error)) {
       throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
     }
-    throw new PostError(500, 'Could not save post.')
+    throw new PostError(storyInsertErrorStatus(error, input.mediaType), storyInsertErrorMessage(error, input.mediaType))
   }
   if (queued) return { post, result: { id: post.id, status: 'scheduled' as const, message: 'Queued: the publisher cron publishes it within ~15 minutes.' } }
   if (status !== 'publishing') return { post, result: null }
@@ -157,6 +201,9 @@ export async function createSocialPosts(
   deps: CreateSocialPostsDeps = {},
 ): Promise<AccountOutcome[]> {
   const createOne = deps.createOne ?? createSocialPost
+  if (input.mediaType === 'story' && input.alsoAccountIds.some((id) => id !== input.accountId)) {
+    throw new PostError(400, 'Stories cannot be cross-posted with alsoAccountIds; publish the story on one Instagram account.')
+  }
   const ids = [input.accountId, ...input.alsoAccountIds.filter((id) => id !== input.accountId)]
   const data =
     (await (deps.loadAccounts
@@ -169,6 +216,10 @@ export async function createSocialPosts(
   for (const id of ids) {
     const a = data?.find((x) => x.id === id)
     if (!a?.is_active) throw new PostError(422, 'Account not found or disabled.')
+    if (input.mediaType === 'story') {
+      const storyErr = storyPlatformError(a.platform)
+      if (storyErr) throw new PostError(400, storyErr)
+    }
     if ((a.platform === 'tiktok' || a.platform === 'youtube') && input.mediaType !== 'reel') {
       throw new PostError(422, `${a.platform === 'tiktok' ? 'TikTok' : 'YouTube'} accounts only take videos (type reel).`)
     }

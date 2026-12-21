@@ -3,7 +3,7 @@ import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { newVideoPath, videoPathRe } from '@/lib/social/media'
 import { SOCIAL_BUCKET } from '@/lib/social/store'
-import { httpReader, inspectVideo, MAX_VIDEO_BYTES, VideoError } from '@/lib/social/video'
+import { httpReader, inspectVideo, MAX_STORY_VIDEO_BYTES, MAX_VIDEO_BYTES, VideoError } from '@/lib/social/video'
 
 export const maxDuration = 60
 
@@ -16,7 +16,7 @@ const fail = (status: number, error: string) => NextResponse.json({ error }, { s
 export async function POST(request: Request) {
   const guard = await requireAdminApi()
   if (guard instanceof NextResponse) return guard
-  const body = (await request.json().catch(() => null)) as { action?: unknown; contentType?: unknown; size?: unknown; path?: unknown } | null
+  const body = (await request.json().catch(() => null)) as { action?: unknown; contentType?: unknown; size?: unknown; path?: unknown; kind?: unknown } | null
   const db = supabaseAdmin()
   const bucket = db.storage.from(SOCIAL_BUCKET)
 
@@ -24,7 +24,9 @@ export async function POST(request: Request) {
     const container = body.contentType === 'video/mp4' ? 'mp4' : body.contentType === 'video/quicktime' ? 'mov' : null
     if (!container) return fail(422, 'Video must be an MP4 or MOV file.')
     const size = Number(body.size)
-    if (!size || size > MAX_VIDEO_BYTES) return fail(422, 'Video must be 300 MB or smaller.')
+    const story = body.kind === 'story'
+    const maxBytes = story ? MAX_STORY_VIDEO_BYTES : MAX_VIDEO_BYTES
+    if (!size || size > maxBytes) return fail(422, story ? 'Story videos must be 100 MB or smaller.' : 'Video must be 300 MB or smaller.')
     const path = newVideoPath(container)
     const { data, error } = await bucket.createSignedUploadUrl(path)
     if (error || !data) return fail(500, 'Could not prepare the upload.')
@@ -36,7 +38,7 @@ export async function POST(request: Request) {
     if (!videoPathRe.test(path)) return fail(422, 'Invalid video path.')
     const mediaUrl = bucket.getPublicUrl(path).data.publicUrl
     try {
-      const info = await inspectVideo(await httpReader(mediaUrl))
+      const info = await inspectVideo(await httpReader(mediaUrl), body.kind === 'story' ? 'story' : 'reel')
       return NextResponse.json({ mediaPath: path, mediaUrl, info }, { headers: noStoreHeaders })
     } catch (e) {
       await bucket.remove([path])

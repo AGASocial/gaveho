@@ -27,7 +27,7 @@ type Post = {
   id: string
   caption: string
   media_urls: string[]
-  media_type?: 'image' | 'reel'
+  media_type?: 'image' | 'reel' | 'story'
   cover_url?: string | null
   status: 'draft' | 'scheduled' | 'publishing' | 'published' | 'failed'
   scheduled_at: string | null
@@ -42,6 +42,7 @@ type Post = {
 type Media = { mediaUrl: string; mediaPath: string }
 type VideoMedia = Media & { info: { durationSeconds: number; width: number; height: number; sizeBytes: number; warnings: string[] } }
 const MAX_VIDEO_BYTES = 300 * 1024 * 1024
+const MAX_STORY_VIDEO_BYTES = 100 * 1024 * 1024
 
 const statusColor: Record<Post['status'], string> = {
   draft: 'bg-zinc-600',
@@ -74,7 +75,8 @@ export function SocialPublisher() {
   const [posts, setPosts] = useState<Post[]>([])
   const [accountId, setAccountId] = useState('')
   const [media, setMedia] = useState<Media[]>([])
-  const [postType, setPostType] = useState<'image' | 'reel'>('image')
+  const [postType, setPostType] = useState<'image' | 'reel' | 'story'>('image')
+  const [storyKind, setStoryKind] = useState<'photo' | 'video'>('photo')
   const [video, setVideo] = useState<VideoMedia | null>(null)
   const [cover, setCover] = useState<Media | null>(null)
   const [thumbSeconds, setThumbSeconds] = useState('')
@@ -123,9 +125,16 @@ export function SocialPublisher() {
     }
   }
 
+  const platformOf = (id: string) => accounts.find((a) => a.id === id)?.platform
+  const primaryTikTok = platformOf(accountId) === 'tiktok'
+  const primaryYouTube = platformOf(accountId) === 'youtube'
+  const isStory = postType === 'story' && !primaryTikTok && !primaryYouTube
+  const isReel = !isStory && (postType === 'reel' || primaryTikTok || primaryYouTube)
+
   const onFiles = (files: FileList | null) =>
     run('upload', async () => {
-      for (const file of Array.from(files ?? []).slice(0, 10 - media.length)) {
+      const room = isStory ? Math.max(0, 1 - media.length) : 10 - media.length
+      for (const file of Array.from(files ?? []).slice(0, room)) {
         const body = new FormData()
         body.set('image', await prepareInstagramJpeg(file))
         const uploaded = await json<Media>(await fetch('/api/admin/social/upload', { method: 'POST', body }))
@@ -137,14 +146,16 @@ export function SocialPublisher() {
   const onVideo = (file: File | undefined) =>
     run('video', async () => {
       if (!file) return
-      if (!['video/mp4', 'video/quicktime'].includes(file.type)) throw new Error('Reels must be MP4 or MOV.')
-      if (file.size > MAX_VIDEO_BYTES) throw new Error('Video must be 300 MB or smaller.')
+      if (!['video/mp4', 'video/quicktime'].includes(file.type)) throw new Error('Videos must be MP4 or MOV.')
+      const storyVideo = isStory
+      const maxBytes = storyVideo ? MAX_STORY_VIDEO_BYTES : MAX_VIDEO_BYTES
+      if (file.size > maxBytes) throw new Error(storyVideo ? 'Story videos must be 100 MB or smaller.' : 'Video must be 300 MB or smaller.')
       const post = (body: object) =>
         fetch('/api/admin/social/upload-video', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-      const signed = await json<{ path: string; token: string }>(await post({ action: 'sign', contentType: file.type, size: file.size }))
+      const signed = await json<{ path: string; token: string }>(await post({ action: 'sign', contentType: file.type, size: file.size, kind: storyVideo ? 'story' : 'reel' }))
       const { error } = await supabase().storage.from('gaveho-social').uploadToSignedUrl(signed.path, signed.token, file, { contentType: file.type })
       if (error) throw new Error(`Upload failed: ${error.message}`)
-      setVideo(await json<VideoMedia>(await post({ action: 'verify', path: signed.path })))
+      setVideo(await json<VideoMedia>(await post({ action: 'verify', path: signed.path, kind: isStory ? 'story' : 'reel' })))
     })
 
   const onCover = (file: File | undefined) =>
@@ -155,10 +166,6 @@ export function SocialPublisher() {
       setCover(await json<Media>(await fetch('/api/admin/social/upload', { method: 'POST', body })))
     })
 
-  const platformOf = (id: string) => accounts.find((a) => a.id === id)?.platform
-  const primaryTikTok = platformOf(accountId) === 'tiktok'
-  const primaryYouTube = platformOf(accountId) === 'youtube'
-  const isReel = postType === 'reel' || primaryTikTok || primaryYouTube
   const targets = [accountId, ...alsoIds.filter((id) => id !== accountId)]
   const hasTikTok = targets.some((id) => platformOf(id) === 'tiktok')
   const hasYouTube = targets.some((id) => platformOf(id) === 'youtube')
@@ -180,8 +187,8 @@ export function SocialPublisher() {
       cancelled = true
     }
   }, [tiktokTarget])
-  const hasMedia = isReel ? !!video : media.length > 0
-  const captionSource = isReel ? cover : media[0]
+  const hasMedia = isReel || (isStory && storyKind === 'video') ? !!video : media.length > 0
+  const captionSource = isReel || (isStory && storyKind === 'video') ? cover ?? media[0] : media[0]
 
   const genCaption = () =>
     run('caption', async () => {
@@ -207,7 +214,7 @@ export function SocialPublisher() {
           body: JSON.stringify({
             accountId,
             caption,
-            mediaType: isReel ? 'reel' : 'image',
+            mediaType: isStory ? 'story' : isReel ? 'reel' : 'image',
             ...(isReel && alsoIds.length ? { alsoAccountIds: alsoIds.filter((id) => id !== accountId) } : {}),
             ...(hasTikTok
               ? {
@@ -218,7 +225,7 @@ export function SocialPublisher() {
                   },
                 }
               : {}),
-            mediaUrls: isReel ? (video ? [video.mediaUrl] : []) : media.map((m) => m.mediaUrl),
+            mediaUrls: isReel || (isStory && storyKind === 'video') ? (video ? [video.mediaUrl] : []) : media.slice(0, isStory ? 1 : media.length).map((m) => m.mediaUrl),
             ...(isReel
               ? { coverUrl: cover?.mediaUrl ?? null, thumbOffset: thumbSeconds ? Math.round(Number(thumbSeconds) * 1000) : null, shareToFeed }
               : {}),
@@ -294,21 +301,131 @@ export function SocialPublisher() {
           </div>
 
           <div className="flex gap-2" role="radiogroup" aria-label="post type">
-            {(['image', 'reel'] as const).map((t) => (
+            {(['image', 'reel', 'story'] as const).map((t) => (
               <Button
                 key={t}
                 type="button"
                 size="sm"
-                variant={(t === 'reel') === isReel ? 'default' : 'outline'}
-                disabled={t === 'image' && (primaryTikTok || primaryYouTube)}
-                onClick={() => setPostType(t)}
+                variant={t === 'story' ? (isStory ? 'default' : 'outline') : t === 'reel' ? (isReel ? 'default' : 'outline') : !isReel && !isStory ? 'default' : 'outline'}
+                disabled={(t === 'image' || t === 'story') && (primaryTikTok || primaryYouTube)}
+                onClick={() => {
+                  setPostType(t)
+                  if (t !== 'reel') setAlsoIds([])
+                  if (t === 'story') {
+                    setMedia((m) => m.slice(0, 1))
+                    setVideo((v) =>
+                      v &&
+                      v.info.durationSeconds >= 3 &&
+                      v.info.durationSeconds <= 60 &&
+                      v.info.sizeBytes <= MAX_STORY_VIDEO_BYTES
+                        ? v
+                        : null,
+                    )
+                  }
+                }}
               >
-                {t === 'image' ? 'Image / carousel' : primaryTikTok || primaryYouTube ? 'Video' : 'Reel'}
+                {t === 'image' ? 'Image / carousel' : t === 'story' ? 'Story' : primaryTikTok || primaryYouTube ? 'Video' : 'Reel'}
               </Button>
             ))}
           </div>
 
-          {isReel ? (
+          {isStory ? (
+            <div className="space-y-3">
+              <div className="flex gap-2" role="radiogroup" aria-label="story media">
+                {(['photo', 'video'] as const).map((k) => (
+                  <Button
+                    key={k}
+                    type="button"
+                    size="sm"
+                    variant={storyKind === k ? 'default' : 'outline'}
+                    onClick={() => {
+                      setStoryKind(k)
+                      if (k === 'video') {
+                        setVideo((v) =>
+                          v &&
+                          v.info.durationSeconds >= 3 &&
+                          v.info.durationSeconds <= 60 &&
+                          v.info.sizeBytes <= MAX_STORY_VIDEO_BYTES
+                            ? v
+                            : null,
+                        )
+                      }
+                    }}
+                  >
+                    {k === 'photo' ? 'Photo' : 'Video'}
+                  </Button>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Instagram Stories last 24 hours. Caption is optional (Meta ignores it). Requires a Business/professional account. Stickers and links are not supported via the API. 9:16 recommended.
+              </p>
+              {storyKind === 'video' ? (
+                <div className="space-y-2">
+                  <Label>Video (MP4/MOV, 3–60 s, ≤ 100 MB, 9:16 recommended)</Label>
+                  {video ? (
+                    <div className="flex gap-3 items-start">
+                      <video src={video.mediaUrl} controls muted className="h-48 rounded border border-border" />
+                      <div className="text-xs space-y-1">
+                        <p>
+                          {video.info.durationSeconds.toFixed(1)} s · {video.info.width}×{video.info.height} · {(video.info.sizeBytes / 1024 / 1024).toFixed(1)} MB
+                        </p>
+                        {video.info.warnings.map((w) => (
+                          <p key={w} className="text-yellow-500">{w}</p>
+                        ))}
+                        <Button size="sm" variant="ghost" onClick={() => setVideo(null)}>
+                          <Trash2 className="h-3 w-3" /> remove
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <label className="h-24 w-40 flex flex-col items-center justify-center border border-dashed border-border rounded cursor-pointer text-xs text-muted-foreground">
+                      {busy === 'video' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Film className="h-4 w-4" />}
+                      {busy === 'video' ? 'uploading…' : 'add video'}
+                      <input type="file" accept="video/mp4,video/quicktime" className="hidden" onChange={(e) => onVideo(e.target.files?.[0])} />
+                    </label>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <Label>Photo (single JPEG, 9:16 recommended)</Label>
+                  <div className="flex flex-wrap gap-2">
+                    {media.slice(0, 1).map((m) => (
+                      <div key={m.mediaPath} className="relative">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={m.mediaUrl} alt="story" className="h-24 w-16 object-cover rounded border border-border" />
+                        <button
+                          type="button"
+                          className="absolute top-1 right-1 bg-black/70 rounded p-1"
+                          onClick={() => setMedia([])}
+                          aria-label="remove"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                    {media.length < 1 ? (
+                      <label className="h-24 w-16 flex flex-col items-center justify-center border border-dashed border-border rounded cursor-pointer text-xs text-muted-foreground">
+                        {busy === 'upload' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                        add
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const files = e.target.files
+                            if (!files?.length) return
+                            const dt = new DataTransfer()
+                            dt.items.add(files[0])
+                            onFiles(dt.files)
+                          }}
+                        />
+                      </label>
+                    ) : null}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : isReel ? (
             <div className="space-y-3">
               <div className="space-y-2">
                 <Label>Video (MP4/MOV, 3 s–15 min, ≤ 300 MB, 9:16 recommended)</Label>
@@ -487,7 +604,7 @@ export function SocialPublisher() {
           </div>
 
           <div className="space-y-1">
-            <Label htmlFor="caption">Caption ({caption.length}/2200)</Label>
+            <Label htmlFor="caption">Caption ({caption.length}/2200){isStory ? ' — optional for Stories' : ''}</Label>
             <Textarea id="caption" rows={8} maxLength={2200} value={caption} onChange={(e) => setCaption(e.target.value)} />
           </div>
 
@@ -502,7 +619,7 @@ export function SocialPublisher() {
             <Button variant="outline" onClick={() => submit('schedule')} disabled={busy !== null || !accountId || !hasMedia || !scheduledAt}>
               Schedule
             </Button>
-            <Button onClick={() => submit('now')} disabled={busy !== null || !accountId || !hasMedia || !caption.trim()}>
+            <Button onClick={() => submit('now')} disabled={busy !== null || !accountId || !hasMedia || (!isStory && !caption.trim())}>
               {busy === 'now' ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Publish now
             </Button>
           </div>
@@ -524,7 +641,7 @@ export function SocialPublisher() {
                   aria-label="Preview post"
                   className="shrink-0 rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
                 >
-                  {p.media_type === 'reel' && !p.cover_url ? (
+                  {(p.media_type === 'reel' || (p.media_type === 'story' && /\.(mp4|mov)(?:$|[?#])/i.test(p.media_urls[0] ?? ''))) && !p.cover_url ? (
                     <video src={p.media_urls[0]} muted preload="metadata" className="h-16 w-16 object-cover rounded" />
                   ) : (
                     // eslint-disable-next-line @next/next/no-img-element
@@ -537,6 +654,7 @@ export function SocialPublisher() {
                     {p.platform ? <Badge variant="outline">{p.platform}</Badge> : null}
                     {p.platform === 'tiktok' && p.tiktok_options?.delivery === 'inbox' ? <Badge className="bg-pink-600">En la bandeja de TikTok</Badge> : null}
                     {p.media_type === 'reel' ? <Badge className="bg-purple-600">{p.platform === 'youtube' ? 'video' : 'reel'}</Badge> : null}
+                    {p.media_type === 'story' ? <Badge className="bg-fuchsia-600">Story</Badge> : null}
                     <span className="text-muted-foreground">{p.account?.label}</span>
                     {p.media_urls.length > 1 ? <span className="text-muted-foreground">{p.media_urls.length} images</span> : null}
                     {p.scheduled_at && p.status === 'scheduled' ? (

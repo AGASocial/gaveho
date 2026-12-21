@@ -8,7 +8,7 @@ export type PreviewPost = {
   id: string
   caption: string
   media_urls: string[]
-  media_type?: 'image' | 'reel'
+  media_type?: 'image' | 'reel' | 'story'
   cover_url?: string | null
   status: 'draft' | 'scheduled' | 'publishing' | 'published' | 'failed'
   scheduled_at: string | null
@@ -18,9 +18,14 @@ export type PreviewPost = {
   account: { label: string; username: string | null } | null
 }
 
-export function postKind(p: Pick<PreviewPost, 'media_type' | 'media_urls'>): 'reel' | 'carousel' | 'image' {
+export function postKind(p: Pick<PreviewPost, 'media_type' | 'media_urls'>): 'reel' | 'carousel' | 'image' | 'story' {
   if (p.media_type === 'reel') return 'reel'
+  if (p.media_type === 'story') return 'story'
   return p.media_urls.length > 1 ? 'carousel' : 'image'
+}
+
+function isVideoUrl(url: string | undefined) {
+  return typeof url === 'string' && /\.(mp4|mov)(?:$|[?#])/i.test(url)
 }
 
 /** Modal preview of a post: native <dialog> (showModal gives Esc, inert background and top-layer). */
@@ -115,7 +120,7 @@ export function PostPreviewDialog({
 
           <div className="overflow-y-auto">
             <div className="relative flex items-center justify-center bg-black">
-              {kind === 'reel' ? (
+              {kind === 'reel' || (kind === 'story' && isVideoUrl(post.media_urls[0])) ? (
                 <video
                   key={post.media_urls[0]}
                   src={post.media_urls[0]}

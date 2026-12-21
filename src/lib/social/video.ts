@@ -1,11 +1,14 @@
-// Reel video validation without transcoding: reads the MP4/MOV box structure (ftyp, moov/mvhd,
+// Reel / Story video validation without transcoding: reads the MP4/MOV box structure (ftyp, moov/mvhd,
 // trak/tkhd/hdlr) to get container, duration and dimensions. Meta Reels specs: MP4/MOV,
-// 3 s – 15 min, ≤ 300 MB, 9:16 recommended.
+// 3 s – 15 min, ≤ 300 MB, 9:16 recommended. Story videos: 3–60 s, ≤ 100 MB.
 
 export const MAX_VIDEO_BYTES = 300 * 1024 * 1024
 export const MIN_VIDEO_SECONDS = 3
 export const MAX_VIDEO_SECONDS = 15 * 60
+export const MAX_STORY_VIDEO_BYTES = 100 * 1024 * 1024
+export const MAX_STORY_VIDEO_SECONDS = 60
 export const VIDEO_CONTENT_TYPES = { mp4: 'video/mp4', mov: 'video/quicktime' } as const
+export type VideoInspectKind = 'reel' | 'story'
 const MAX_MOOV_BYTES = 64 * 1024 * 1024
 
 export class VideoError extends Error {}
@@ -109,9 +112,14 @@ function parseMoov(moov: Uint8Array) {
   return { durationSeconds: duration / timescale, width, height }
 }
 
-/** Validates an MP4/MOV against Meta's Reels limits. Throws VideoError with a user-facing message. */
-export async function inspectVideo(reader: ByteReader): Promise<VideoInfo> {
-  if (reader.size > MAX_VIDEO_BYTES) throw new VideoError('Video must be 300 MB or smaller.')
+/** Validates an MP4/MOV against Meta's Reels or Stories limits. Throws VideoError with a user-facing message. */
+export async function inspectVideo(reader: ByteReader, kind: VideoInspectKind = 'reel'): Promise<VideoInfo> {
+  const maxBytes = kind === 'story' ? MAX_STORY_VIDEO_BYTES : MAX_VIDEO_BYTES
+  const maxSeconds = kind === 'story' ? MAX_STORY_VIDEO_SECONDS : MAX_VIDEO_SECONDS
+  const label = kind === 'story' ? 'Story videos' : 'Reels'
+  if (reader.size > maxBytes) {
+    throw new VideoError(kind === 'story' ? 'Story videos must be 100 MB or smaller.' : 'Video must be 300 MB or smaller.')
+  }
   if (reader.size < 16) throw new VideoError('Video must be an MP4 or MOV file.')
   let container: 'mp4' | 'mov' | null = null
   let moov: Uint8Array | null = null
@@ -146,11 +154,17 @@ export async function inspectVideo(reader: ByteReader): Promise<VideoInfo> {
   if (!container) throw new VideoError('Video must be an MP4 or MOV file.')
   if (!moov) throw new VideoError('Could not read the video metadata (moov box missing or file truncated).')
   const { durationSeconds, width, height } = parseMoov(moov)
-  if (durationSeconds < MIN_VIDEO_SECONDS) throw new VideoError(`Reels must be at least ${MIN_VIDEO_SECONDS} seconds (got ${durationSeconds.toFixed(1)} s).`)
-  if (durationSeconds > MAX_VIDEO_SECONDS) throw new VideoError(`Reels must be 15 minutes or shorter (got ${Math.round(durationSeconds)} s).`)
+  if (durationSeconds < MIN_VIDEO_SECONDS) throw new VideoError(`${label} must be at least ${MIN_VIDEO_SECONDS} seconds (got ${durationSeconds.toFixed(1)} s).`)
+  if (durationSeconds > maxSeconds) {
+    throw new VideoError(
+      kind === 'story'
+        ? `Story videos must be 60 seconds or shorter (got ${Math.round(durationSeconds)} s).`
+        : `Reels must be 15 minutes or shorter (got ${Math.round(durationSeconds)} s).`,
+    )
+  }
   const warnings: string[] = []
   if (width && height && Math.abs(width / height - 9 / 16) > 0.02) {
-    warnings.push(`Aspect ratio is ${width}x${height}; 9:16 (e.g. 1080x1920) is recommended for Reels.`)
+    warnings.push(`Aspect ratio is ${width}x${height}; 9:16 (e.g. 1080x1920) is recommended for ${kind === 'story' ? 'Stories' : 'Reels'}.`)
   }
   return { container, contentType: VIDEO_CONTENT_TYPES[container], durationSeconds, width, height, sizeBytes: reader.size, warnings }
 }

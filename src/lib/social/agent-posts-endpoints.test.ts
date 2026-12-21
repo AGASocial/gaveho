@@ -128,6 +128,13 @@ test('parseAgentPatchBody: empty caption on scheduled / draft→scheduled → 42
   }
 })
 
+test('parseAgentPatchBody allows empty caption when scheduling a story', () => {
+  const future = new Date(Date.now() + 120_000).toISOString()
+  const emptyStory = { status: 'draft', caption: '', scheduled_at: null as string | null, media_type: 'story' }
+  const r = parseAgentPatchBody({ status: 'scheduled', scheduled_at: future }, emptyStory)
+  assert.equal(r.ok, true)
+})
+
 test('parseAgentPatchBody allows empty caption on draft', () => {
   const r = parseAgentPatchBody({ caption: '' }, draft)
   assert.equal(r.ok, true)
@@ -248,6 +255,12 @@ test('insights metric list uses views (not impressions/plays) and reel extras', 
   assert.deepEqual(reel, [...MEDIA_INSIGHTS_METRICS, ...REEL_INSIGHTS_EXTRA_METRICS])
   assert.ok(reel.includes('ig_reels_avg_watch_time'))
   assert.ok(reel.includes('ig_reels_video_view_total_time'))
+
+  const story = insightsMetricsForMediaType('story')
+  assert.deepEqual(story, ['views', 'reach', 'replies', 'navigation', 'shares', 'total_interactions'])
+  assert.ok(!story.includes('likes'))
+  assert.ok(!story.includes('comments'))
+  assert.ok(!story.includes('saved'))
 })
 
 test('mapInsightsError: token 190 → 401; permission → 403; other Meta → 502; never leaks raw message', () => {

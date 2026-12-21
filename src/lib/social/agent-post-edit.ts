@@ -11,6 +11,7 @@ export type EditablePost = {
   status: string
   caption: string
   scheduled_at: string | null
+  media_type?: string | null
 }
 
 export type PatchUpdates = {
@@ -75,7 +76,7 @@ export function interpretAtomicMutation<T>(
  * - metadata_replace without metadata → 422
  *
  * Validates the FINAL resulting editable state: scheduled requires a non-null future scheduled_at
- * and a non-empty caption (same rule as parseCreatePost).
+ * and a non-empty caption (same rule as parseCreatePost). Stories may have an empty caption.
  */
 export function parseAgentPatchBody(
   body: unknown,
@@ -177,7 +178,7 @@ export function parseAgentPatchBody(
       if (Number.isNaN(when.getTime()) || when.getTime() < now.getTime() + 60_000) {
         return { ok: false, status: 422, error: 'scheduled_at must be at least 1 minute in the future.' }
       }
-      if (!finalCaption.trim()) {
+      if (!finalCaption.trim() && post.media_type !== 'story') {
         return { ok: false, status: 422, error: 'Caption is required to publish.' }
       }
     }

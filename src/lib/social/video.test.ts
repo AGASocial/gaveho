@@ -45,6 +45,15 @@ test('detects mov and moov at the end; warns on non 9:16', async () => {
   assert.equal(info.warnings.length, 1)
 })
 
+test('story videos: 3–60 s and 100 MB, reels still allow 15 min', async () => {
+  const ok = await inspectVideo(bufferReader(video(45)), 'story')
+  assert.equal(ok.durationSeconds, 45)
+  await assert.rejects(inspectVideo(bufferReader(video(61)), 'story'), /60 seconds/)
+  await assert.rejects(inspectVideo(bufferReader(video(2)), 'story'), /at least 3 seconds/)
+  const reelOk = await inspectVideo(bufferReader(video(90)))
+  assert.equal(reelOk.durationSeconds, 90)
+})
+
 test('rejects too short, too long and non-video files', async () => {
   await assert.rejects(inspectVideo(bufferReader(video(2))), /at least 3 seconds/)
   await assert.rejects(inspectVideo(bufferReader(video(16 * 60))), /15 minutes/)

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
 import { supabaseAdmin } from '@/lib/supabase'
+import { enforceStoryVideoLimits, PostError } from '@/lib/social/posts'
 import { type ClaimedPost, publishClaimedPost } from '@/lib/social/store'
 import { YOUTUBE_UPLOAD_BUDGET_MS } from '@/lib/social/youtube'
 import { YOUTUBE_FRESH_CLAIM_RESET } from '@/lib/social/youtube-store'
@@ -19,11 +20,22 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   const db = supabaseAdmin()
   const { data: current } = await db
     .from('gaveho_social_posts')
-    .select('caption,publish_attempts,status,container_id,last_attempt_at,platform')
+    .select('caption,publish_attempts,status,container_id,last_attempt_at,platform,media_type,media_urls')
     .eq('id', id)
     .maybeSingle()
   if (!current) return NextResponse.json({ error: 'Post not found.' }, { status: 404, headers: noStoreHeaders })
-  if (!current.caption?.trim()) return NextResponse.json({ error: 'Add a caption first.' }, { status: 422, headers: noStoreHeaders })
+  if (current.media_type !== 'story' && !current.caption?.trim()) {
+    return NextResponse.json({ error: 'Add a caption first.' }, { status: 422, headers: noStoreHeaders })
+  }
+  // Re-check Story limits only when this retry will create a new container.
+  if (current.media_type === 'story' && current.media_urls?.[0] && !current.container_id) {
+    try {
+      await enforceStoryVideoLimits(current.media_urls[0])
+    } catch (e) {
+      const status = e instanceof PostError ? e.status : 422
+      return NextResponse.json({ error: e instanceof Error ? e.message : 'Could not read the story video.' }, { status, headers: noStoreHeaders })
+    }
+  }
   const staleBefore = new Date(Date.now() - STALE_PUBLISHING_MS).toISOString()
   const stale = current.status === 'publishing' && (!current.last_attempt_at || current.last_attempt_at < staleBefore)
   let claim = db
@@ -35,11 +47,16 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
       // A stuck row keeps its container / TikTok publish_id / YouTube session so the retry resumes.
       // Fresh claim from draft/scheduled/failed clears YouTube session and resets publish_attempts
       // so a post is never permanently dead after the attempt ceiling.
+      // Instagram Stories/Reels keep container_id: if Meta already published, retry must finalize
+      // that container instead of creating a new one.
       ...(stale
         ? { publish_attempts: (current.publish_attempts ?? 0) + 1 }
         : {
-            container_id: null,
-            container_created_at: null,
+            ...(current.platform !== 'tiktok' &&
+            current.platform !== 'youtube' &&
+            (current.media_type === 'story' || current.media_type === 'reel')
+              ? {}
+              : { container_id: null, container_created_at: null }),
             ...(current.platform === 'youtube'
               ? YOUTUBE_FRESH_CLAIM_RESET
               : { publish_attempts: (current.publish_attempts ?? 0) + 1 }),
