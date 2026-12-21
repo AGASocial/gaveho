@@ -14,6 +14,7 @@ import {
   errorSnapshot,
   InsightsSyncInProgressError,
   InsightsSyncLeaseLostError,
+  retryInsightsSyncWhileBusy,
   interpretHasOkSnapshotQuery,
   isAbortOrTimeoutError,
   isEmptyStoryInsightsError,
@@ -709,6 +710,17 @@ test('permalinkPathNeedle / escapeIlikePattern: path for ilike; rejects bare hos
   assert.equal(permalinkPathNeedle('https://instagram.com/reel/AB.C'), null)
   assert.equal(permalinkPathNeedle('https://instagram.com/reel/AB(C)'), null)
   assert.equal(permalinkPathNeedle('https://instagram.com/reel/ABC/extra'), null)
+  assert.equal(
+    permalinkPathNeedle('https://instagram.com/stories/username/12345'),
+    '/stories/username/12345',
+  )
+  assert.equal(
+    permalinkPathNeedle('https://www.instagram.com/stories/user.name/12345/?igsh=xyz'),
+    '/stories/user.name/12345',
+  )
+  assert.equal(permalinkPathNeedle('https://instagram.com/stories/user,name/12345'), null)
+  assert.equal(permalinkPathNeedle('https://instagram.com/stories/username/12(345)'), null)
+  assert.equal(permalinkPathNeedle('https://instagram.com/stories/username/"12345"'), null)
   assert.equal(escapeIlikePattern('a%b_c\\d'), 'a\\%b\\_c\\\\d')
 
   // Path-loaded content_log row with query string still matches via normalizePermalink
@@ -1686,7 +1698,7 @@ test('syncActiveStoryInsights: acquires and releases the insights lock around ca
     },
   })
   assert.equal(summary.skippedBusy, undefined)
-  assert.deepEqual(events, ['acquire:120', 'release:story-run'])
+  assert.deepEqual(events, ['acquire:60', 'release:story-run'])
 })
 
 test('listActiveStories query scans soonest-expiry Stories and skips no-media / thumbnail columns', () => {
@@ -2031,6 +2043,8 @@ test('storyGraphRequestTimeoutMs caps Graph calls at 7s with a 1.5s margin', () 
   assert.equal(storyGraphRequestTimeoutMs(deadline, 80_000), 7_000)
   assert.equal(storyGraphRequestTimeoutMs(deadline, 95_000), 3_500)
   assert.equal(storyGraphRequestTimeoutMs(deadline, 90_000), 7_000)
+  assert.equal(storyGraphRequestTimeoutMs(deadline, 100_000), 0)
+  assert.equal(storyGraphRequestTimeoutMs(deadline, 101_000), 0)
 })
 
 test('dashboard Story navigation cell uses navigation only; MetricCell rejects non-finite values', () => {
@@ -2084,7 +2098,7 @@ test('shouldFinalizeStoryAfterFetchFailure: grace window keeps transient errors 
       error: new EmptyStoryInsightsError(),
       errorCode: 'meta_error',
     }),
-    true,
+    false,
   )
   assert.equal(isEmptyStoryInsightsError(new EmptyStoryInsightsError()), true)
   assert.equal(isEmptyStoryInsightsPayload({ media_id: 'm', media_type: 'story', metrics: {} }), true)
@@ -2092,6 +2106,14 @@ test('shouldFinalizeStoryAfterFetchFailure: grace window keeps transient errors 
     shouldFinalizeStoryAfterFetchFailure({
       ageMs: STORY_FINALIZE_AFTER_MS,
       error: timeout,
+      errorCode: 'meta_error',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldFinalizeStoryAfterFetchFailure({
+      ageMs: STORY_FINALIZE_AFTER_MS,
+      error: new EmptyStoryInsightsError(),
       errorCode: 'meta_error',
     }),
     true,
@@ -2134,7 +2156,7 @@ test('syncActiveStoryInsights: grace-window timeout/rate_limit/meta_error leave 
   }
 })
 
-test('syncActiveStoryInsights: grace-window media_not_found and empty payload finalize', async () => {
+test('syncActiveStoryInsights: grace-window media_not_found finalizes; empty payload stays retryable', async () => {
   const story = post({
     id: 'story-grace-gone',
     account_id: 'acc-ig-1',
@@ -2161,8 +2183,8 @@ test('syncActiveStoryInsights: grace-window media_not_found and empty payload fi
   })
   const emptySummary = await syncActiveStoryInsights({ maxDurationMs: 30_000, now, deps: empty })
   const emptyBag = empty as StoryCaptureDeps & { _finalized: string[] }
-  assert.equal(emptySummary.finalized, 1)
-  assert.deepEqual(emptyBag._finalized, ['story-grace-empty'])
+  assert.equal(emptySummary.finalized, 0)
+  assert.deepEqual(emptyBag._finalized, [])
 })
 
 test('syncActiveStoryInsights: grace-window successful capture finalizes after the Meta fetch', async () => {
@@ -2244,4 +2266,138 @@ test('social-publisher route measures Story capture from invocation start', () =
     /invocationStart \+ PUBLISHER_MAX_DURATION_MS - PUBLISHER_STORY_RESPONSE_MARGIN_MS/,
   )
   assert.match(src, /storyCaptureDurationMs\(remainingFromInvocationMs\)/)
+})
+
+test('syncSocialPostInsights: daily Story finalization stamps only after insertSnapshots succeeds', async () => {
+  const events: string[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-finalize-after-insert',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => capturedPresence('story-finalize-after-insert'),
+    insertSnapshots: async (rows) => {
+      events.push('insert')
+      return rows.length
+    },
+    hasOkSnapshot: async () => true,
+    finalizeStoryMetrics: async (id) => {
+      events.push(`finalize:${id}`)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => ({
+      media_id: 'ms',
+      media_type: 'story',
+      metrics: { views: 18, reach: 14 },
+    }),
+    now: () => new Date('2026-12-21T00:10:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.deepEqual(events, ['insert', 'finalize:story-finalize-after-insert'])
+})
+
+test('syncSocialPostInsights: insertSnapshots throw leaves story_metrics_finalized_at unstamped', async () => {
+  const finalized: string[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-insert-fail',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => capturedPresence('story-insert-fail'),
+    insertSnapshots: async () => {
+      throw new Error('Could not insert insight snapshots.')
+    },
+    hasOkSnapshot: async () => true,
+    finalizeStoryMetrics: async (id) => {
+      finalized.push(id)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => ({
+      media_id: 'ms',
+      media_type: 'story',
+      metrics: { views: 18, reach: 14 },
+    }),
+    now: () => new Date('2026-12-21T00:10:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.deepEqual(finalized, [])
+})
+
+test('syncSocialPostInsights: EmptyStoryInsightsError stays unfinalized during 24h–24h30m grace window', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const finalized: string[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-grace-empty',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => false,
+    finalizeStoryMetrics: async (id) => {
+      finalized.push(id)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      throw new EmptyStoryInsightsError()
+    },
+    now: () => new Date('2026-12-21T00:15:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.equal(inserted[0]?.error_code, 'meta_error')
+  assert.deepEqual(finalized, [])
+})
+
+test('retryInsightsSyncWhileBusy: waits through a brief Story capture lock then succeeds', async () => {
+  let attempts = 0
+  let clock = 0
+  const sleeps: number[] = []
+  const summary = await retryInsightsSyncWhileBusy(
+    async () => {
+      attempts++
+      if (attempts < 3) throw new InsightsSyncInProgressError()
+      return { accounts: [], inserted: 4 }
+    },
+    {
+      budgetMs: 65_000,
+      intervalMs: 5_000,
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        clock += ms
+      },
+    },
+  )
+  assert.equal(summary.inserted, 4)
+  assert.equal(attempts, 3)
+  assert.deepEqual(sleeps, [5_000, 5_000])
+})
+
+test('social-insights-sync route retries a busy lock before returning 409', () => {
+  const src = readFileSync(
+    join(process.cwd(), 'src/app/api/internal/social-insights-sync/route.ts'),
+    'utf8',
+  )
+  assert.match(src, /retryInsightsSyncWhileBusy\(runInsightsSync\)/)
 })

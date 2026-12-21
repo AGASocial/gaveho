@@ -239,4 +239,12 @@ test('storyCaptureState / storyStatusLabel: active, finalized, expired, no media
   })
   assert.equal(storyCaptureState(expired, now), 'expired_no_data')
   assert.equal(storyStatusLabel(expired, now), 'Expiró sin datos')
+
+  const graceUnfinalized = storyPost({
+    published_at: '2026-12-19T17:45:00.000Z',
+    story_metrics_finalized_at: null,
+    latest: snap({ status: 'skipped', error_code: 'story_expired', views: null }),
+  })
+  // 24h15m after publish, still unfinalized → active (grace window through 24h30m).
+  assert.equal(storyCaptureState(graceUnfinalized, now), 'active')
 })

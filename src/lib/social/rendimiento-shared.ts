@@ -154,7 +154,8 @@ export function displayMediaType(mediaType: string, mediaUrls: string[], platfor
 
 export type StoryCaptureState = 'active' | 'finalized' | 'expired_no_data' | 'no_media_id' | null
 
-const STORY_LIFETIME_MS = 24 * 60 * 60 * 1000
+/** Unfinalized Stories stay "active" through the 24 h–24 h 30 m grace window. */
+const STORY_FINALIZE_AFTER_MS = (24 * 60 + 30) * 60 * 1000
 
 /** Story capture lifecycle for Rendimiento badges. Non-stories return null. */
 export function storyCaptureState(
@@ -174,7 +175,8 @@ export function storyCaptureState(
 
   const publishedMs = post.published_at ? new Date(post.published_at).getTime() : NaN
   const age = Number.isFinite(publishedMs) ? now.getTime() - publishedMs : 0
-  if (age >= STORY_LIFETIME_MS) {
+  // Keep the grace window open until 24 h 30 m so a late capture is not shown as expired.
+  if (age >= STORY_FINALIZE_AFTER_MS) {
     return latestOk ? 'finalized' : 'expired_no_data'
   }
   return 'active'

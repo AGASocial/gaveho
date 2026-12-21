@@ -93,9 +93,12 @@ export function permalinkPathNeedle(permalink: string | null | undefined): strin
     if (!path || path === '/') return null
     const trimmed =
       path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
-    // Strict shortcode only — rejects `,().` and other PostgREST `.or()` separators.
-    const match = trimmed.match(/^\/(reel|p|tv|stories)\/[A-Za-z0-9_-]+$/)
-    return match ? match[0] : null
+    // Strict shortcode only — rejects `,()"'` and other PostgREST `.or()` separators.
+    const feed = trimmed.match(/^\/(reel|p|tv)\/[A-Za-z0-9_-]+$/)
+    if (feed) return feed[0]
+    // Stories: /stories/username/mediaId (username may include . or _).
+    const story = trimmed.match(/^\/stories\/[A-Za-z0-9._]+\/[A-Za-z0-9_-]+$/)
+    return story ? story[0] : null
   } catch {
     return null
   }
