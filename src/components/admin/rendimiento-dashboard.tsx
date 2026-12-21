@@ -9,12 +9,14 @@ import { Loader2, RefreshCw, ExternalLink, ChevronDown, ChevronRight, ImageOff }
 import { isHttpsUrl, isSafeHttpUrl } from '@/lib/blog/sanitize'
 import { selectRendimientoThumb } from '@/lib/social/post-thumbnails'
 import {
+  aggregateStoryWorkingGroups,
   aggregateWorkingGroups,
   chicagoDateKey,
   compareNullableNumber,
   displayMediaType,
   formatChicago,
   formatWatchSeconds,
+  isStoryRendimientoPost,
   storyCaptureState,
   storyStatusLabel,
   type InsightSnapshot,
@@ -204,6 +206,25 @@ function formatEngagement(rate: number | null | undefined): string {
   return `${(rate * 100).toFixed(1)}%`
 }
 
+function formatAvg(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '—'
+  return value.toLocaleString('es-MX', { maximumFractionDigits: 1 })
+}
+
+function StoryKpi({ label, value, hint }: { label: string; value: string; hint?: string }) {
+  return (
+    <Card>
+      <CardHeader className="pb-1">
+        <CardTitle className="text-xs font-medium text-muted-foreground">{label}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <p className="text-lg font-semibold tabular-nums">{value}</p>
+        {hint && <p className="text-xs text-muted-foreground mt-0.5">{hint}</p>}
+      </CardContent>
+    </Card>
+  )
+}
+
 function MetaBadge({ children }: { children: ReactNode }) {
   return (
     <Badge variant="secondary" className="text-[0.65rem] font-normal">
@@ -305,6 +326,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   const [sortKey, setSortKey] = useState<SortKey>('views')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
   const [workingBy, setWorkingBy] = useState<WorkingGroupBy>('style')
+  const [storyWorkingBy, setStoryWorkingBy] = useState<WorkingGroupBy>('style')
   const [expanded, setExpanded] = useState<string | null>(null)
   const [historyByPost, setHistoryByPost] = useState<Record<string, InsightSnapshot[]>>({})
   const [fullMetaByPost, setFullMetaByPost] = useState<Record<string, Record<string, unknown> | null>>({})
@@ -447,6 +469,12 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   ])
 
   const workingRows = useMemo(() => aggregateWorkingGroups(filtered, workingBy), [workingBy, filtered])
+  const storyWorkingRows = useMemo(
+    () => aggregateStoryWorkingGroups(filtered.filter(isStoryRendimientoPost), storyWorkingBy),
+    [storyWorkingBy, filtered],
+  )
+  const stories = data.stories
+  const hasStories = (stories?.totals.count ?? 0) > 0
 
   const sortLabel = (key: SortKey, label: string) => (
     <button type="button" className="hover:underline inline-flex items-center gap-0.5" onClick={() => toggleSort(key)}>
@@ -486,7 +514,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
       <div className="grid gap-4 md:grid-cols-2">
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium">Promedios por categoría</CardTitle>
+            <CardTitle className="text-sm font-medium">Promedios por categoría · Reels y posts</CardTitle>
           </CardHeader>
           <CardContent className="text-xs space-y-1">
             {data.byCategory.length === 0 && <p className="text-muted-foreground">Sin datos aún.</p>}
@@ -503,7 +531,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium">Promedios por cuenta</CardTitle>
+            <CardTitle className="text-sm font-medium">Promedios por cuenta · Reels y posts</CardTitle>
           </CardHeader>
           <CardContent className="text-xs space-y-1">
             {data.byAccount.length === 0 && <p className="text-muted-foreground">Sin datos aún.</p>}
@@ -522,7 +550,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
 
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-sm font-medium">Top 5 por vistas</CardTitle>
+          <CardTitle className="text-sm font-medium">Top 5 por vistas · Reels y posts</CardTitle>
         </CardHeader>
         <CardContent className="text-sm space-y-1">
           {data.top5.length === 0 && <p className="text-muted-foreground text-xs">Sin datos aún.</p>}
@@ -546,7 +574,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
       <Card>
         <CardHeader className="pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
           <div>
-            <CardTitle className="text-sm font-medium">Qué está funcionando</CardTitle>
+            <CardTitle className="text-sm font-medium">Qué está funcionando · Reels y posts</CardTitle>
             <p className="text-xs text-muted-foreground mt-0.5">
               Engagement = (likes + comentarios + guardados + shares) / vistas · solo si las cuatro métricas están presentes · promedios ignoran nulos
             </p>
@@ -608,6 +636,176 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
           )}
         </CardContent>
       </Card>
+
+      <section className="space-y-4 border-t border-border pt-6" aria-labelledby="rendimiento-stories-heading">
+        <div>
+          <h2 id="rendimiento-stories-heading" className="text-lg font-semibold">
+            Stories
+          </h2>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Estadísticas solo de historias de Instagram. No se mezclan con Reels, posts, TikTok ni YouTube.
+          </p>
+        </div>
+
+        {!hasStories && <p className="text-sm text-muted-foreground">Sin Stories aún.</p>}
+
+        {hasStories && stories && (
+          <>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <StoryKpi label="Stories publicadas" value={stories.totals.count.toLocaleString('es-MX')} />
+              <StoryKpi label="Promedio de vistas" value={formatAvg(stories.totals.avg_views)} />
+              <StoryKpi label="Promedio de alcance" value={formatAvg(stories.totals.avg_reach)} />
+              <StoryKpi label="Promedio de respuestas" value={formatAvg(stories.totals.avg_replies)} />
+              <StoryKpi
+                label="Promedio de salidas"
+                value={formatAvg(stories.totals.avg_exits)}
+                hint={
+                  stories.totals.exit_rate == null
+                    ? 'Tasa de salida: —'
+                    : `Tasa de salida: ${formatEngagement(stories.totals.exit_rate)}`
+                }
+              />
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <Card>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm font-medium">Promedios por cuenta · Stories</CardTitle>
+                </CardHeader>
+                <CardContent className="text-xs space-y-1">
+                  {stories.byAccount.length === 0 && (
+                    <p className="text-muted-foreground">Sin datos aún.</p>
+                  )}
+                  {stories.byAccount.map((r) => (
+                    <div key={r.key} className="flex justify-between gap-2 border-b border-border/40 py-1">
+                      <span>
+                        {r.key} <span className="text-muted-foreground">({r.count})</span>
+                      </span>
+                      <span>
+                        {formatAvg(r.avg_views)} vistas · {formatAvg(r.avg_reach)} alcance ·{' '}
+                        {formatAvg(r.avg_replies)} resp. · {formatAvg(r.avg_exits)} salidas
+                      </span>
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+              <Card>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm font-medium">Promedios por categoría · Stories</CardTitle>
+                </CardHeader>
+                <CardContent className="text-xs space-y-1">
+                  {stories.byCategory.length === 0 && (
+                    <p className="text-muted-foreground">Sin datos aún.</p>
+                  )}
+                  {stories.byCategory.map((r) => (
+                    <div key={r.key} className="flex justify-between gap-2 border-b border-border/40 py-1">
+                      <span>
+                        {r.key} <span className="text-muted-foreground">({r.count})</span>
+                      </span>
+                      <span>
+                        {formatAvg(r.avg_views)} vistas · {formatAvg(r.avg_reach)} alcance ·{' '}
+                        {formatAvg(r.avg_replies)} resp. · {formatAvg(r.avg_navigation)} nav.
+                      </span>
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            </div>
+
+            <Card>
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm font-medium">Top 5 Stories</CardTitle>
+              </CardHeader>
+              <CardContent className="text-sm space-y-1">
+                {stories.top5.length === 0 && (
+                  <p className="text-muted-foreground text-xs">Sin datos aún.</p>
+                )}
+                <ol className="list-decimal list-inside space-y-1">
+                  {stories.top5.map((t) => (
+                    <li key={t.id} className="flex flex-wrap gap-2 items-baseline">
+                      <span className="font-medium">{formatAvg(t.views)} vistas</span>
+                      <span className="text-muted-foreground">
+                        {formatAvg(t.reach)} alcance · {formatAvg(t.replies)} resp.
+                      </span>
+                      <span className="text-muted-foreground">{t.account}</span>
+                      {t.topic && <span>— {t.topic}</span>}
+                      {t.permalink && (
+                        <SafeExternalLink href={t.permalink}>
+                          ver <ExternalLink className="size-3" />
+                        </SafeExternalLink>
+                      )}
+                    </li>
+                  ))}
+                </ol>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-sm font-medium">Qué está funcionando · Stories</CardTitle>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Promedios de vistas, alcance, respuestas y salidas · ignoran nulos · solo Stories con captura ok
+                  </p>
+                </div>
+                <label className="flex items-center gap-2 text-xs">
+                  <span className="text-muted-foreground">Agrupar por</span>
+                  <select
+                    className="h-8 rounded-lg border border-border bg-background px-2"
+                    value={storyWorkingBy}
+                    onChange={(e) => setStoryWorkingBy(e.target.value as WorkingGroupBy)}
+                  >
+                    <option value="style">Estilo</option>
+                    <option value="producer">Productor</option>
+                    <option value="category">Categoría</option>
+                    <option value="series">Serie</option>
+                    <option value="tag">Tag</option>
+                  </select>
+                </label>
+              </CardHeader>
+              <CardContent className="text-xs">
+                {storyWorkingRows.length === 0 && <p className="text-muted-foreground">Sin datos aún.</p>}
+                {storyWorkingRows.length > 0 && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead className="text-left text-muted-foreground">
+                        <tr>
+                          <th className="pr-3 py-1">Grupo</th>
+                          <th className="pr-3 py-1">Stories</th>
+                          <th className="pr-3 py-1">Avg vistas</th>
+                          <th className="pr-3 py-1">Avg alcance</th>
+                          <th className="pr-3 py-1">Avg respuestas</th>
+                          <th className="pr-3 py-1">Avg salidas</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {storyWorkingRows.map((r) => (
+                          <tr key={r.key} className="border-t border-border/40">
+                            <td className="pr-3 py-1 font-medium">{r.key}</td>
+                            <td className="pr-3 py-1">{r.count}</td>
+                            <td className="pr-3 py-1">
+                              <MetricCell value={r.avg_views != null ? Math.round(r.avg_views) : null} />
+                            </td>
+                            <td className="pr-3 py-1">
+                              <MetricCell value={r.avg_reach != null ? Math.round(r.avg_reach) : null} />
+                            </td>
+                            <td className="pr-3 py-1">
+                              <MetricCell value={r.avg_replies != null ? Math.round(r.avg_replies) : null} />
+                            </td>
+                            <td className="pr-3 py-1">
+                              <MetricCell value={r.avg_exits != null ? Math.round(r.avg_exits) : null} />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </>
+        )}
+      </section>
 
       <div className="flex flex-wrap gap-3 items-end text-sm">
         <label className="flex flex-col gap-1">

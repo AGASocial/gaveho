@@ -121,6 +121,74 @@ export type MetricAverages = {
   total_interactions: number | null
 }
 
+export type FeedTopRow = {
+  id: string
+  account: string
+  topic: string | null
+  views: number | null
+  permalink: string | null
+}
+
+export type FeedRendimientoAggregates = {
+  byCategory: MetricAverages[]
+  byAccount: MetricAverages[]
+  byWorking: WorkingGroupRow[]
+  top5: FeedTopRow[]
+}
+
+export type StoryMetricAverages = {
+  key: string
+  count: number
+  avg_views: number | null
+  avg_reach: number | null
+  avg_replies: number | null
+  avg_navigation: number | null
+  avg_exits: number | null
+}
+
+export type StoryWorkingGroupRow = {
+  key: string
+  count: number
+  avg_views: number | null
+  avg_reach: number | null
+  avg_replies: number | null
+  avg_exits: number | null
+}
+
+export type StoryTopRow = {
+  id: string
+  account: string
+  topic: string | null
+  views: number | null
+  reach: number | null
+  replies: number | null
+  permalink: string | null
+}
+
+export type StoryRendimientoTotals = {
+  count: number
+  withMetrics: number
+  avg_views: number | null
+  avg_reach: number | null
+  avg_replies: number | null
+  avg_shares: number | null
+  avg_navigation: number | null
+  avg_exits: number | null
+  /** Mean of per-Story exits/views when both are present and views > 0. */
+  exit_rate: number | null
+  /** Mean of per-Story replies/views when both are present and views > 0. */
+  reply_rate: number | null
+}
+
+export type StoryRendimientoStats = {
+  totals: StoryRendimientoTotals
+  byAccount: StoryMetricAverages[]
+  byCategory: StoryMetricAverages[]
+  top5: StoryTopRow[]
+  /** Precomputed by style (default). Client can regroup via {@link aggregateStoryWorkingGroups}. */
+  byWorking: StoryWorkingGroupRow[]
+}
+
 export type RendimientoPayload = {
   posts: RendimientoPost[]
   banners: AccountBanner[]
@@ -128,13 +196,9 @@ export type RendimientoPayload = {
   byAccount: MetricAverages[]
   /** Precomputed “Qué está funcionando” by style (default). Client can regroup via pure helpers. */
   byWorking: WorkingGroupRow[]
-  top5: Array<{
-    id: string
-    account: string
-    topic: string | null
-    views: number | null
-    permalink: string | null
-  }>
+  top5: FeedTopRow[]
+  /** Instagram Stories only. Empty totals/lists when the lookback has no Stories. */
+  stories: StoryRendimientoStats
   accounts: Array<{ id: string; username: string | null; label: string; platform: string }>
   categories: string[]
   producers: string[]
@@ -272,6 +336,8 @@ export function engagementRateFromLatest(
 }
 
 type WorkingPost = {
+  /** When present, Stories are excluded from feed working groups. */
+  media_type?: string
   producer: string | null
   style: string | null
   category: string | null
@@ -307,7 +373,7 @@ export function aggregateWorkingGroups(
   posts: WorkingPost[],
   by: WorkingGroupBy,
 ): WorkingGroupRow[] {
-  const ok = posts.filter((p) => p.latest?.status === 'ok')
+  const ok = posts.filter((p) => p.latest?.status === 'ok' && p.media_type !== 'story')
   const groups = new Map<string, WorkingPost[]>()
   for (const p of ok) {
     for (const key of groupKeysForPost(p, by)) {
@@ -398,5 +464,280 @@ export function mergePostContentFields(
     series: str(m?.series),
     duration_sec: duration,
     tags,
+  }
+}
+
+/** Feed / Reels / TikTok / YouTube — everything that is not an Instagram Story. */
+export function isFeedRendimientoPost(post: Pick<RendimientoPost, 'media_type'>): boolean {
+  return post.media_type !== 'story'
+}
+
+export function isStoryRendimientoPost(post: Pick<RendimientoPost, 'media_type'>): boolean {
+  return post.media_type === 'story'
+}
+
+export function accountDisplayKey(
+  post: Pick<RendimientoPost, 'account_username' | 'account_label'>,
+): string {
+  return post.account_username ? `@${post.account_username}` : post.account_label
+}
+
+function avgRounded(nums: number[]): number | null {
+  if (!nums.length) return null
+  return Math.round(nums.reduce((a, b) => a + b, 0) / nums.length)
+}
+
+type FeedAggregateable = {
+  key: string
+  views: number | null
+  reach: number | null
+  likes: number | null
+  comments: number | null
+  saved: number | null
+  shares: number | null
+  total_interactions: number | null
+}
+
+/** Same rounding and null-ignore rules as insights-sync `averageMetricsByKey`. */
+export function averageFeedMetricsByKey(rows: FeedAggregateable[]): MetricAverages[] {
+  const groups = new Map<string, FeedAggregateable[]>()
+  for (const row of rows) {
+    const list = groups.get(row.key) ?? []
+    list.push(row)
+    groups.set(row.key, list)
+  }
+  return [...groups.entries()]
+    .map(([key, list]) => ({
+      key,
+      count: list.length,
+      views: avgRounded(list.map((r) => r.views).filter((n): n is number => n != null)),
+      reach: avgRounded(list.map((r) => r.reach).filter((n): n is number => n != null)),
+      likes: avgRounded(list.map((r) => r.likes).filter((n): n is number => n != null)),
+      comments: avgRounded(list.map((r) => r.comments).filter((n): n is number => n != null)),
+      saved: avgRounded(list.map((r) => r.saved).filter((n): n is number => n != null)),
+      shares: avgRounded(list.map((r) => r.shares).filter((n): n is number => n != null)),
+      total_interactions: avgRounded(
+        list.map((r) => r.total_interactions).filter((n): n is number => n != null),
+      ),
+    }))
+    .sort((a, b) => a.key.localeCompare(b.key))
+}
+
+export function topFeedByViews<T extends { views: number | null }>(rows: T[], limit = 5): T[] {
+  return [...rows]
+    .filter((r) => r.views != null)
+    .sort((a, b) => (b.views ?? 0) - (a.views ?? 0))
+    .slice(0, limit)
+}
+
+/**
+ * Feed/Reels aggregates. Stories never enter byCategory, byAccount, top5, or byWorking.
+ * TikTok and YouTube stay in this group (`media_type !== 'story'`).
+ */
+export function buildFeedRendimientoAggregates(posts: RendimientoPost[]): FeedRendimientoAggregates {
+  const feed = posts.filter(isFeedRendimientoPost)
+  const okRows = feed
+    .filter((p) => p.latest?.status === 'ok')
+    .map((p) => ({
+      id: p.id,
+      account: accountDisplayKey(p),
+      topic: p.topic,
+      permalink: p.published_permalink,
+      categoryKey: p.category ?? '(sin categoría)',
+      accountKey: accountDisplayKey(p),
+      views: p.latest!.views,
+      reach: p.latest!.reach,
+      likes: p.latest!.likes,
+      comments: p.latest!.comments,
+      saved: p.latest!.saved,
+      shares: p.latest!.shares,
+      total_interactions: p.latest!.total_interactions,
+    }))
+
+  return {
+    byCategory: averageFeedMetricsByKey(okRows.map((r) => ({ ...r, key: r.categoryKey }))),
+    byAccount: averageFeedMetricsByKey(okRows.map((r) => ({ ...r, key: r.accountKey }))),
+    byWorking: aggregateWorkingGroups(feed, 'style'),
+    top5: topFeedByViews(okRows, 5).map((r) => ({
+      id: r.id,
+      account: r.account,
+      topic: r.topic,
+      views: r.views,
+      permalink: r.permalink,
+    })),
+  }
+}
+
+export function emptyStoryRendimientoStats(): StoryRendimientoStats {
+  return {
+    totals: {
+      count: 0,
+      withMetrics: 0,
+      avg_views: null,
+      avg_reach: null,
+      avg_replies: null,
+      avg_shares: null,
+      avg_navigation: null,
+      avg_exits: null,
+      exit_rate: null,
+      reply_rate: null,
+    },
+    byAccount: [],
+    byCategory: [],
+    top5: [],
+    byWorking: [],
+  }
+}
+
+/** Per-Story rate: numerator / views when both present and views > 0. */
+export function storyRateFromLatest(
+  numerator: number | null | undefined,
+  views: number | null | undefined,
+): number | null {
+  if (numerator == null || views == null || views <= 0) return null
+  return numerator / views
+}
+
+type StoryAggPost = Pick<
+  RendimientoPost,
+  | 'id'
+  | 'media_type'
+  | 'account_username'
+  | 'account_label'
+  | 'category'
+  | 'topic'
+  | 'published_permalink'
+  | 'producer'
+  | 'style'
+  | 'series'
+  | 'tags'
+  | 'latest'
+>
+
+function storyOkPosts(posts: StoryAggPost[]): StoryAggPost[] {
+  return posts.filter((p) => isStoryRendimientoPost(p) && p.latest?.status === 'ok')
+}
+
+function storyMetricValues(
+  list: StoryAggPost[],
+  field: 'views' | 'reach' | 'replies' | 'navigation' | 'exits' | 'shares',
+): number[] {
+  return list.map((p) => p.latest![field]).filter((n): n is number => n != null)
+}
+
+function averageStoryMetrics(list: StoryAggPost[], key: string): StoryMetricAverages {
+  return {
+    key,
+    count: list.length,
+    avg_views: avg(storyMetricValues(list, 'views')),
+    avg_reach: avg(storyMetricValues(list, 'reach')),
+    avg_replies: avg(storyMetricValues(list, 'replies')),
+    avg_navigation: avg(storyMetricValues(list, 'navigation')),
+    avg_exits: avg(storyMetricValues(list, 'exits')),
+  }
+}
+
+function groupStoryAverages(
+  posts: StoryAggPost[],
+  keyOf: (p: StoryAggPost) => string,
+): StoryMetricAverages[] {
+  const groups = new Map<string, StoryAggPost[]>()
+  for (const p of posts) {
+    const key = keyOf(p)
+    const list = groups.get(key) ?? []
+    list.push(p)
+    groups.set(key, list)
+  }
+  return [...groups.entries()]
+    .map(([key, list]) => averageStoryMetrics(list, key))
+    .sort((a, b) => a.key.localeCompare(b.key))
+}
+
+/**
+ * Group Stories by style | producer | category | series | tag.
+ * Only media_type === 'story' with latest status ok. Nulls ignored in averages.
+ */
+export function aggregateStoryWorkingGroups(
+  posts: StoryAggPost[],
+  by: WorkingGroupBy,
+): StoryWorkingGroupRow[] {
+  const ok = storyOkPosts(posts)
+  const groups = new Map<string, StoryAggPost[]>()
+  for (const p of ok) {
+    for (const key of groupKeysForPost(p, by)) {
+      const list = groups.get(key) ?? []
+      list.push(p)
+      groups.set(key, list)
+    }
+  }
+
+  const rows: StoryWorkingGroupRow[] = [...groups.entries()].map(([key, list]) => ({
+    key,
+    count: list.length,
+    avg_views: avg(storyMetricValues(list, 'views')),
+    avg_reach: avg(storyMetricValues(list, 'reach')),
+    avg_replies: avg(storyMetricValues(list, 'replies')),
+    avg_exits: avg(storyMetricValues(list, 'exits')),
+  }))
+
+  rows.sort((a, b) => {
+    const av = a.avg_views
+    const bv = b.avg_views
+    if (av == null && bv == null) return a.key.localeCompare(b.key)
+    if (av == null) return 1
+    if (bv == null) return -1
+    if (bv !== av) return bv - av
+    return a.key.localeCompare(b.key)
+  })
+  return rows
+}
+
+/**
+ * Story-only statistics. Feed/Reels never enter this block.
+ * Averages use latest status='ok' snapshots only (caller applies Story ok-fallback first).
+ */
+export function buildStoryRendimientoStats(posts: StoryAggPost[]): StoryRendimientoStats {
+  const stories = posts.filter(isStoryRendimientoPost)
+  if (!stories.length) return emptyStoryRendimientoStats()
+
+  const ok = storyOkPosts(stories)
+  const exitRates = ok
+    .map((p) => storyRateFromLatest(p.latest!.exits, p.latest!.views))
+    .filter((n): n is number => n != null)
+  const replyRates = ok
+    .map((p) => storyRateFromLatest(p.latest!.replies, p.latest!.views))
+    .filter((n): n is number => n != null)
+
+  const top5 = [...ok]
+    .filter((p) => p.latest!.views != null)
+    .sort((a, b) => (b.latest!.views ?? 0) - (a.latest!.views ?? 0))
+    .slice(0, 5)
+    .map((p) => ({
+      id: p.id,
+      account: accountDisplayKey(p),
+      topic: p.topic,
+      views: p.latest!.views,
+      reach: p.latest!.reach,
+      replies: p.latest!.replies,
+      permalink: p.published_permalink,
+    }))
+
+  return {
+    totals: {
+      count: stories.length,
+      withMetrics: ok.length,
+      avg_views: avg(storyMetricValues(ok, 'views')),
+      avg_reach: avg(storyMetricValues(ok, 'reach')),
+      avg_replies: avg(storyMetricValues(ok, 'replies')),
+      avg_shares: avg(storyMetricValues(ok, 'shares')),
+      avg_navigation: avg(storyMetricValues(ok, 'navigation')),
+      avg_exits: avg(storyMetricValues(ok, 'exits')),
+      exit_rate: avg(exitRates),
+      reply_rate: avg(replyRates),
+    },
+    byAccount: groupStoryAverages(ok, accountDisplayKey),
+    byCategory: groupStoryAverages(ok, (p) => p.category ?? '(sin categoría)'),
+    top5,
+    byWorking: aggregateStoryWorkingGroups(stories, 'style'),
   }
 }
