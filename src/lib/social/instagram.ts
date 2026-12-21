@@ -220,11 +220,53 @@ export async function createReelContainer(input: { token: string; host: ApiHost;
 
 export type ContainerPollState = 'finished' | 'published' | 'in_progress'
 
+/** Meta transient / rate-limit codes. Anything else from Graph is treated as a client error. */
+const TRANSIENT_META_CODES = new Set([1, 2, 4, 17, 32, 613, 80004, 9007])
+
+/** True when Graph/network failed without a definitive Meta client error. */
+export function isTransientGraphFailure(cause: unknown): boolean {
+  if (!(cause instanceof MetaApiError)) return true
+  if (TRANSIENT_META_CODES.has(cause.code)) return true
+  return cause.code === 429 || cause.code >= 500
+}
+
+/** True for Meta 4xx-style errors that will not succeed on retry (token, permission, invalid param). */
+export function isDefinitiveMetaClientError(cause: unknown): boolean {
+  return cause instanceof MetaApiError && !isTransientGraphFailure(cause)
+}
+
+/** True when waitFor* reported a container Meta marked ERROR or EXPIRED. */
+export function isDefinitiveContainerProcessingError(cause: unknown): boolean {
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '')
+  return /\((ERROR|EXPIRED)\b/.test(raw)
+}
+
+/** True when the 23 h TTL path confirmed the container is no longer usable. */
+export function isInstagramContainerExpiredError(cause: unknown): boolean {
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '')
+  return /media container expired/i.test(raw)
+}
+
+async function pollContainerStatus(api: { token: string; host: ApiHost }, containerId: string) {
+  try {
+    return await metaRequest<{ status_code?: string; status?: string }>(api, `${containerId}?fields=status_code,status`)
+  } catch (cause) {
+    // Resume must not fail the row on a blip: media_publish may already have succeeded.
+    if (isDefinitiveMetaClientError(cause)) throw cause
+    return null
+  }
+}
+
 /** Polls a container until FINISHED, PUBLISHED, or the budget runs out. Throws on ERROR/EXPIRED. */
 export async function waitForReelContainer(api: { token: string; host: ApiHost }, containerId: string, budgetMs: number, intervalMs = 5000) {
   const deadline = Date.now() + budgetMs
   for (;;) {
-    const c = await metaRequest<{ status_code?: string; status?: string }>(api, `${containerId}?fields=status_code,status`)
+    const c = await pollContainerStatus(api, containerId)
+    if (!c) {
+      if (Date.now() + intervalMs > deadline) return 'in_progress' as const
+      await new Promise((r) => setTimeout(r, intervalMs))
+      continue
+    }
     if (c.status_code === 'PUBLISHED') return 'published' as const
     if (c.status_code === 'FINISHED') return 'finished' as const
     if (c.status_code === 'ERROR' || c.status_code === 'EXPIRED') {
@@ -242,9 +284,12 @@ export async function readContainerStatusCode(api: { token: string; host: ApiHos
 
 type IgMediaRef = { id?: string; permalink?: string; timestamp?: string; media_product_type?: string }
 
+const PUBLISH_LOOKUP_SKEW_MS = 5 * 60_000
+
 /**
- * Best-effort lookup of media already published from a container.
- * The IG Container node has no published-media id; Stories live on /stories, Reels on /media.
+ * Lookup of media already published from a container.
+ * Attaches an id only when exactly one unambiguous candidate exists. Never falls back to the
+ * unfiltered account list — a wrong id would point insights/permalinks at another post.
  */
 export async function resolvePublishedMediaFromAccount(
   api: { token: string; host: ApiHost },
@@ -261,19 +306,27 @@ export async function resolvePublishedMediaFromAccount(
   const items = (data?.data ?? []).filter((m) => m.id)
   if (!items.length) return null
   const createdMs = containerCreatedAt ? new Date(containerCreatedAt).getTime() : NaN
-  const scored = items
-    .map((m) => ({ m, t: m.timestamp ? new Date(m.timestamp).getTime() : NaN }))
-    .filter(({ m, t }) => {
-      if (kind === 'reel' && m.media_product_type && m.media_product_type !== 'REELS') return false
-      if (!Number.isNaN(createdMs) && !Number.isNaN(t) && t + 5 * 60_000 < createdMs) return false
-      return true
-    })
-  const pool = scored.length ? scored : items.map((m) => ({ m, t: m.timestamp ? new Date(m.timestamp).getTime() : 0 }))
-  // Earliest item at/after container creation is the one this publish produced; later app posts are newer.
-  pool.sort((a, b) => (a.t || 0) - (b.t || 0))
-  const pick = !Number.isNaN(createdMs) ? pool[0] : pool[pool.length - 1]
-  if (!pick?.m.id) return null
-  return { mediaId: pick.m.id, permalink: pick.m.permalink ?? null }
+  const candidates = items.filter((m) => {
+    if (kind === 'reel' && m.media_product_type && m.media_product_type !== 'REELS') return false
+    if (Number.isNaN(createdMs)) return true
+    const t = m.timestamp ? new Date(m.timestamp).getTime() : NaN
+    if (Number.isNaN(t)) return false
+    return t + PUBLISH_LOOKUP_SKEW_MS >= createdMs
+  })
+  if (candidates.length !== 1 || !candidates[0]?.id) return null
+  return { mediaId: candidates[0].id, permalink: candidates[0].permalink ?? null }
+}
+
+async function readPublishedMedia(
+  api: { token: string; host: ApiHost },
+  mediaId: string,
+  fallbackPermalink: string | null,
+): Promise<{ mediaId: string; permalink: string | null }> {
+  const media = await metaRequest<{ id: string; permalink?: string }>(
+    api,
+    `${encodeURIComponent(mediaId)}?fields=id,permalink`,
+  ).catch(() => ({ id: mediaId, permalink: fallbackPermalink ?? undefined }))
+  return { mediaId: media.id || mediaId, permalink: media.permalink ?? fallbackPermalink }
 }
 
 /** Finalize a container Meta already marked PUBLISHED. Never calls media_publish. */
@@ -284,19 +337,16 @@ export async function finalizeAlreadyPublishedContainer(input: {
   containerId: string
   kind: 'story' | 'reel'
   containerCreatedAt?: string | null
+  publishedMediaId?: string | null
+  publishedPermalink?: string | null
 }): Promise<{ mediaId: string; permalink: string | null }> {
-  const resolved = await resolvePublishedMediaFromAccount(
-    { token: input.token, host: input.host },
-    input.igUserId,
-    input.kind,
-    input.containerCreatedAt,
-  ).catch(() => null)
+  const api = { token: input.token, host: input.host }
+  if (input.publishedMediaId) {
+    return readPublishedMedia(api, input.publishedMediaId, input.publishedPermalink ?? null)
+  }
+  const resolved = await resolvePublishedMediaFromAccount(api, input.igUserId, input.kind, input.containerCreatedAt).catch(() => null)
   if (!resolved) return { mediaId: '', permalink: null }
-  const media = await metaRequest<{ id: string; permalink?: string }>(
-    { token: input.token, host: input.host },
-    `${encodeURIComponent(resolved.mediaId)}?fields=id,permalink`,
-  ).catch(() => ({ id: resolved.mediaId, permalink: resolved.permalink ?? undefined }))
-  return { mediaId: media.id, permalink: media.permalink ?? resolved.permalink }
+  return readPublishedMedia(api, resolved.mediaId, resolved.permalink)
 }
 
 export async function publishReelContainer(input: { token: string; host: ApiHost; igUserId: string; containerId: string }) {
@@ -343,7 +393,12 @@ export async function waitForStoryContainer(
 ) {
   const deadline = Date.now() + budgetMs
   for (;;) {
-    const c = await metaRequest<{ status_code?: string; status?: string }>(api, `${containerId}?fields=status_code,status`)
+    const c = await pollContainerStatus(api, containerId)
+    if (!c) {
+      if (Date.now() + intervalMs > deadline) return 'in_progress' as const
+      await new Promise((r) => setTimeout(r, intervalMs))
+      continue
+    }
     if (c.status_code === 'PUBLISHED') return 'published' as const
     if (c.status_code === 'FINISHED') return 'finished' as const
     if (c.status_code === 'ERROR' || c.status_code === 'EXPIRED') {
@@ -367,7 +422,7 @@ const STORY_ACCOUNT_HINT =
 /** True for Meta permission / professional-account failures — not generic (#10) noise or timeouts. */
 export function isStoryAccountPermissionError(cause: unknown): boolean {
   const raw = cause instanceof Error ? cause.message : String(cause ?? '')
-  if (/professional account|business account|instagram_content_publish|content_publish/i.test(raw)) return true
+  if (/professional account|business account|instagram_content_publish/i.test(raw)) return true
   if (!(cause instanceof MetaApiError)) return false
   if (cause.code !== 10 && cause.code !== 200) return false
   if (/\(#10\) An unexpected error has occurred/i.test(raw)) return false

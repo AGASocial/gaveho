@@ -126,7 +126,7 @@ Caption is **optional** for `draft`, `schedule` and `publish_now`. If you send a
 | field | |
 |---|---|
 | `images` / `image_url` / `media_path` (JPEG) | photo story: exactly one image. Same formats and normalization as feed images (stored JPEG, ≤ 2160 px, < 4 MB). 9:16 is recommended. |
-| `video` / `video_url` / `media_path` (MP4/MOV) | video story: exactly one video. Validated like reels, with Story limits: MP4 or MOV, 3–60 s, ≤ 100 MB. Direct upload `media_path` works the same way as Reels. |
+| `video` / `video_url` / `media_path` (MP4/MOV) | video story: exactly one video. Validated like reels, with Story limits: MP4 or MOV, 3–60 s, ≤ 100 MB. Direct upload `media_path` works the same way as Reels, but the Story cap is 100 MB (the signed upload itself still allows up to 300 MB). |
 | `caption` | optional |
 
 ```bash
@@ -166,7 +166,7 @@ straight to Supabase Storage in three steps. Nothing large goes through Vercel.
 | `account` | username, label or id; must be an account your key is allowed to use (`403` otherwise) |
 | `filename` | original file name (informational; the stored name is server-chosen) |
 | `content_type` | `video/mp4`, `video/quicktime` or `image/jpeg` (PNG is not accepted by the bucket: send PNGs as URL/base64, they are converted to JPEG) |
-| `size_bytes` | file size; videos ≤ 300 MB, images ≤ 25 MB |
+| `size_bytes` | file size; videos ≤ 300 MB, images ≤ 25 MB. A Story video is still rejected later if it is over 100 MB. |
 
 Response `201`:
 
@@ -188,6 +188,7 @@ the token in the URL authorizes exactly this one path). The URL is valid for 2 h
 post's account (another account's upload → `403`), that the object exists (`422` if you skipped step 2), and that
 its size is within the limits (videos ≤ 300 MB, images ≤ 25 MB; the declared `size_bytes` is not
 re-checked) and its content type matches the declared one; videos are then validated (MP4/MOV, 3 s–15 min, video track) as above.
+A Story `media_path` is additionally capped at 100 MB and 3–60 s when the post is created.
 
 ```bash
 export GAVEHO_KEY="<your gsk_ key>"

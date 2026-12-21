@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
 import { supabaseAdmin } from '@/lib/supabase'
+import { enforceStoryVideoLimits, PostError } from '@/lib/social/posts'
 import { type ClaimedPost, publishClaimedPost } from '@/lib/social/store'
 import { YOUTUBE_UPLOAD_BUDGET_MS } from '@/lib/social/youtube'
 import { YOUTUBE_FRESH_CLAIM_RESET } from '@/lib/social/youtube-store'
@@ -19,12 +20,20 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   const db = supabaseAdmin()
   const { data: current } = await db
     .from('gaveho_social_posts')
-    .select('caption,publish_attempts,status,container_id,last_attempt_at,platform,media_type')
+    .select('caption,publish_attempts,status,container_id,last_attempt_at,platform,media_type,media_urls')
     .eq('id', id)
     .maybeSingle()
   if (!current) return NextResponse.json({ error: 'Post not found.' }, { status: 404, headers: noStoreHeaders })
   if (current.media_type !== 'story' && !current.caption?.trim()) {
     return NextResponse.json({ error: 'Add a caption first.' }, { status: 422, headers: noStoreHeaders })
+  }
+  if (current.media_type === 'story' && current.media_urls?.[0]) {
+    try {
+      await enforceStoryVideoLimits(current.media_urls[0])
+    } catch (e) {
+      const status = e instanceof PostError ? e.status : 422
+      return NextResponse.json({ error: e instanceof Error ? e.message : 'Could not read the story video.' }, { status, headers: noStoreHeaders })
+    }
   }
   const staleBefore = new Date(Date.now() - STALE_PUBLISHING_MS).toISOString()
   const stale = current.status === 'publishing' && (!current.last_attempt_at || current.last_attempt_at < staleBefore)

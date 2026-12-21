@@ -17,13 +17,16 @@ import {
   createReelContainer,
   finalizeAlreadyPublishedContainer,
   formatStoryPublishError,
+  isDefinitiveContainerProcessingError,
+  isDefinitiveMetaClientError,
+  isInstagramContainerExpiredError,
   publishInstagramMedia,
   publishReelContainer,
   readContainerStatusCode,
   refreshLongLivedToken,
   waitForReelContainer,
 } from './instagram'
-import { advanceStoryPublish } from './story-publish'
+import { advanceStoryPublish, containerPastTtl } from './story-publish'
 
 export const SOCIAL_BUCKET = 'gaveho-social'
 /** Without needs_reconnect — deploy-before-migration safe fallback. */
@@ -85,6 +88,8 @@ export type ClaimedPost = {
   share_to_feed?: boolean | null
   container_id?: string | null
   container_created_at?: string | null
+  published_media_id?: string | null
+  published_permalink?: string | null
   platform?: string | null
   tiktok_options?: TikTokOptions | null
   youtube_options?: YouTubeOptions | null
@@ -99,8 +104,6 @@ export type PublishResult =
   | { id: string; status: 'publishing'; containerId: string; message: string }
   | { id: string; status: 'failed'; error: string }
 
-/** Meta media containers expire after 24 h. */
-const CONTAINER_TTL_MS = 23 * 60 * 60 * 1000
 export const REEL_INLINE_WAIT_MS = 40_000
 
 /**
@@ -120,6 +123,62 @@ async function persistPublishingContainer(postId: string, containerId: string) {
   if (!data?.length) throw new Error('Could not save the Instagram container id.')
 }
 
+async function persistPublishedMediaId(postId: string, mediaId: string, permalink: string | null) {
+  const { error } = await supabaseAdmin()
+    .from('gaveho_social_posts')
+    .update({ published_media_id: mediaId, published_permalink: permalink })
+    .eq('id', postId)
+    .eq('status', 'publishing')
+  if (error) throw error
+}
+
+async function loadStoredPublishedMedia(post: ClaimedPost) {
+  if (post.published_media_id) {
+    return { mediaId: post.published_media_id, permalink: post.published_permalink ?? null }
+  }
+  if (!post.container_id) return { mediaId: null as string | null, permalink: null as string | null }
+  const { data } = await supabaseAdmin()
+    .from('gaveho_social_posts')
+    .select('published_media_id,published_permalink')
+    .eq('id', post.id)
+    .maybeSingle<{ published_media_id: string | null; published_permalink: string | null }>()
+  return { mediaId: data?.published_media_id ?? null, permalink: data?.published_permalink ?? null }
+}
+
+async function keepInstagramPublishing(
+  postId: string,
+  containerId: string,
+  message: string,
+): Promise<PublishResult> {
+  await supabaseAdmin()
+    .from('gaveho_social_posts')
+    .update({ last_attempt_at: new Date().toISOString() })
+    .eq('id', postId)
+    .eq('status', 'publishing')
+  return { id: postId, status: 'publishing', containerId, message }
+}
+
+async function recoverPublishedReel(input: {
+  api: { token: string; host: ApiHost }
+  igUserId: string
+  containerId: string
+  containerCreatedAt?: string | null
+  publishedMediaId?: string | null
+  publishedPermalink?: string | null
+}): Promise<{ mediaId: string; permalink: string | null } | { inProgress: true }> {
+  const published = await finalizeAlreadyPublishedContainer({
+    ...input.api,
+    igUserId: input.igUserId,
+    containerId: input.containerId,
+    kind: 'reel',
+    containerCreatedAt: input.containerCreatedAt,
+    publishedMediaId: input.publishedMediaId,
+    publishedPermalink: input.publishedPermalink,
+  })
+  if (!published.mediaId && !containerPastTtl(input.containerCreatedAt)) return { inProgress: true }
+  return published
+}
+
 export async function publishClaimedPost(
   post: ClaimedPost,
   opts: { reelWaitMs?: number; youtubeBudgetMs?: number } = {},
@@ -137,11 +196,20 @@ export async function publishClaimedPost(
     const account = await loadAccountWithToken(post.account_id)
     const api = { token: account.token, host: (account.api_host as ApiHost) ?? 'instagram' }
     let result: { mediaId: string; permalink: string | null }
+    const stored = post.media_type === 'reel' || post.media_type === 'story' ? await loadStoredPublishedMedia(post) : { mediaId: null, permalink: null }
     if (post.media_type === 'reel') {
       let containerId = post.container_id ?? null
-      if (containerId && post.container_created_at && Date.now() - new Date(post.container_created_at).getTime() > CONTAINER_TTL_MS) {
+      if (containerId && containerPastTtl(post.container_created_at)) {
         const expiredStatus = await readContainerStatusCode(api, containerId).catch(() => undefined)
-        if (expiredStatus !== 'PUBLISHED') {
+        if (expiredStatus === 'PUBLISHED' || (expiredStatus == null && stored.mediaId)) {
+          // Confirmed published, or media_publish already returned an id we stored.
+        } else if (expiredStatus == null) {
+          return keepInstagramPublishing(
+            post.id,
+            containerId,
+            'Instagram container status is unconfirmed; the publisher cron will finish it (runs every 15 minutes).',
+          )
+        } else {
           throw new Error('Instagram media container expired before the video finished processing. Retry to upload again.')
         }
       }
@@ -160,36 +228,64 @@ export async function publishClaimedPost(
       liveContainerId = containerId
       const state = await waitForReelContainer(api, containerId, opts.reelWaitMs ?? REEL_INLINE_WAIT_MS)
       if (state === 'in_progress') {
-        await db.from('gaveho_social_posts').update({ last_attempt_at: new Date().toISOString() }).eq('id', post.id).eq('status', 'publishing')
-        return { id: post.id, status: 'publishing', containerId, message: 'Instagram is still processing the video; the publisher cron will finish it (runs every 15 minutes).' }
+        return keepInstagramPublishing(
+          post.id,
+          containerId,
+          'Instagram is still processing the video; the publisher cron will finish it (runs every 15 minutes).',
+        )
       }
       if (state === 'published') {
         metaPublished = true
-        result = await finalizeAlreadyPublishedContainer({
-          ...api,
+        const recovered = await recoverPublishedReel({
+          api,
           igUserId: account.ig_user_id!,
           containerId,
-          kind: 'reel',
           containerCreatedAt: post.container_created_at,
+          publishedMediaId: stored.mediaId,
+          publishedPermalink: stored.permalink,
         })
+        if ('inProgress' in recovered) {
+          return keepInstagramPublishing(
+            post.id,
+            containerId,
+            'Instagram already published this reel; the publisher cron will save the media id (runs every 15 minutes).',
+          )
+        }
+        result = recovered
       } else {
         try {
           result = await publishReelContainer({ ...api, igUserId: account.ig_user_id!, containerId })
           metaPublished = true
+          if (result.mediaId) await persistPublishedMediaId(post.id, result.mediaId, result.permalink)
         } catch (cause) {
           const status = await readContainerStatusCode(api, containerId).catch(() => undefined)
           if (status === 'PUBLISHED') {
             metaPublished = true
-            result = await finalizeAlreadyPublishedContainer({
-              ...api,
+            const recovered = await recoverPublishedReel({
+              api,
               igUserId: account.ig_user_id!,
               containerId,
-              kind: 'reel',
               containerCreatedAt: post.container_created_at,
+              publishedMediaId: stored.mediaId,
+              publishedPermalink: stored.permalink,
             })
-          } else if (status == null) {
-            await db.from('gaveho_social_posts').update({ last_attempt_at: new Date().toISOString() }).eq('id', post.id).eq('status', 'publishing')
-            return { id: post.id, status: 'publishing', containerId, message: 'Instagram publish result is unconfirmed; the publisher cron will finish it (runs every 15 minutes).' }
+            if ('inProgress' in recovered) {
+              return keepInstagramPublishing(
+                post.id,
+                containerId,
+                'Instagram already published this reel; the publisher cron will save the media id (runs every 15 minutes).',
+              )
+            }
+            result = recovered
+          } else if (status === 'ERROR' || status === 'EXPIRED') {
+            throw cause
+          } else if (status == null || status === 'FINISHED' || status === 'IN_PROGRESS') {
+            if (status != null && isDefinitiveMetaClientError(cause)) throw cause
+            return keepInstagramPublishing(
+              post.id,
+              containerId,
+              'Instagram publish result is unconfirmed; the publisher cron will finish it (runs every 15 minutes).',
+            )
           } else {
             throw cause
           }
@@ -201,25 +297,29 @@ export async function publishClaimedPost(
         mediaUrl: post.media_urls[0],
         containerId: post.container_id,
         containerCreatedAt: post.container_created_at,
+        publishedMediaId: stored.mediaId,
+        publishedPermalink: stored.permalink,
         waitMs: opts.reelWaitMs ?? REEL_INLINE_WAIT_MS,
         onContainerCreated: async (containerId) => {
           liveContainerId = containerId
           await persistPublishingContainer(post.id, containerId)
         },
+        onMediaAccepted: async (media) => {
+          await persistPublishedMediaId(post.id, media.mediaId, media.permalink)
+        },
       })
       liveContainerId = outcome.containerId
       if (outcome.state === 'in_progress') {
-        await db.from('gaveho_social_posts').update({ last_attempt_at: new Date().toISOString() }).eq('id', post.id).eq('status', 'publishing')
-        return {
-          id: post.id,
-          status: 'publishing',
-          containerId: outcome.containerId,
-          message: outcome.video
+        return keepInstagramPublishing(
+          post.id,
+          outcome.containerId,
+          outcome.video
             ? 'Instagram is still processing the story video; the publisher cron will finish it (runs every 15 minutes).'
             : 'Instagram is still processing the story; the publisher cron will finish it (runs every 15 minutes).',
-        }
+        )
       }
       metaPublished = true
+      if (outcome.mediaId) await persistPublishedMediaId(post.id, outcome.mediaId, outcome.permalink)
       result = { mediaId: outcome.mediaId, permalink: outcome.permalink }
     } else {
       result = await publishInstagramMedia({ ...api, igUserId: account.ig_user_id!, imageUrls: post.media_urls, caption: post.caption })
@@ -242,8 +342,14 @@ export async function publishClaimedPost(
     const message =
       post.media_type === 'story' ? formatStoryPublishError(cause) : cause instanceof Error ? cause.message : 'Publishing failed.'
     console.error('[social] publish failed', { postId: post.id, message })
-    // Meta already accepted the Story/Reel: keep container_id so retry finalizes instead of posting again.
-    if (metaPublished && (post.media_type === 'story' || post.media_type === 'reel')) {
+    const igContainer =
+      platform === 'instagram' && (post.media_type === 'story' || post.media_type === 'reel')
+        ? liveContainerId ?? post.container_id
+        : null
+    const definitiveIgFailure =
+      isDefinitiveContainerProcessingError(cause) || isInstagramContainerExpiredError(cause)
+    // Transient Graph/network errors after a container exists: keep publishing so resume cannot create a second Story/Reel.
+    if (igContainer && !definitiveIgFailure && !isDefinitiveMetaClientError(cause)) {
       await db
         .from('gaveho_social_posts')
         .update({ last_attempt_at: new Date().toISOString(), error: message.slice(0, 1000) })
@@ -252,20 +358,39 @@ export async function publishClaimedPost(
       return {
         id: post.id,
         status: 'publishing',
-        containerId: liveContainerId ?? post.container_id ?? 'published',
+        containerId: igContainer,
+        message: metaPublished
+          ? 'Instagram already published this post; the publisher cron will save the result (runs every 15 minutes).'
+          : 'Instagram publish is unconfirmed; the publisher cron will finish it (runs every 15 minutes).',
+      }
+    }
+    // Meta already accepted the Story/Reel: keep container_id so retry finalizes instead of posting again.
+    if (metaPublished && igContainer) {
+      await db
+        .from('gaveho_social_posts')
+        .update({ last_attempt_at: new Date().toISOString(), error: message.slice(0, 1000) })
+        .eq('id', post.id)
+        .eq('status', 'publishing')
+      return {
+        id: post.id,
+        status: 'publishing',
+        containerId: igContainer,
         message: 'Instagram already published this post; the publisher cron will save the result (runs every 15 minutes).',
       }
     }
-    // Drop container; for YouTube clear session only when the upload did not already complete
-    // (completed upload + DB finalize failure must keep session URI for idempotent resume).
+    // Drop container only for definitive ERROR/EXPIRED/TTL. Other Story/Reel failures keep container_id
+    // so admin retry resumes instead of creating a second post. YouTube: clear session only when the
+    // upload did not already complete (completed upload + DB finalize failure must keep session URI).
+    const clearIgContainer = !igContainer || definitiveIgFailure
     const clearYouTubeSession = shouldClearYouTubeSessionOnPublishFailure(platform, cause)
     await db
       .from('gaveho_social_posts')
       .update({
         status: 'failed',
         error: message.slice(0, 1000),
-        container_id: null,
-        container_created_at: null,
+        ...(clearIgContainer
+          ? { container_id: null, container_created_at: null, published_media_id: null, published_permalink: null }
+          : {}),
         ...(clearYouTubeSession ? YOUTUBE_SESSION_CLEAR : {}),
       })
       .eq('id', post.id)
