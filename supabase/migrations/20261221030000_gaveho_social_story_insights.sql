@@ -27,37 +27,42 @@ create index if not exists gaveho_social_posts_active_stories_idx
 
 -- Latest snapshot per post (DISTINCT ON). Invoker RLS applies on the base table.
 -- Recreate so the 8 Story columns are included; append after existing columns.
+-- Stories prefer the newest status='ok' row so a later error/skipped snapshot
+-- cannot hide captured metrics. Reels/Images/TikTok/YouTube keep newest-any-status.
 create or replace view public.gaveho_social_post_insights_latest
 with (security_invoker = true)
 as
-select distinct on (post_id)
-  id,
-  post_id,
-  account_id,
-  captured_at,
-  status,
-  error_code,
-  error_message,
-  views,
-  reach,
-  likes,
-  comments,
-  saved,
-  shares,
-  total_interactions,
-  avg_watch_time_ms,
-  video_view_total_time_ms,
-  raw,
-  replies,
-  navigation,
-  taps_forward,
-  taps_back,
-  exits,
-  swipe_forward,
-  follows,
-  profile_visits
-from public.gaveho_social_post_insights
-order by post_id, captured_at desc;
+select distinct on (i.post_id)
+  i.id,
+  i.post_id,
+  i.account_id,
+  i.captured_at,
+  i.status,
+  i.error_code,
+  i.error_message,
+  i.views,
+  i.reach,
+  i.likes,
+  i.comments,
+  i.saved,
+  i.shares,
+  i.total_interactions,
+  i.avg_watch_time_ms,
+  i.video_view_total_time_ms,
+  i.raw,
+  i.replies,
+  i.navigation,
+  i.taps_forward,
+  i.taps_back,
+  i.exits,
+  i.swipe_forward,
+  i.follows,
+  i.profile_visits
+from public.gaveho_social_post_insights i
+join public.gaveho_social_posts p on p.id = i.post_id
+order by i.post_id,
+         case when p.media_type = 'story' and i.status = 'ok' then 0 else 1 end,
+         i.captured_at desc;
 
 revoke all on public.gaveho_social_post_insights_latest from public, anon, authenticated;
 grant select on public.gaveho_social_post_insights_latest to service_role;
@@ -108,4 +113,52 @@ $$;
 revoke all on function public.gaveho_list_uncaptured_published_posts(uuid, integer)
   from public, anon, authenticated;
 grant execute on function public.gaveho_list_uncaptured_published_posts(uuid, integer)
+  to service_role;
+
+-- Retention: delete snapshots older than p_retain_days, keep the latest row per post,
+-- and for Stories also keep the newest status='ok' row even if a newer failure exists.
+create or replace function public.gaveho_purge_old_insights_snapshots(
+  p_retain_days integer default 365
+)
+returns integer
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  deleted integer;
+  retain_days integer := greatest(1, least(coalesce(p_retain_days, 365), 3650));
+begin
+  delete from public.gaveho_social_post_insights as i
+  where i.captured_at < now() - make_interval(days => retain_days)
+    and exists (
+      select 1
+      from public.gaveho_social_post_insights as newer
+      where newer.post_id = i.post_id
+        and newer.captured_at > i.captured_at
+    )
+    and not (
+      i.status = 'ok'
+      and exists (
+        select 1
+        from public.gaveho_social_posts as p
+        where p.id = i.post_id
+          and p.media_type = 'story'
+      )
+      and not exists (
+        select 1
+        from public.gaveho_social_post_insights as newer_ok
+        where newer_ok.post_id = i.post_id
+          and newer_ok.status = 'ok'
+          and newer_ok.captured_at > i.captured_at
+      )
+    );
+  get diagnostics deleted = row_count;
+  return deleted;
+end;
+$$;
+
+revoke all on function public.gaveho_purge_old_insights_snapshots(integer)
+  from public, anon, authenticated;
+grant execute on function public.gaveho_purge_old_insights_snapshots(integer)
   to service_role;

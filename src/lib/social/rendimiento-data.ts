@@ -47,6 +47,8 @@ export const RENDIMIENTO_MAX_POSTS = 200
 export const RENDIMIENTO_MAX_HISTORY_PER_POST = 30
 /** PostgREST `.in` chunk size. */
 export const RENDIMIENTO_IN_CHUNK = 100
+/** Parallel Story ok fallback lookups (each query is limit 1). */
+export const RENDIMIENTO_STORY_OK_FALLBACK_BATCH = 8
 
 const SNAPSHOT_COLS =
   'id,post_id,account_id,captured_at,status,error_code,error_message,views,reach,likes,comments,saved,shares,total_interactions,avg_watch_time_ms,video_view_total_time_ms,replies,navigation,taps_forward,taps_back,exits,swipe_forward,follows,profile_visits'
@@ -176,6 +178,57 @@ export function applyStoryLatestOkFallback(
     const fallback = fallbackOkByPost.get(id)
     if (fallback) latestByPost.set(id, fallback)
   }
+}
+
+/**
+ * Load the newest status='ok' snapshot for each Story with one bounded query per id.
+ * Used when the latest view is still newest-any-status (pre-migration) or a Story
+ * has no ok row. Never scan multi-Story ok history through PostgREST.
+ */
+export async function loadStoryOkFallbacks(
+  storyIds: string[],
+  loadOne: (postId: string) => Promise<InsightSnapshot | null> = loadNewestOkSnapshotForPost,
+): Promise<Map<string, InsightSnapshot>> {
+  const out = new Map<string, InsightSnapshot>()
+  if (!storyIds.length) return out
+  for (let i = 0; i < storyIds.length; i += RENDIMIENTO_STORY_OK_FALLBACK_BATCH) {
+    const batch = storyIds.slice(i, i + RENDIMIENTO_STORY_OK_FALLBACK_BATCH)
+    const rows = await Promise.all(batch.map((id) => loadOne(id)))
+    for (let j = 0; j < batch.length; j++) {
+      const row = rows[j]
+      if (row) out.set(batch[j], row)
+    }
+  }
+  return out
+}
+
+async function loadNewestOkSnapshotForPost(postId: string): Promise<InsightSnapshot | null> {
+  const db = supabaseAdmin()
+  const query = (cols: string) =>
+    db
+      .from('gaveho_social_post_insights')
+      .select(cols)
+      .eq('post_id', postId)
+      .eq('status', 'ok')
+      .order('captured_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+
+  let { data, error } = await query(SNAPSHOT_COLS)
+  if (error && isUndefinedColumnError(error)) {
+    console.warn('[rendimiento] Story insight columns missing; loading ok fallback without them')
+    const retry = await query(SNAPSHOT_COLS_BASE)
+    data = retry.data
+    error = retry.error
+  }
+  if (error) {
+    console.error('[rendimiento] story ok fallback:', error.message)
+    return null
+  }
+  if (!data) return null
+  return normalizeInsightSnapshot(
+    data as unknown as Partial<InsightSnapshot> & Pick<InsightSnapshot, 'id' | 'post_id'>,
+  )
 }
 
 function normalizeInsightSnapshot(row: Partial<InsightSnapshot> & Pick<InsightSnapshot, 'id' | 'post_id'>): InsightSnapshot {
@@ -348,36 +401,13 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
         }
       }
 
-      // Expired Stories shadowed by a later error/skipped row: show the last ok metrics.
+      // Pre-migration latest view is newest-any-status; after Story-prefer-ok, this
+      // only runs for Stories with no ok row. Each lookup is one post, limit 1.
       const storyFallbackIds = storyIdsNeedingLatestOkFallback(postList, latestByPost)
       if (storyFallbackIds.length) {
-        const fallbackRows: InsightSnapshot[] = []
-        for (const chunk of chunkIds(storyFallbackIds, RENDIMIENTO_IN_CHUNK)) {
-          const okQuery = (cols: string) =>
-            db
-              .from('gaveho_social_post_insights')
-              .select(cols)
-              .in('post_id', chunk)
-              .eq('status', 'ok')
-              .order('captured_at', { ascending: false })
-          let { data: okRows, error: okErr } = await okQuery(SNAPSHOT_COLS)
-          if (okErr && isUndefinedColumnError(okErr)) {
-            console.warn('[rendimiento] Story insight columns missing; loading ok fallback without them')
-            const retry = await okQuery(SNAPSHOT_COLS_BASE)
-            okRows = retry.data
-            okErr = retry.error
-          }
-          if (okErr) {
-            console.error('[rendimiento] story ok fallback:', okErr.message)
-            break
-          }
-          for (const row of (okRows ?? []) as unknown as InsightSnapshot[]) {
-            fallbackRows.push(normalizeInsightSnapshot(row))
-          }
-        }
         applyStoryLatestOkFallback(
           latestByPost,
-          pickLatestOkSnapshotPerPost(fallbackRows),
+          await loadStoryOkFallbacks(storyFallbackIds),
           storyFallbackIds,
         )
       }

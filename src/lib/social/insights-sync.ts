@@ -491,9 +491,39 @@ export function skippedStorySnapshot(
   }
 }
 
-/** Never insert a newer error/skipped Story row over a prior ok snapshot (latest view uses max captured_at). */
+/** Never insert a newer error/skipped Story row over a prior ok snapshot (any status='ok' row). */
 export function shouldInsertStoryFailureSnapshot(hasOkSnapshot: boolean): boolean {
   return !hasOkSnapshot
+}
+
+/** Bound Story ok existence checks so PostgREST max_rows cannot hide a later post. */
+export const STORY_OK_LOOKUP_CONCURRENCY = 8
+
+/**
+ * Story ids whose latest-view row is not status='ok'. A newer error/skipped snapshot
+ * must not decide Story ok presence; callers re-check the base table for these ids.
+ */
+export function storyIdsNeedingBaseTableOkLookup(
+  postIds: string[],
+  storyIds: ReadonlySet<string>,
+  latestOk: ReadonlySet<string>,
+): string[] {
+  return postIds.filter((id) => storyIds.has(id) && !latestOk.has(id))
+}
+
+/** Run a bounded per-Story status='ok' existence check; returns ids that have any ok row. */
+export async function lookupStoryIdsWithOkSnapshot(
+  storyIds: string[],
+  hasOkSnapshot: (postId: string) => Promise<boolean>,
+  concurrency = STORY_OK_LOOKUP_CONCURRENCY,
+): Promise<Set<string>> {
+  const found = new Set<string>()
+  if (!storyIds.length) return found
+  const flags = await mapPool(storyIds, Math.max(1, concurrency), (id) => hasOkSnapshot(id))
+  for (let i = 0; i < storyIds.length; i++) {
+    if (flags[i]) found.add(storyIds[i])
+  }
+  return found
 }
 
 export type StoryOkSnapshotMetrics = {
@@ -1112,13 +1142,14 @@ async function backfillReelThumbnails(
   }
 }
 
-async function resolveHasOkSnapshot(
+export async function resolveHasOkSnapshot(
   postId: string,
   deps: InsightsSyncDeps,
   presence: SnapshotPresence,
 ): Promise<boolean> {
   if (deps.hasOkSnapshot) {
     // Fail closed: never fall back to false / latest-only presence on lookup error.
+    // hasOkSnapshot must query the base table for any status='ok' row.
     return await deps.hasOkSnapshot(postId)
   }
   return presence.ok?.has(postId) === true
@@ -2029,8 +2060,11 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
       const captured = new Set<string>()
       const terminal = new Set<string>()
       const ok = new Set<string>()
+      const storyIds = new Set<string>()
       // Latest view: one row per post — avoids PostgREST max_rows truncating
       // duplicate snapshot rows as the table grows (daily inserts).
+      // After the Story-prefer-ok view, latest status='ok' is enough for Stories;
+      // pre-migration, a newer error/skipped row can hide an earlier ok snapshot.
       for (const chunk of chunkIds(postIds, 100)) {
         const { data, error } = await supabaseAdmin()
           .from('gaveho_social_post_insights_latest')
@@ -2048,6 +2082,34 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
             terminal.add(row.post_id)
           }
         }
+        const { data: postRows, error: postErr } = await supabaseAdmin()
+          .from('gaveho_social_posts')
+          .select('id, media_type')
+          .in('id', chunk)
+        if (postErr) throw new Error('Could not load existing insights.')
+        for (const p of postRows ?? []) {
+          const row = p as { id: string; media_type: string | null }
+          if (row.media_type === 'story') storyIds.add(row.id)
+        }
+      }
+      const storyLookupIds = storyIdsNeedingBaseTableOkLookup(postIds, storyIds, ok).filter((id) =>
+        captured.has(id),
+      )
+      if (storyLookupIds.length) {
+        const hasOk = async (postId: string) => {
+          const { data, error } = await supabaseAdmin()
+            .from('gaveho_social_post_insights')
+            .select('id')
+            .eq('post_id', postId)
+            .eq('status', 'ok')
+            .limit(1)
+          if (error) {
+            console.error('[insights-sync] ok snapshot lookup failed:', error.message)
+          }
+          return interpretHasOkSnapshotQuery(error, data)
+        }
+        const storyOk = await lookupStoryIdsWithOkSnapshot(storyLookupIds, hasOk)
+        for (const id of storyOk) ok.add(id)
       }
       return { captured, terminal, ok }
     },

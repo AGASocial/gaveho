@@ -17,6 +17,7 @@ import {
   insightsSyncBudgetForInvocation,
   retryInsightsSyncWhileBusy,
   interpretHasOkSnapshotQuery,
+  lookupStoryIdsWithOkSnapshot,
   isAbortOrTimeoutError,
   isEmptyStoryInsightsError,
   isEmptyStoryInsightsPayload,
@@ -28,6 +29,7 @@ import {
   normalizePermalink,
   pickActionableAccountError,
   preservePriorStoryOkSnapshot,
+  resolveHasOkSnapshot,
   runInsightsSyncWithLock,
   selectPostsForSync,
   shouldFinalizeStoryAfterFetchFailure,
@@ -39,8 +41,10 @@ import {
   STORY_FINALIZE_AFTER_MS,
   STORY_LIFETIME_MS,
   STORY_META_FETCH_LIMIT,
+  STORY_OK_LOOKUP_CONCURRENCY,
   STORY_SCAN_LIMIT,
   STORY_STOP_REMAINING_MS,
+  storyIdsNeedingBaseTableOkLookup,
   storyGraphRequestTimeoutMs,
   syncActiveStoryInsights,
   syncSocialPostInsights,
@@ -66,7 +70,9 @@ import {
   escapeIlikePattern,
   permalinkPathNeedle,
   permalinkUrlCandidates,
+  loadStoryOkFallbacks,
   pickLatestOkSnapshotPerPost,
+  RENDIMIENTO_STORY_OK_FALLBACK_BATCH,
   storyIdsNeedingLatestOkFallback,
 } from './rendimiento-data'
 import type { InsightSnapshot } from './rendimiento-shared'
@@ -1521,8 +1527,24 @@ test('story insights migration is additive and recreates latest view + uncapture
   assert.match(sql, /gaveho_social_posts_active_stories_idx/)
   assert.match(sql, /security_invoker = true/)
   assert.match(sql, /revoke all on public.gaveho_social_post_insights_latest from public, anon, authenticated/)
+  assert.match(sql, /grant select on public.gaveho_social_post_insights_latest to service_role/)
   assert.match(sql, /story_metrics_finalized_at is not null/)
   assert.match(sql, /grant execute on function public.gaveho_list_uncaptured_published_posts/)
+  assert.match(sql, /select distinct on \(i\.post_id\)/)
+  assert.match(sql, /join public\.gaveho_social_posts p on p\.id = i\.post_id/)
+  assert.match(
+    sql,
+    /case when p\.media_type = 'story' and i\.status = 'ok' then 0 else 1 end/,
+  )
+  assert.match(sql, /create or replace function public\.gaveho_purge_old_insights_snapshots/)
+  assert.match(sql, /security definer/)
+  assert.match(sql, /set search_path = ''/)
+  assert.match(sql, /newer_ok\.status = 'ok'/)
+  assert.match(sql, /p\.media_type = 'story'/)
+  assert.match(
+    sql,
+    /grant execute on function public\.gaveho_purge_old_insights_snapshots\(integer\)\s+to service_role/,
+  )
 })
 
 test('interpretHasOkSnapshotQuery: DB error throws instead of returning false', () => {
@@ -2931,4 +2953,131 @@ test('Rendimiento Story fallback leaves non-Story latest rows unchanged', () => 
   )
   assert.equal(latestByPost.get('reel-1'), reelLatest)
   assert.equal(latestByPost.get('img-1'), imageLatest)
+})
+
+test('storyIdsNeedingBaseTableOkLookup: Stories missing latest ok are rechecked on the base table', () => {
+  const ids = storyIdsNeedingBaseTableOkLookup(
+    ['story-ok', 'story-shadowed', 'reel-err'],
+    new Set(['story-ok', 'story-shadowed']),
+    new Set(['story-ok']),
+  )
+  assert.deepEqual(ids, ['story-shadowed'])
+})
+
+test('lookupStoryIdsWithOkSnapshot: bounded per-Story base-table ok checks', async () => {
+  assert.equal(STORY_OK_LOOKUP_CONCURRENCY, 8)
+  const calls: string[] = []
+  let inflight = 0
+  let maxInflight = 0
+  const ids = Array.from({ length: 10 }, (_, i) => `story-${i}`)
+  const found = await lookupStoryIdsWithOkSnapshot(ids, async (id) => {
+    calls.push(id)
+    inflight++
+    maxInflight = Math.max(maxInflight, inflight)
+    await Promise.resolve()
+    inflight--
+    return id === 'story-1' || id === 'story-9'
+  })
+  assert.equal(calls.length, 10)
+  assert.equal(maxInflight, STORY_OK_LOOKUP_CONCURRENCY)
+  assert.deepEqual([...found].sort(), ['story-1', 'story-9'])
+})
+
+test('resolveHasOkSnapshot: hasOkSnapshot wins over empty latest-only presence.ok', async () => {
+  const presence: SnapshotPresence = {
+    captured: new Set(['story-shadowed']),
+    terminal: new Set(),
+    ok: new Set(),
+  }
+  const deps = {
+    hasOkSnapshot: async () => true,
+  } as unknown as InsightsSyncDeps
+  assert.equal(await resolveHasOkSnapshot('story-shadowed', deps, presence), true)
+
+  const latestOnly = {
+    hasOkSnapshot: undefined,
+  } as unknown as InsightsSyncDeps
+  assert.equal(await resolveHasOkSnapshot('story-shadowed', latestOnly, presence), false)
+})
+
+test('default Story ok lookups query the base table, not latest-view status', () => {
+  const src = readFileSync(join(process.cwd(), 'src/lib/social/insights-sync.ts'), 'utf8')
+  assert.match(src, /async hasOkSnapshot\(postId\) \{\s*const \{ data, error \} = await supabaseAdmin\(\)\s*\.from\('gaveho_social_post_insights'\)\s*\.select\('id'\)\s*\.eq\('post_id', postId\)\s*\.eq\('status', 'ok'\)\s*\.limit\(1\)/)
+  assert.match(src, /storyIdsNeedingBaseTableOkLookup\(postIds, storyIds, ok\)/)
+  assert.match(src, /lookupStoryIdsWithOkSnapshot\(storyLookupIds, hasOk\)/)
+  assert.match(src, /\.from\('gaveho_social_post_insights'\)\s*\.select\('id'\)\s*\.eq\('post_id', postId\)\s*\.eq\('status', 'ok'\)\s*\.limit\(1\)/)
+  assert.match(src, /hasOkSnapshot must query the base table for any status='ok' row/)
+})
+
+test('loadStoryOkFallbacks: one newest ok row per Story, batches of 8', async () => {
+  assert.equal(RENDIMIENTO_STORY_OK_FALLBACK_BATCH, 8)
+  const calls: string[] = []
+  let inflight = 0
+  let maxInflight = 0
+  const ids = Array.from({ length: 10 }, (_, i) => `story-${i}`)
+  const fallback = await loadStoryOkFallbacks(ids, async (id) => {
+    calls.push(id)
+    inflight++
+    maxInflight = Math.max(maxInflight, inflight)
+    await Promise.resolve()
+    inflight--
+    if (id === 'story-3') return null
+    return insightSnap({
+      id: `ok-${id}`,
+      post_id: id,
+      status: 'ok',
+      views: 11,
+    })
+  })
+  assert.equal(calls.length, 10)
+  assert.equal(maxInflight, RENDIMIENTO_STORY_OK_FALLBACK_BATCH)
+  assert.equal(fallback.size, 9)
+  assert.equal(fallback.get('story-0')?.id, 'ok-story-0')
+  assert.equal(fallback.has('story-3'), false)
+})
+
+test('Rendimiento Story ok fallback is bounded to one row per Story', () => {
+  const src = readFileSync(join(process.cwd(), 'src/lib/social/rendimiento-data.ts'), 'utf8')
+  assert.match(src, /export const RENDIMIENTO_STORY_OK_FALLBACK_BATCH = 8/)
+  assert.match(src, /\.eq\('post_id', postId\)/)
+  assert.match(src, /\.eq\('status', 'ok'\)/)
+  assert.match(src, /\.limit\(1\)/)
+  assert.match(src, /await loadStoryOkFallbacks\(storyFallbackIds\)/)
+  assert.doesNotMatch(
+    src,
+    /\.in\('post_id', chunk\)\s*\.eq\('status', 'ok'\)\s*\.order\('captured_at'/,
+  )
+})
+
+test('syncSocialPostInsights: prior ok Story is not treated as missing when latest-only presence.ok is empty', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-shadowed-presence',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => ({
+      captured: new Set(['story-shadowed-presence']),
+      terminal: new Set(),
+      ok: new Set(),
+    }),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => true,
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      throw new MetaApiError(1, 'temporary graph error')
+    },
+    now: () => new Date('2026-12-20T02:00:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.equal(inserted.length, 0)
 })
