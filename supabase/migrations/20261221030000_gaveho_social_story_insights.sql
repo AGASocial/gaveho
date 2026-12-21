@@ -27,8 +27,7 @@ create index if not exists gaveho_social_posts_active_stories_idx
 
 -- Latest snapshot per post (DISTINCT ON). Invoker RLS applies on the base table.
 -- Recreate so the 8 Story columns are included; append after existing columns.
-drop view if exists public.gaveho_social_post_insights_latest;
-create view public.gaveho_social_post_insights_latest
+create or replace view public.gaveho_social_post_insights_latest
 with (security_invoker = true)
 as
 select distinct on (post_id)
@@ -60,7 +59,8 @@ select distinct on (post_id)
 from public.gaveho_social_post_insights
 order by post_id, captured_at desc;
 
-revoke all on public.gaveho_social_post_insights_latest from anon, authenticated;
+revoke all on public.gaveho_social_post_insights_latest from public, anon, authenticated;
+grant select on public.gaveho_social_post_insights_latest to service_role;
 
 -- Published posts for one account that still have no insights snapshot (anti-join).
 -- Finalized Stories are excluded so expired media does not refill the uncaptured cap.
