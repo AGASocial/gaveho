@@ -92,6 +92,8 @@ const STORY_AGE_30M_MS = 30 * 60 * 1000
 const STORY_AGE_20H_MS = 20 * 60 * 60 * 1000
 const STORY_AGE_23H45M_MS = (23 * 60 + 45) * 60 * 1000
 const STORY_CAPTURE_EVERY_2H_MS = 2 * 60 * 60 * 1000
+/** Last live poll interval so a Story captured ~23h30 still syncs before Meta drops metrics at 24h. */
+const STORY_LAST_LIVE_CAPTURE_MS = 12 * 60 * 1000
 
 /**
  * Merge lookback / uncaptured / missing-thumbs rows by id.
@@ -724,7 +726,9 @@ export type StorySyncAction =
 
 /**
  * Pre-24h Story capture cadence. Pure / unit-tested.
- * `finalize` after 24 h still goes through the ok-snapshot preservation rule.
+ * Never returns `finalize` while age < 24 h. Between 23 h 45 m and 24 h the last
+ * live poll uses a 12 min interval (`final_sync` / `wait`). After 24 h, `finalize`
+ * still goes through the ok-snapshot preservation / grace-window fetch rules.
  */
 export function classifyStorySyncAction(input: {
   publishedAt: string | null
@@ -756,6 +760,8 @@ export function classifyStorySyncAction(input: {
   if (age < STORY_AGE_30M_MS) return input.force ? 'sync' : 'wait'
   if (age < STORY_AGE_20H_MS) return due(STORY_CAPTURE_EVERY_2H_MS) ? 'sync' : 'wait'
   if (age < STORY_AGE_23H45M_MS) return due(STORY_AGE_30M_MS) ? 'sync' : 'wait'
+  // 23 h 45 m – 24 h: never finalize. Poll again if last capture is >= 12 min (or missing) or force.
+  if (age < STORY_LIFETIME_MS) return due(STORY_LAST_LIVE_CAPTURE_MS) ? 'final_sync' : 'wait'
   if (age < STORY_FINALIZE_AFTER_MS) return due(STORY_AGE_30M_MS) ? 'final_sync' : 'finalize'
   return 'finalize'
 }
@@ -2653,14 +2659,13 @@ export async function syncActiveStoryInsights(opts: {
         const age = Number.isFinite(publishedMs) ? now.getTime() - publishedMs : Number.NaN
 
         if (action === 'finalize') {
-          // Keep polling until the Story is actually 24 h old so a recent capture is not frozen early.
-          if (!Number.isFinite(age) || age < STORY_LIFETIME_MS) continue
           // After 24 h 30 m the grace window is closed; freeze without another Meta call.
-          if (age >= STORY_FINALIZE_AFTER_MS) {
+          // Live Stories (< 24 h) must never be skipped as finalized — last live ticks still fetch.
+          if (Number.isFinite(age) && age >= STORY_FINALIZE_AFTER_MS) {
             await finalizeStoryWithPreservation(post, deps, summary)
             continue
           }
-          // 24 h–24 h 30 m: fall through and attempt one Meta fetch so transient failures can retry.
+          // < 24 h and 24 h–24 h 30 m: fall through and attempt one Meta fetch.
         }
 
         if (failedAccountIds.has(post.account_id)) continue

@@ -1228,14 +1228,14 @@ test('classifyStorySyncAction: cadence windows, force, finalized, missing media 
     'sync',
   )
 
-  // 23 h 45 m – 24 h 30 m
+  // 23 h 45 m – 24 h: last live poll; never finalize while the Story is still live
   assert.equal(
     classifyStorySyncAction({
       ...base,
       latestSnapshot: { captured_at: '2026-12-20T23:40:00.000Z' },
       now: at('2026-12-20T23:50:00.000Z'),
     }),
-    'finalize',
+    'wait',
   )
   assert.equal(
     classifyStorySyncAction({
@@ -1244,6 +1244,51 @@ test('classifyStorySyncAction: cadence windows, force, finalized, missing media 
       now: at('2026-12-20T23:50:00.000Z'),
     }),
     'final_sync',
+  )
+  assert.equal(
+    classifyStorySyncAction({
+      ...base,
+      latestSnapshot: { captured_at: '2026-12-20T23:30:00.000Z' },
+      now: at('2026-12-20T23:50:00.000Z'),
+    }),
+    'final_sync',
+  )
+  assert.equal(
+    classifyStorySyncAction({
+      ...base,
+      latestSnapshot: { captured_at: '2026-12-20T23:45:00.000Z' },
+      now: at('2026-12-20T23:50:00.000Z'),
+    }),
+    'wait',
+  )
+  for (const capturedAt of [null, '2026-12-20T23:30:00.000Z', '2026-12-20T23:45:00.000Z']) {
+    assert.notEqual(
+      classifyStorySyncAction({
+        ...base,
+        latestSnapshot: capturedAt ? { captured_at: capturedAt } : null,
+        now: at('2026-12-20T23:50:00.000Z'),
+      }),
+      'finalize',
+    )
+  }
+  assert.equal(
+    classifyStorySyncAction({
+      ...base,
+      latestSnapshot: { captured_at: '2026-12-20T23:45:00.000Z' },
+      now: at('2026-12-20T23:50:00.000Z'),
+      force: true,
+    }),
+    'final_sync',
+  )
+
+  // 24 h – 24 h 30 m grace: recent capture still classifies as finalize so the loop retries Meta
+  assert.equal(
+    classifyStorySyncAction({
+      ...base,
+      latestSnapshot: { captured_at: '2026-12-21T00:00:00.000Z' },
+      now: at('2026-12-21T00:10:00.000Z'),
+    }),
+    'finalize',
   )
   assert.equal(classifyStorySyncAction({ ...base, now: at('2026-12-21T00:30:00.000Z') }), 'finalize')
 })
@@ -1436,6 +1481,104 @@ test('syncSocialPostInsights: Story age >= 24h30m is finalized without a Meta fe
   assert.equal(inserted.length, 0)
   assert.deepEqual(finalized, ['story-daily'])
   assert.equal(summary.accounts[0]?.ok, 0)
+})
+
+test('syncActiveStoryInsights: 23h50 live Story with capture at 23h30 attempts final_sync', async () => {
+  let fetches = 0
+  const deps = storyCaptureDeps({
+    stories: [
+      post({
+        id: 'story-last-live',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    loadLatestSnapshot: async () => ({ captured_at: '2026-12-20T23:30:00.000Z', status: 'ok' }),
+    fetchInsights: async () => {
+      fetches++
+      return { media_id: 'ms', media_type: 'story', metrics: { views: 21, reach: 16 } }
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T23:50:00.000Z'),
+    deps,
+  })
+  const bag = deps as StoryCaptureDeps & { _finalized: string[] }
+  assert.equal(fetches, 1)
+  assert.equal(summary.synced, 1)
+  assert.equal(summary.finalized, 0)
+  assert.deepEqual(bag._finalized, [])
+})
+
+test('syncActiveStoryInsights: 23h50 live Story captured 5 min ago waits without finalizing', async () => {
+  let fetches = 0
+  const deps = storyCaptureDeps({
+    stories: [
+      post({
+        id: 'story-last-wait',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    loadLatestSnapshot: async () => ({ captured_at: '2026-12-20T23:45:00.000Z', status: 'ok' }),
+    fetchInsights: async () => {
+      fetches++
+      throw new Error('recent live Story capture must not call Meta')
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T23:50:00.000Z'),
+    deps,
+  })
+  const bag = deps as StoryCaptureDeps & { _finalized: string[] }
+  assert.equal(fetches, 0)
+  assert.equal(summary.synced, 0)
+  assert.equal(summary.finalized, 0)
+  assert.deepEqual(bag._finalized, [])
+})
+
+test('syncSocialPostInsights: 23h50 live Story still fetches Meta and is not finalized', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const finalized: string[] = []
+  let metaCalls = 0
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-daily-live',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => capturedPresence('story-daily-live'),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => true,
+    finalizeStoryMetrics: async (id) => {
+      finalized.push(id)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      metaCalls++
+      return { media_id: 'ms', media_type: 'story', metrics: { views: 22, reach: 17 } }
+    },
+    now: () => new Date('2026-12-20T23:50:00.000Z'),
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(metaCalls, 1)
+  assert.equal(inserted[0]?.status, 'ok')
+  assert.deepEqual(finalized, [])
+  assert.equal(summary.accounts[0]?.ok, 1)
 })
 
 test('syncSocialPostInsights: Story in 24h–24h30m grace window attempts one Meta fetch then finalizes', async () => {
