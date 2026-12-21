@@ -5,7 +5,13 @@ import { parseYouTubeOptions, type YouTubeOptions } from './youtube'
 export const MAX_CAPTION = 2200
 export const MAX_MEDIA = 10
 export type PostMode = 'draft' | 'schedule' | 'now'
-export type MediaType = 'image' | 'reel'
+export type MediaType = 'image' | 'reel' | 'story'
+
+/** Stories publish only to Instagram. */
+export function storyPlatformError(platform: string | null | undefined): string | null {
+  if (platform === 'instagram') return null
+  return 'Stories are only supported on Instagram accounts.'
+}
 export const MAX_THUMB_OFFSET_MS = 15 * 60 * 1000
 
 export type CreatePostInput = {
@@ -47,14 +53,25 @@ export function parseCreatePost(
   const caption = typeof b.caption === 'string' ? b.caption.trim() : ''
   if (caption.length > MAX_CAPTION) return { ok: false, error: `Caption must be ≤ ${MAX_CAPTION} characters.` }
   const mediaType = b.mediaType ?? 'image'
-  if (mediaType !== 'image' && mediaType !== 'reel') return { ok: false, error: "mediaType must be 'image' or 'reel'." }
+  if (mediaType !== 'image' && mediaType !== 'reel' && mediaType !== 'story') {
+    return { ok: false, error: "mediaType must be 'image', 'reel' or 'story'." }
+  }
   const reel = mediaType === 'reel'
+  const story = mediaType === 'story'
   const mediaUrls = Array.isArray(b.mediaUrls) ? b.mediaUrls.filter((u): u is string => typeof u === 'string') : []
   if (reel && mediaUrls.length !== 1) return { ok: false, error: 'A reel needs exactly one video.' }
-  if (mediaUrls.length < 1 || mediaUrls.length > MAX_MEDIA) return { ok: false, error: `Add 1–${MAX_MEDIA} images.` }
+  if (story && mediaUrls.length !== 1) {
+    return { ok: false, error: mediaUrls.length < 1 ? 'A story needs a photo or a video.' : 'A story takes a single photo or a single video.' }
+  }
+  if (!story && (mediaUrls.length < 1 || mediaUrls.length > MAX_MEDIA)) return { ok: false, error: `Add 1–${MAX_MEDIA} images.` }
   if (!mediaPrefix || mediaUrls.some((u) => !u.startsWith(mediaPrefix))) return { ok: false, error: 'Media must be uploaded here first.' }
   if (reel && !/\.(mp4|mov)$/i.test(mediaUrls[0])) return { ok: false, error: 'A reel needs an MP4 or MOV video.' }
-  if (!reel && mediaUrls.some((u) => /\.(mp4|mov)$/i.test(u))) return { ok: false, error: "Videos must be posted with mediaType 'reel'." }
+  if (story && !/\.(jpe?g|mp4|mov)$/i.test(mediaUrls[0])) {
+    return { ok: false, error: 'A story needs a JPEG photo or an MP4/MOV video.' }
+  }
+  if (!reel && !story && mediaUrls.some((u) => /\.(mp4|mov)$/i.test(u))) {
+    return { ok: false, error: "Videos must be posted with mediaType 'reel' or 'story'." }
+  }
   let coverUrl: string | null = null
   let thumbOffset: number | null = null
   let shareToFeed = true
@@ -92,7 +109,7 @@ export function parseCreatePost(
     if (d.getTime() < now.getTime() + 60_000) return { ok: false, error: 'Schedule time must be in the future.' }
     scheduledAt = d.toISOString()
   }
-  if (mode !== 'draft' && !caption) return { ok: false, error: 'Caption is required to publish.' }
+  if (mode !== 'draft' && !caption && mediaType !== 'story') return { ok: false, error: 'Caption is required to publish.' }
   // YouTube publish requires a title (explicit or caption first line) once we leave draft.
   if (mode !== 'draft' && youtubeParsed.value && !youtubeParsed.value.title) {
     return { ok: false, error: 'youtube.title is required (or provide a caption whose first line is a valid title).' }

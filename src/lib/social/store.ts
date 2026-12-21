@@ -12,7 +12,16 @@ import {
 } from './youtube-store'
 import { deferredClaimResetPatch } from './publisher-run'
 import { YOUTUBE_UPLOAD_BUDGET_MS, YouTubeApiError, type YouTubeOptions } from './youtube'
-import { type ApiHost, createReelContainer, publishInstagramMedia, publishReelContainer, refreshLongLivedToken, waitForReelContainer } from './instagram'
+import {
+  type ApiHost,
+  createReelContainer,
+  formatStoryPublishError,
+  publishInstagramMedia,
+  publishReelContainer,
+  refreshLongLivedToken,
+  waitForReelContainer,
+} from './instagram'
+import { advanceStoryPublish } from './story-publish'
 
 export const SOCIAL_BUCKET = 'gaveho-social'
 /** Without needs_reconnect — deploy-before-migration safe fallback. */
@@ -68,7 +77,7 @@ export type ClaimedPost = {
   account_id: string
   caption: string
   media_urls: string[]
-  media_type?: 'image' | 'reel' | string | null
+  media_type?: 'image' | 'reel' | 'story' | string | null
   cover_url?: string | null
   thumb_offset?: number | null
   share_to_feed?: boolean | null
@@ -141,6 +150,34 @@ export async function publishClaimedPost(
         return { id: post.id, status: 'publishing', containerId, message: 'Instagram is still processing the video; the publisher cron will finish it (runs every 15 minutes).' }
       }
       result = await publishReelContainer({ ...api, igUserId: account.ig_user_id!, containerId })
+    } else if (post.media_type === 'story') {
+      const outcome = await advanceStoryPublish({
+        api: { ...api, igUserId: account.ig_user_id! },
+        mediaUrl: post.media_urls[0],
+        containerId: post.container_id,
+        containerCreatedAt: post.container_created_at,
+        waitMs: opts.reelWaitMs ?? REEL_INLINE_WAIT_MS,
+        onContainerCreated: async (containerId) => {
+          const { error } = await db
+            .from('gaveho_social_posts')
+            .update({ container_id: containerId, container_created_at: new Date().toISOString() })
+            .eq('id', post.id)
+            .eq('status', 'publishing')
+          if (error) throw error
+        },
+      })
+      if (outcome.state === 'in_progress') {
+        await db.from('gaveho_social_posts').update({ last_attempt_at: new Date().toISOString() }).eq('id', post.id).eq('status', 'publishing')
+        return {
+          id: post.id,
+          status: 'publishing',
+          containerId: outcome.containerId,
+          message: outcome.video
+            ? 'Instagram is still processing the story video; the publisher cron will finish it (runs every 15 minutes).'
+            : 'Instagram is still processing the story; the publisher cron will finish it (runs every 15 minutes).',
+        }
+      }
+      result = { mediaId: outcome.mediaId, permalink: outcome.permalink }
     } else {
       result = await publishInstagramMedia({ ...api, igUserId: account.ig_user_id!, imageUrls: post.media_urls, caption: post.caption })
     }
@@ -152,7 +189,8 @@ export async function publishClaimedPost(
     if (error) throw error
     return { id: post.id, status: 'published', permalink: result.permalink, mediaId: result.mediaId }
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : 'Publishing failed.'
+    const message =
+      post.media_type === 'story' ? formatStoryPublishError(cause) : cause instanceof Error ? cause.message : 'Publishing failed.'
     console.error('[social] publish failed', { postId: post.id, message })
     // Drop container; for YouTube clear session only when the upload did not already complete
     // (completed upload + DB finalize failure must keep session URI for idempotent resume).

@@ -144,7 +144,7 @@ function isDisplayableImageCandidate(url: string | null | undefined): boolean {
 
 export function selectRendimientoThumb(p: RendimientoThumbInput): RendimientoThumbChoice {
   const videoUrl = firstVideoUrl(p.media_urls ?? [])
-  if (p.media_type === 'reel') {
+  if (p.media_type === 'reel' || (p.media_type === 'story' && videoUrl)) {
     for (const candidate of [p.cover_url, p.thumbnail_url]) {
       if (isDisplayableImageCandidate(candidate)) {
         return { kind: 'image', url: candidate!, videoUrl }

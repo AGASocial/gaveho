@@ -52,7 +52,7 @@ Returns `id, label, username, platform, api_host, is_active, caption_voice, ...`
 | field | type | notes |
 | --- | --- | --- |
 | `account` | string | username (`gaveho_ai`, `cadenza.ops`, `@` optional), label, or account id |
-| `caption` | string | ≤ 2200 chars; required unless `mode` is `draft` |
+| `caption` | string | ≤ 2200 chars; required unless `mode` is `draft` or `type` is `story` (Meta ignores captions on Stories) |
 | `images` | array (1–10) | each item is a public `https://` URL (string or `{ "url" }`), `{ "media_path": "agent/…" }` from a [direct upload](#large-files-direct-upload), or `{ "data": "<base64>", "contentType": "image/png" }`. 2 or more images make a carousel. |
 | `mode` | `draft` \| `schedule` \| `publish_now` | default `draft` |
 | `scheduled_at` | ISO 8601 | required for `schedule`; must be at least 1 minute in the future |
@@ -114,6 +114,45 @@ Publishing a reel: we create a `REELS` container, then poll Meta's `status_code`
 - `201` + `permalink`: published.
 - `202` + `status: "publishing"`: Meta is still processing the video. The post keeps its `container_id`; the publisher cron (every 15 min) resumes polling and publishes it. Check with `GET /api/agent/social/posts`.
 - `502` + `error`: Meta returned `ERROR`/`EXPIRED` (or another failure). The post is `failed`; containers older than ~23 h are treated as expired.
+
+## Stories
+
+Same endpoint, `POST /api/agent/social/posts`, with `"type": "story"` (alias `media_type`). Instagram only: TikTok or YouTube accounts return **400**. A story is **one** photo or **one** video (multiple images, mixed photo+video, or no media → **400**). `also_accounts` is not supported for stories.
+
+Meta requires a **Business / professional Instagram account** connected with publishing permission (`instagram_content_publish`). If Meta rejects the container for permission or unsupported account type, the post fails with a message that mentions that requirement. **Interactive stickers and links are not supported** via the API (user mentions without a sticker are a Meta feature we do not currently send). Stories expire after 24 hours.
+
+Caption is **optional** for `draft`, `schedule` and `publish_now`. If you send a caption it is stored on the post for the admin list, but it is **not** sent to Meta.
+
+| field | |
+|---|---|
+| `images` / `image_url` / `media_path` (JPEG) | photo story: exactly one image. Same formats and normalization as feed images (stored JPEG, ≤ 2160 px, < 4 MB). 9:16 is recommended. |
+| `video` / `video_url` / `media_path` (MP4/MOV) | video story: exactly one video. Validated like reels, with Story limits: MP4 or MOV, 3–60 s, ≤ 100 MB. Direct upload `media_path` works the same way as Reels. |
+| `caption` | optional |
+
+```bash
+# Photo story (draft)
+curl -sS -X POST "$GAVEHO/api/agent/social/posts" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"account":"gaveho_ai","type":"story","images":["https://example.com/story.jpg"],"mode":"draft"}'
+
+# Video story via direct upload, publish now, no caption
+curl -sS -X POST "$GAVEHO/api/agent/social/posts" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"account":"gaveho_ai","type":"story","media_path":"agent/<account_id>/<uuid>.mp4","mode":"publish_now"}'
+
+# Schedule a photo story
+curl -sS -X POST "$GAVEHO/api/agent/social/posts" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"account":"gaveho_ai","type":"story","image_url":"https://example.com/story.jpg","mode":"schedule","scheduled_at":"2026-12-22T15:00:00Z"}'
+```
+
+Publishing a story: we create a `STORIES` container (`image_url` or `video_url`), poll `status_code` until `FINISHED` (video processing can outlast the request, same resume-from-cron path as Reels), then `media_publish`.
+
+- `201` + `permalink` / `media_id` when Meta returns them (story permalinks are not always available).
+- `202` + `status: "publishing"`: Meta is still processing. The post keeps `container_id`; the publisher cron resumes it.
+- `502` + `error`: Meta rejected the story or processing failed.
+
+`GET /api/agent/social/posts` returns `media_type: "story"`. `PATCH` on a draft/scheduled story may leave `caption` empty.
 
 ## Large files: direct upload
 

@@ -177,6 +177,25 @@ test('selectRendimientoThumb: empty reel → none', () => {
   assert.equal(choice.url, null)
 })
 
+test('selectRendimientoThumb: video story falls back to video, photo story uses the image', () => {
+  const video = selectRendimientoThumb({
+    media_type: 'story',
+    media_urls: [MP4],
+    cover_url: null,
+    thumbnail_url: null,
+  })
+  assert.equal(video.kind, 'video')
+  assert.equal(video.url, MP4)
+  const photo = selectRendimientoThumb({
+    media_type: 'story',
+    media_urls: ['https://cdn.example/posts/a.jpg'],
+    cover_url: null,
+    thumbnail_url: null,
+  })
+  assert.equal(photo.kind, 'image')
+  assert.equal(photo.url, 'https://cdn.example/posts/a.jpg')
+})
+
 test('selectRendimientoThumb: skip marker is not treated as an image URL', () => {
   assert.equal(isThumbnailUnavailableMarker(THUMBNAIL_UNAVAILABLE_MARKER), true)
   const choice = selectRendimientoThumb({

@@ -19,11 +19,13 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   const db = supabaseAdmin()
   const { data: current } = await db
     .from('gaveho_social_posts')
-    .select('caption,publish_attempts,status,container_id,last_attempt_at,platform')
+    .select('caption,publish_attempts,status,container_id,last_attempt_at,platform,media_type')
     .eq('id', id)
     .maybeSingle()
   if (!current) return NextResponse.json({ error: 'Post not found.' }, { status: 404, headers: noStoreHeaders })
-  if (!current.caption?.trim()) return NextResponse.json({ error: 'Add a caption first.' }, { status: 422, headers: noStoreHeaders })
+  if (current.media_type !== 'story' && !current.caption?.trim()) {
+    return NextResponse.json({ error: 'Add a caption first.' }, { status: 422, headers: noStoreHeaders })
+  }
   const staleBefore = new Date(Date.now() - STALE_PUBLISHING_MS).toISOString()
   const stale = current.status === 'publishing' && (!current.last_attempt_at || current.last_attempt_at < staleBefore)
   let claim = db

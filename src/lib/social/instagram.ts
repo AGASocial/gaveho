@@ -238,3 +238,72 @@ export async function publishReelContainer(input: { token: string; host: ApiHost
   const media = await metaRequest<{ id: string; permalink?: string }>(api, `${published.id}?fields=id,permalink`).catch(() => ({ id: published.id, permalink: undefined }))
   return { mediaId: published.id, permalink: media.permalink ?? null }
 }
+
+// ── Stories ──────────────────────────────────────────────────────────────────
+// Photo and video stories use media_type=STORIES. Captions are ignored by Meta
+// and are never sent. Video stories poll status_code like Reels.
+
+export type StoryContainerInput = { imageUrl?: string | null; videoUrl?: string | null }
+
+const VIDEO_URL_RE = /\.(mp4|mov)(?:$|[?#])/i
+
+/** True when a stored media URL looks like a video story (MP4/MOV). */
+export function isStoryVideoUrl(url: string | null | undefined): boolean {
+  return typeof url === 'string' && VIDEO_URL_RE.test(url)
+}
+
+/** Same params on graph.facebook.com and graph.instagram.com. Caption is never sent. */
+export async function createStoryContainer(input: { token: string; host: ApiHost; igUserId: string } & StoryContainerInput) {
+  const videoUrl = input.videoUrl?.trim() || null
+  const imageUrl = input.imageUrl?.trim() || null
+  if ((videoUrl && imageUrl) || (!videoUrl && !imageUrl)) {
+    throw new Error('A story needs either an image_url or a video_url.')
+  }
+  const params = new URLSearchParams({ media_type: 'STORIES' })
+  if (videoUrl) params.set('video_url', videoUrl)
+  else params.set('image_url', imageUrl!)
+  const { id } = await metaRequest<{ id: string }>({ token: input.token, host: input.host }, `${input.igUserId}/media`, params)
+  return id
+}
+
+/** Polls a story container until FINISHED or the budget runs out. Throws on ERROR/EXPIRED. */
+export async function waitForStoryContainer(
+  api: { token: string; host: ApiHost },
+  containerId: string,
+  budgetMs: number,
+  intervalMs = 5000,
+  video = false,
+) {
+  const deadline = Date.now() + budgetMs
+  for (;;) {
+    const c = await metaRequest<{ status_code?: string; status?: string }>(api, `${containerId}?fields=status_code,status`)
+    if (c.status_code === 'FINISHED' || c.status_code === 'PUBLISHED') return 'finished' as const
+    if (c.status_code === 'ERROR' || c.status_code === 'EXPIRED') {
+      const hint = video
+        ? ' Check codec (H.264/HEVC + AAC), 3–60 s, ≤ 100 MB, MP4 or MOV.'
+        : ' Check that the image is a public JPEG.'
+      throw new Error(`Instagram could not process the story (${c.status_code}${c.status ? `: ${c.status}` : ''}).${hint}`)
+    }
+    if (Date.now() + intervalMs > deadline) return 'in_progress' as const
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+}
+
+export async function publishStoryContainer(input: { token: string; host: ApiHost; igUserId: string; containerId: string }) {
+  return publishReelContainer(input)
+}
+
+const STORY_ACCOUNT_HINT =
+  'Instagram Stories via the API require a Business or professional Instagram account that is connected properly (instagram_content_publish). Interactive stickers and links are not supported.'
+
+/** Turns a Meta error into a user-facing story publish failure. */
+export function formatStoryPublishError(cause: unknown): string {
+  const raw = cause instanceof Error ? cause.message : 'Publishing the story failed.'
+  const code = cause instanceof MetaApiError ? cause.code : null
+  const permission =
+    code === 10 ||
+    code === 200 ||
+    /permission|not authorized|unsupported|OAuthException|\(#10\)|\(#200\)|professional account|business account|content_publish/i.test(raw)
+  if (permission) return `${raw} ${STORY_ACCOUNT_HINT}`
+  return raw
+}

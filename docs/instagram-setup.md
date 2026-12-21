@@ -39,6 +39,12 @@ En **Casos de uso → Administrar mensajes y contenido en Instagram → API setu
    obtiene el usuario e ID de Instagram, y lo guarda cifrado. Si la cuenta ya existe, se reemplaza su token.
 4. Para quitar una cuenta usa **remove** (borra también sus posts guardados) o **disable** para pausarla.
 
+## Stories
+
+En `/admin/social`, elige **Story**: una foto (JPEG 9:16 recomendado) o un video MP4/MOV (3–60 s, ≤ 100 MB). El caption es opcional; Meta lo ignora. Hace falta una cuenta de Instagram Business/profesional. La API no publica stickers interactivos ni links.
+
+Publicación: contenedor `media_type=STORIES` + `image_url` o `video_url` → `status_code` hasta `FINISHED` (el video puede seguir en el cron, igual que un Reel) → `media_publish`.
+
 ## Reels
 
 En `/admin/social`, elige **Reel**: sube un video MP4/MOV (3 s–15 min, ≤ 300 MB, 9:16 recomendado), opcionalmente una portada o el segundo de la miniatura, y "Also share to feed" (activado por defecto). No se transcodifica: si el archivo no cumple, se rechaza con un error claro.

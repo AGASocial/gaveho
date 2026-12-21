@@ -11,7 +11,16 @@ import {
 } from './post-thumbnails'
 import { safeDownload } from './safe-fetch'
 import { SOCIAL_BUCKET } from './store'
-import { bufferReader, httpReader, inspectVideo, MAX_VIDEO_BYTES, VideoError, type VideoInfo } from './video'
+import {
+  bufferReader,
+  httpReader,
+  inspectVideo,
+  MAX_STORY_VIDEO_BYTES,
+  MAX_VIDEO_BYTES,
+  VideoError,
+  type VideoInfo,
+  type VideoInspectKind,
+} from './video'
 
 // Server-side storage + normalization for Instagram images (JPEG, ≤ 2160px, < 4 MB).
 export const MAX_SOURCE_BYTES = 25 * 1024 * 1024
@@ -158,15 +167,19 @@ export async function removeAgentOriginals(paths: string[]) {
 }
 
 /** Agent upload (checked with checkAgentMediaPath) → validated in place (Range reads), no copy. */
-export async function ingestUploadedVideo(check: { path: string; contentType: string }): Promise<{ mediaUrl: string; mediaPath: string; info: VideoInfo }> {
+export async function ingestUploadedVideo(
+  check: { path: string; contentType: string },
+  kind: VideoInspectKind = 'reel',
+): Promise<{ mediaUrl: string; mediaPath: string; info: VideoInfo }> {
   const obj = await storedObject(check.path)
   if (!obj) throw new Error(notUploaded)
   if (uploadTooOld(obj.lastModified)) throw new Error(tooOld)
-  if (obj.size > MAX_VIDEO_BYTES) throw new Error('Video must be 300 MB or smaller.')
+  const maxBytes = kind === 'story' ? MAX_STORY_VIDEO_BYTES : MAX_VIDEO_BYTES
+  if (obj.size > maxBytes) throw new Error(kind === 'story' ? 'Story videos must be 100 MB or smaller.' : 'Video must be 300 MB or smaller.')
   if (obj.contentType !== check.contentType) throw new Error(`Uploaded video has content type ${obj.contentType || 'none'}; expected ${check.contentType}.`)
   let info: VideoInfo
   try {
-    info = await inspectVideo(await httpReader(obj.url))
+    info = await inspectVideo(await httpReader(obj.url), kind)
   } catch (e) {
     throw new Error(e instanceof VideoError ? e.message : 'Could not read the uploaded video.')
   }
@@ -202,7 +215,7 @@ export const newVideoPath = (container: 'mp4' | 'mov') => datedPath('reels', con
 export const videoPathRe = /^reels\/\d{4}\/\d{2}\/[0-9a-f-]{36}\.(mp4|mov)$/
 
 /** Accepts a public https URL or base64 ({data, contentType}); validates (no transcoding) and stores the video as-is. */
-export async function ingestVideo(video: VideoInput): Promise<{ mediaUrl: string; mediaPath: string; info: VideoInfo }> {
+export async function ingestVideo(video: VideoInput, kind: VideoInspectKind = 'reel'): Promise<{ mediaUrl: string; mediaPath: string; info: VideoInfo }> {
   let source: Buffer
   if (typeof video === 'string') source = await downloadVideo(video)
   else if (video && typeof video === 'object' && typeof video.url === 'string') source = await downloadVideo(video.url)
@@ -215,7 +228,7 @@ export async function ingestVideo(video: VideoInput): Promise<{ mediaUrl: string
   } else throw new Error('video must be an https URL or {data, contentType}.')
   let info: VideoInfo
   try {
-    info = await inspectVideo(bufferReader(source))
+    info = await inspectVideo(bufferReader(source), kind)
   } catch (e) {
     throw new Error(e instanceof VideoError ? e.message : 'Could not read the video.')
   }

@@ -135,6 +135,7 @@ export type RendimientoPayload = {
 
 export function displayMediaType(mediaType: string, mediaUrls: string[], platform?: string): string {
   if (mediaType === 'reel') return platform === 'youtube' ? 'video' : 'reel'
+  if (mediaType === 'story') return 'story'
   if ((mediaUrls?.length ?? 0) > 1) return 'carrusel'
   return 'imagen'
 }

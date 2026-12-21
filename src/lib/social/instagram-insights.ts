@@ -113,7 +113,7 @@ async function loadAccountWithToken(accountId: string): Promise<{ id: string; pl
 
 export type InstagramInsights = {
   media_id: string
-  media_type: 'image' | 'reel'
+  media_type: 'image' | 'reel' | 'story'
   metrics: {
     views?: number
     reach?: number
@@ -198,7 +198,7 @@ function parseInsightsResponse(
   const isReel = mediaType === 'reel'
   const result: InstagramInsights = {
     media_id: mediaId,
-    media_type: isReel ? 'reel' : 'image',
+    media_type: isReel ? 'reel' : mediaType === 'story' ? 'story' : 'image',
     metrics: {},
     ...(metricsFallback ? { metrics_fallback: metricsFallback } : {}),
   }

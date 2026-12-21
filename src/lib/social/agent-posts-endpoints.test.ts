@@ -128,6 +128,13 @@ test('parseAgentPatchBody: empty caption on scheduled / draft→scheduled → 42
   }
 })
 
+test('parseAgentPatchBody allows empty caption when scheduling a story', () => {
+  const future = new Date(Date.now() + 120_000).toISOString()
+  const emptyStory = { status: 'draft', caption: '', scheduled_at: null as string | null, media_type: 'story' }
+  const r = parseAgentPatchBody({ status: 'scheduled', scheduled_at: future }, emptyStory)
+  assert.equal(r.ok, true)
+})
+
 test('parseAgentPatchBody allows empty caption on draft', () => {
   const r = parseAgentPatchBody({ caption: '' }, draft)
   assert.equal(r.ok, true)
