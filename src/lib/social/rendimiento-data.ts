@@ -139,6 +139,45 @@ export async function loadPostInsightHistory(postId: string): Promise<InsightSna
   return ((data ?? []) as unknown as InsightSnapshot[]).map(normalizeInsightSnapshot)
 }
 
+/** Story ids whose latest view row is missing, error, or skipped — eligible for ok fallback. */
+export function storyIdsNeedingLatestOkFallback(
+  posts: Array<{ id: string; media_type: string }>,
+  latestByPost: Map<string, Pick<InsightSnapshot, 'status'> | undefined>,
+): string[] {
+  const ids: string[] = []
+  for (const post of posts) {
+    if (post.media_type !== 'story') continue
+    const latest = latestByPost.get(post.id)
+    if (!latest || latest.status === 'error' || latest.status === 'skipped') ids.push(post.id)
+  }
+  return ids
+}
+
+/** Keep the newest status='ok' snapshot per post_id from a captured_at-desc (or mixed) row list. */
+export function pickLatestOkSnapshotPerPost(rows: InsightSnapshot[]): Map<string, InsightSnapshot> {
+  const sorted = [...rows].sort((a, b) => b.captured_at.localeCompare(a.captured_at))
+  const out = new Map<string, InsightSnapshot>()
+  for (const row of sorted) {
+    if (row.status !== 'ok') continue
+    if (!out.has(row.post_id)) out.set(row.post_id, row)
+  }
+  return out
+}
+
+/** Replace Story latest rows with a prior ok snapshot. Non-Story map entries stay untouched. */
+export function applyStoryLatestOkFallback(
+  latestByPost: Map<string, InsightSnapshot>,
+  fallbackOkByPost: Map<string, InsightSnapshot>,
+  storyIds: Iterable<string>,
+): void {
+  for (const id of storyIds) {
+    const current = latestByPost.get(id)
+    if (current?.status === 'ok') continue
+    const fallback = fallbackOkByPost.get(id)
+    if (fallback) latestByPost.set(id, fallback)
+  }
+}
+
 function normalizeInsightSnapshot(row: Partial<InsightSnapshot> & Pick<InsightSnapshot, 'id' | 'post_id'>): InsightSnapshot {
   return {
     id: row.id,
@@ -307,6 +346,40 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
         for (const row of (latestRows ?? []) as unknown as InsightSnapshot[]) {
           latestByPost.set(row.post_id, normalizeInsightSnapshot(row))
         }
+      }
+
+      // Expired Stories shadowed by a later error/skipped row: show the last ok metrics.
+      const storyFallbackIds = storyIdsNeedingLatestOkFallback(postList, latestByPost)
+      if (storyFallbackIds.length) {
+        const fallbackRows: InsightSnapshot[] = []
+        for (const chunk of chunkIds(storyFallbackIds, RENDIMIENTO_IN_CHUNK)) {
+          const okQuery = (cols: string) =>
+            db
+              .from('gaveho_social_post_insights')
+              .select(cols)
+              .in('post_id', chunk)
+              .eq('status', 'ok')
+              .order('captured_at', { ascending: false })
+          let { data: okRows, error: okErr } = await okQuery(SNAPSHOT_COLS)
+          if (okErr && isUndefinedColumnError(okErr)) {
+            console.warn('[rendimiento] Story insight columns missing; loading ok fallback without them')
+            const retry = await okQuery(SNAPSHOT_COLS_BASE)
+            okRows = retry.data
+            okErr = retry.error
+          }
+          if (okErr) {
+            console.error('[rendimiento] story ok fallback:', okErr.message)
+            break
+          }
+          for (const row of (okRows ?? []) as unknown as InsightSnapshot[]) {
+            fallbackRows.push(normalizeInsightSnapshot(row))
+          }
+        }
+        applyStoryLatestOkFallback(
+          latestByPost,
+          pickLatestOkSnapshotPerPost(fallbackRows),
+          storyFallbackIds,
+        )
       }
     } catch (err) {
       console.error('[rendimiento] insights load failed:', err instanceof Error ? err.message : err)

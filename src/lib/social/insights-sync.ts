@@ -509,6 +509,7 @@ export type StoryOkSnapshotMetrics = {
   swipe_forward: number | null
   follows?: number | null
   profile_visits?: number | null
+  raw?: InstagramInsights['metrics'] | null
 }
 
 /** Story metric columns preserved per field when a later capture omits them. */
@@ -577,6 +578,60 @@ export function preservePriorStoryOkSnapshot(
     merged.raw = raw
   }
   return merged
+}
+
+/** Rebuild a status='ok' Story snapshot from a prior ok row so latest-view metrics reappear. */
+export function copyStoryOkSnapshot(
+  postId: string,
+  accountId: string,
+  prior: StoryOkSnapshotMetrics,
+): InsightsSnapshotInsert {
+  return {
+    post_id: postId,
+    account_id: accountId,
+    status: 'ok',
+    error_code: null,
+    error_message: null,
+    views: prior.views ?? null,
+    reach: prior.reach ?? null,
+    likes: null,
+    comments: null,
+    saved: null,
+    shares: prior.shares ?? null,
+    total_interactions: prior.total_interactions ?? null,
+    avg_watch_time_ms: null,
+    video_view_total_time_ms: null,
+    replies: prior.replies ?? null,
+    navigation: prior.navigation ?? null,
+    taps_forward: prior.taps_forward ?? null,
+    taps_back: prior.taps_back ?? null,
+    exits: prior.exits ?? null,
+    swipe_forward: prior.swipe_forward ?? null,
+    follows: prior.follows ?? null,
+    profile_visits: prior.profile_visits ?? null,
+    raw: prior.raw ?? null,
+  }
+}
+
+/**
+ * If the latest Story row is not ok but an older ok snapshot exists, insert a copy of
+ * that ok row so DISTINCT ON latest is restored. Never calls Meta.
+ * Throws on lookup/insert failure so callers leave the Story unfinalized.
+ */
+export async function repairShadowedStoryOkSnapshot(opts: {
+  postId: string
+  accountId: string
+  loadLatestSnapshot?: (postId: string) => Promise<StoryLatestSnapshot | null>
+  loadLatestOkSnapshot?: (postId: string) => Promise<StoryOkSnapshotMetrics | null>
+  insertSnapshots: (rows: InsightsSnapshotInsert[]) => Promise<number>
+}): Promise<boolean> {
+  if (!opts.loadLatestSnapshot || !opts.loadLatestOkSnapshot) return false
+  const latest = await opts.loadLatestSnapshot(opts.postId)
+  if (latest?.status === 'ok') return false
+  const prior = await opts.loadLatestOkSnapshot(opts.postId)
+  if (!prior) return false
+  await opts.insertSnapshots([copyStoryOkSnapshot(opts.postId, opts.accountId, prior)])
+  return true
 }
 
 /** Fail closed: a lookup error must never be treated as "no ok snapshot". */
@@ -897,6 +952,8 @@ export type InsightsSyncDeps = {
   hasOkSnapshot?: (postId: string) => Promise<boolean>
   /** Latest status='ok' Story metrics, used to preserve core/breakdown values. */
   loadLatestOkSnapshot?: (postId: string) => Promise<StoryOkSnapshotMetrics | null>
+  /** Latest snapshot row for a Story (status used to detect shadowed ok metrics). */
+  loadLatestSnapshot?: (postId: string) => Promise<StoryLatestSnapshot | null>
   /** Stamp story_metrics_finalized_at so capture jobs stop polling Meta. */
   finalizeStoryMetrics?: (postId: string) => Promise<void>
   now?: () => Date
@@ -1081,7 +1138,8 @@ async function stampStoryFinalized(postId: string, deps: InsightsSyncDeps): Prom
 }
 
 /**
- * Stamp story_metrics_finalized_at only after snapshot insert succeeded.
+ * Restore a shadowed ok Story snapshot, then stamp story_metrics_finalized_at.
+ * Copy-insert failures leave the Story unfinalized for the next tick.
  * Stories that needed a new row are stamped when that row was inserted.
  * Stories that already had an ok snapshot (no insert) are stamped after confirming hasOk.
  */
@@ -1089,6 +1147,7 @@ async function finalizeStoriesAfterSuccessfulInsert(
   storyIds: string[],
   insertedRows: InsightsSnapshotInsert[],
   deps: InsightsSyncDeps,
+  accountByStoryId: Map<string, string>,
 ): Promise<void> {
   if (!storyIds.length) return
   const insertedIds = new Set(insertedRows.map((row) => row.post_id))
@@ -1096,6 +1155,25 @@ async function finalizeStoriesAfterSuccessfulInsert(
   for (const id of storyIds) {
     if (seen.has(id)) continue
     seen.add(id)
+    const accountId = accountByStoryId.get(id)
+    if (accountId) {
+      try {
+        await repairShadowedStoryOkSnapshot({
+          postId: id,
+          accountId,
+          loadLatestSnapshot: deps.loadLatestSnapshot,
+          loadLatestOkSnapshot: deps.loadLatestOkSnapshot,
+          insertSnapshots: deps.insertSnapshots,
+        })
+      } catch (err) {
+        console.error(
+          '[insights-sync] shadowed Story ok snapshot repair failed; leaving unfinalized:',
+          id,
+          err instanceof Error ? err.message : err,
+        )
+        continue
+      }
+    }
     if (insertedIds.has(id)) {
       await stampStoryFinalized(id, deps)
       continue
@@ -1386,11 +1464,14 @@ async function syncInstagramAccount(
   summary: AccountSyncSummary
   rows: InsightsSnapshotInsert[]
   storyFinalizeIds: string[]
+  storyAccountById: Map<string, string>
   stoppedEarly?: 'time_budget' | 'lease_lost'
 }> {
+  const storyAccountById = new Map<string, string>()
   const username = accountDisplayName(account)
   const posts = await deps.listPublishedPosts(account.id)
   const storyPosts = posts.filter((p) => p.platform === 'instagram' && p.media_type === 'story')
+  for (const story of storyPosts) storyAccountById.set(story.id, story.account_id)
   const feedPosts = posts.filter((p) => p.media_type !== 'story')
   const presence = await deps.listPostIdsWithSnapshots(posts.map((p) => p.id))
   const selected = selectPostsForSync(
@@ -1402,7 +1483,15 @@ async function syncInstagramAccount(
     { terminalErrorPostIds: presence.terminal },
   )
 
-  const pendingStories = storyPosts.filter((p) => !p.story_metrics_finalized_at)
+  const pendingStories = storyPosts
+    .filter((p) => !p.story_metrics_finalized_at)
+    .slice()
+    .sort((a, b) => {
+      if (!a.published_at && !b.published_at) return 0
+      if (!a.published_at) return 1
+      if (!b.published_at) return -1
+      return Date.parse(a.published_at) - Date.parse(b.published_at)
+    })
   const needsToken =
     selected.length > 0 ||
     pendingStories.some((p) => Boolean(p.published_media_id)) ||
@@ -1410,7 +1499,12 @@ async function syncInstagramAccount(
 
   if (!needsToken) {
     if (!pendingStories.length) {
-      return { summary: { username, ok: 0, errors: 0, skipped: 0 }, rows: [], storyFinalizeIds: [] }
+      return {
+        summary: { username, ok: 0, errors: 0, skipped: 0 },
+        rows: [],
+        storyFinalizeIds: [],
+        storyAccountById,
+      }
     }
     const storyOnly = await syncAccountStories(account, '', pendingStories, deps, {
       now: opts.now,
@@ -1430,6 +1524,7 @@ async function syncInstagramAccount(
       },
       rows: safeRows,
       storyFinalizeIds: storyOnly.finalizeIds,
+      storyAccountById,
       ...(storyOnly.stoppedEarly ? { stoppedEarly: storyOnly.stoppedEarly } : {}),
     }
   }
@@ -1456,6 +1551,7 @@ async function syncInstagramAccount(
       },
       rows,
       storyFinalizeIds: [],
+      storyAccountById,
     }
   }
 
@@ -1578,6 +1674,7 @@ async function syncInstagramAccount(
     },
     rows: safeRows,
     storyFinalizeIds,
+    storyAccountById,
     ...(stoppedEarly ? { stoppedEarly } : {}),
   }
 }
@@ -1741,7 +1838,12 @@ export async function syncSocialPostInsights(deps: InsightsSyncDeps): Promise<Sy
           inserted += await deps.insertSnapshots(result.rows)
         }
         // Stamp finalized_at only after insertSnapshots succeeded (or no insert was needed).
-        await finalizeStoriesAfterSuccessfulInsert(result.storyFinalizeIds, result.rows, deps)
+        await finalizeStoriesAfterSuccessfulInsert(
+          result.storyFinalizeIds,
+          result.rows,
+          deps,
+          result.storyAccountById,
+        )
         if (result.stoppedEarly) {
           partial = true
           stopReason = result.stoppedEarly
@@ -2046,7 +2148,7 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
           .limit(1)
           .maybeSingle<StoryOkSnapshotMetrics>()
       const { data, error } = await load(
-        'views,reach,replies,shares,total_interactions,navigation,taps_forward,taps_back,exits,swipe_forward,follows,profile_visits',
+        'views,reach,replies,shares,total_interactions,navigation,taps_forward,taps_back,exits,swipe_forward,follows,profile_visits,raw',
       )
       if (error && isUndefinedColumnError(error)) {
         console.warn(
@@ -2064,6 +2166,18 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
         throw new Error('Could not load prior ok insights snapshot.')
       }
       return data ?? null
+    },
+    async loadLatestSnapshot(postId) {
+      const { data, error } = await supabaseAdmin()
+        .from('gaveho_social_post_insights_latest')
+        .select('captured_at,status')
+        .eq('post_id', postId)
+        .maybeSingle<{ captured_at: string; status: string }>()
+      if (error) {
+        console.error('[insights-sync] latest story snapshot:', error.message)
+        throw new Error('Could not load latest story snapshot.')
+      }
+      return data ? { captured_at: data.captured_at, status: data.status } : null
     },
     async finalizeStoryMetrics(postId) {
       const { error } = await supabaseAdmin()
@@ -2349,18 +2463,7 @@ async function createDefaultStoryCaptureDeps(): Promise<StoryCaptureDeps> {
         },
       })
     },
-    async loadLatestSnapshot(postId) {
-      const { data, error } = await supabaseAdmin()
-        .from('gaveho_social_post_insights_latest')
-        .select('captured_at,status')
-        .eq('post_id', postId)
-        .maybeSingle<{ captured_at: string; status: string }>()
-      if (error) {
-        console.error('[insights-sync] latest story snapshot:', error.message)
-        throw new Error('Could not load latest story snapshot.')
-      }
-      return data ? { captured_at: data.captured_at, status: data.status } : null
-    },
+    loadLatestSnapshot: (postId) => base.loadLatestSnapshot!(postId),
     hasOkSnapshot: (postId) => base.hasOkSnapshot!(postId),
     loadLatestOkSnapshot: (postId) => base.loadLatestOkSnapshot!(postId),
     async loadAccount(accountId) {
@@ -2380,11 +2483,35 @@ async function createDefaultStoryCaptureDeps(): Promise<StoryCaptureDeps> {
   }
 }
 
+async function repairThenStampStory(
+  post: Pick<ActiveStoryRow, 'id' | 'account_id'>,
+  deps: Pick<
+    StoryCaptureDeps,
+    'loadLatestSnapshot' | 'loadLatestOkSnapshot' | 'insertSnapshots' | 'finalizeStoryMetrics'
+  >,
+): Promise<void> {
+  await repairShadowedStoryOkSnapshot({
+    postId: post.id,
+    accountId: post.account_id,
+    loadLatestSnapshot: deps.loadLatestSnapshot,
+    loadLatestOkSnapshot: deps.loadLatestOkSnapshot,
+    insertSnapshots: deps.insertSnapshots,
+  })
+  await deps.finalizeStoryMetrics(post.id)
+}
+
 async function finalizeStoryWithPreservation(
   post: ActiveStoryRow,
   deps: StoryCaptureDeps,
   summary: StoryInsightsSyncSummary,
 ): Promise<void> {
+  await repairShadowedStoryOkSnapshot({
+    postId: post.id,
+    accountId: post.account_id,
+    loadLatestSnapshot: deps.loadLatestSnapshot,
+    loadLatestOkSnapshot: deps.loadLatestOkSnapshot,
+    insertSnapshots: deps.insertSnapshots,
+  })
   const hasOk = await deps.hasOkSnapshot(post.id)
   if (!hasOk) {
     await deps.insertSnapshots([skippedStorySnapshot(post.id, post.account_id, 'story_expired')])
@@ -2537,7 +2664,7 @@ export async function syncActiveStoryInsights(opts: {
           const merged = preservePriorStoryOkSnapshot(row, prior)
           if (!merged) {
             if (Number.isFinite(age) && age >= STORY_LIFETIME_MS) {
-              await deps.finalizeStoryMetrics(post.id)
+              await repairThenStampStory(post, deps)
               summary.finalized++
             }
             continue
@@ -2581,7 +2708,7 @@ export async function syncActiveStoryInsights(opts: {
         }
 
         if (Number.isFinite(age) && age >= STORY_LIFETIME_MS) {
-          await deps.finalizeStoryMetrics(post.id)
+          await repairThenStampStory(post, deps)
           summary.finalized++
         }
       } catch (err) {

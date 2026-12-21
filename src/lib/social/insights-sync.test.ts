@@ -62,10 +62,14 @@ const capturedPresence = (...ids: string[]): SnapshotPresence => ({
   terminal: new Set(),
 })
 import {
+  applyStoryLatestOkFallback,
   escapeIlikePattern,
   permalinkPathNeedle,
   permalinkUrlCandidates,
+  pickLatestOkSnapshotPerPost,
+  storyIdsNeedingLatestOkFallback,
 } from './rendimiento-data'
+import type { InsightSnapshot } from './rendimiento-shared'
 import { EmptyStoryInsightsError, type InstagramInsights } from './instagram-insights'
 
 const igAccount = (over: Partial<SyncAccount> = {}): SyncAccount => ({
@@ -2627,4 +2631,304 @@ test('social-insights-sync route retries a busy lock before returning 409', () =
     syncSrc,
     /Math\.min\(\s*INSIGHTS_SYNC_TIME_BUDGET_MS,\s*Math\.max\(INSIGHTS_SYNC_MIN_BUDGET_MS, invocationDeadlineMs - nowMs - INSIGHTS_SYNC_WRAP_UP_MS\)/,
   )
+})
+
+const priorOkStoryMetrics = {
+  views: 42,
+  reach: 31,
+  shares: 2,
+  total_interactions: 11,
+  replies: 4,
+  navigation: 9,
+  taps_forward: 7,
+  taps_back: 1,
+  exits: 2,
+  swipe_forward: 1,
+  follows: 3,
+  profile_visits: 5,
+  raw: { views: 42, reach: 31, replies: 4 },
+}
+
+test('syncSocialPostInsights: finalize copies prior ok Story snapshot when latest is error', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const finalized: string[] = []
+  let metaCalls = 0
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-shadowed',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => capturedPresence('story-shadowed'),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => true,
+    loadLatestSnapshot: async () => ({ captured_at: '2026-12-21T00:00:00.000Z', status: 'error' }),
+    loadLatestOkSnapshot: async () => priorOkStoryMetrics,
+    finalizeStoryMetrics: async (id) => {
+      finalized.push(id)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      metaCalls++
+      throw new Error('expired Story repair must not call Meta')
+    },
+    now: () => new Date('2026-12-21T00:30:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.equal(metaCalls, 0)
+  assert.equal(inserted.length, 1)
+  assert.equal(inserted[0]?.status, 'ok')
+  assert.equal(inserted[0]?.post_id, 'story-shadowed')
+  assert.equal(inserted[0]?.views, 42)
+  assert.equal(inserted[0]?.reach, 31)
+  assert.equal(inserted[0]?.shares, 2)
+  assert.equal(inserted[0]?.total_interactions, 11)
+  assert.equal(inserted[0]?.replies, 4)
+  assert.equal(inserted[0]?.navigation, 9)
+  assert.equal(inserted[0]?.taps_forward, 7)
+  assert.equal(inserted[0]?.taps_back, 1)
+  assert.equal(inserted[0]?.exits, 2)
+  assert.equal(inserted[0]?.swipe_forward, 1)
+  assert.equal(inserted[0]?.follows, 3)
+  assert.equal(inserted[0]?.profile_visits, 5)
+  assert.deepEqual(inserted[0]?.raw, priorOkStoryMetrics.raw)
+  assert.deepEqual(finalized, ['story-shadowed'])
+})
+
+test('syncSocialPostInsights: finalize does not copy when latest Story snapshot is already ok', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const finalized: string[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-latest-ok',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => capturedPresence('story-latest-ok'),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => true,
+    loadLatestSnapshot: async () => ({ captured_at: '2026-12-20T20:00:00.000Z', status: 'ok' }),
+    loadLatestOkSnapshot: async () => priorOkStoryMetrics,
+    finalizeStoryMetrics: async (id) => {
+      finalized.push(id)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      throw new Error('stories past 24h30m must not call Meta')
+    },
+    now: () => new Date('2026-12-21T00:30:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.equal(inserted.length, 0)
+  assert.deepEqual(finalized, ['story-latest-ok'])
+})
+
+test('syncSocialPostInsights: copy insert failure leaves Story unfinalized', async () => {
+  const finalized: string[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-copy-fail',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => capturedPresence('story-copy-fail'),
+    insertSnapshots: async () => {
+      throw new Error('Could not insert insight snapshots.')
+    },
+    hasOkSnapshot: async () => true,
+    loadLatestSnapshot: async () => ({ captured_at: '2026-12-21T00:00:00.000Z', status: 'skipped' }),
+    loadLatestOkSnapshot: async () => priorOkStoryMetrics,
+    finalizeStoryMetrics: async (id) => {
+      finalized.push(id)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      throw new Error('expired Story repair must not call Meta')
+    },
+    now: () => new Date('2026-12-21T00:30:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.deepEqual(finalized, [])
+})
+
+test('syncActiveStoryInsights: expire copies prior ok Story snapshot when latest is error', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const story = post({
+    id: 'story-capture-shadowed',
+    account_id: 'acc-ig-1',
+    media_type: 'story',
+    published_media_id: 'ms',
+    published_at: '2026-12-19T00:00:00.000Z',
+  })
+  let metaCalls = 0
+  const deps = storyCaptureDeps({
+    stories: [story],
+    hasOkSnapshot: async () => true,
+    loadLatestSnapshot: async () => ({ captured_at: '2026-12-20T00:00:00.000Z', status: 'error' }),
+    loadLatestOkSnapshot: async () => priorOkStoryMetrics,
+    fetchInsights: async () => {
+      metaCalls++
+      throw new Error('expired Story repair must not call Meta')
+    },
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T01:00:00.000Z'),
+    deps,
+  })
+  const bag = deps as StoryCaptureDeps & { _finalized: string[] }
+  assert.equal(metaCalls, 0)
+  assert.equal(summary.finalized, 1)
+  assert.equal(inserted.length, 1)
+  assert.equal(inserted[0]?.status, 'ok')
+  assert.equal(inserted[0]?.views, 42)
+  assert.equal(inserted[0]?.reach, 31)
+  assert.deepEqual(bag._finalized, ['story-capture-shadowed'])
+})
+
+function insightSnap(
+  over: Partial<InsightSnapshot> & Pick<InsightSnapshot, 'id' | 'post_id' | 'status'>,
+): InsightSnapshot {
+  return {
+    account_id: 'acc-ig-1',
+    captured_at: '2026-12-20T12:00:00.000Z',
+    error_code: null,
+    error_message: null,
+    views: null,
+    reach: null,
+    likes: null,
+    comments: null,
+    saved: null,
+    shares: null,
+    total_interactions: null,
+    avg_watch_time_ms: null,
+    video_view_total_time_ms: null,
+    replies: null,
+    navigation: null,
+    taps_forward: null,
+    taps_back: null,
+    exits: null,
+    swipe_forward: null,
+    follows: null,
+    profile_visits: null,
+    ...over,
+  }
+}
+
+test('Rendimiento Story fallback picks latest ok row when latest view is error', () => {
+  const latestByPost = new Map<string, InsightSnapshot>([
+    [
+      'story-1',
+      insightSnap({
+        id: 'err-1',
+        post_id: 'story-1',
+        status: 'error',
+        error_code: 'meta_error',
+        captured_at: '2026-12-21T00:00:00.000Z',
+      }),
+    ],
+    [
+      'reel-1',
+      insightSnap({
+        id: 'reel-err',
+        post_id: 'reel-1',
+        status: 'error',
+        error_code: 'meta_error',
+        views: null,
+      }),
+    ],
+  ])
+  const posts = [
+    { id: 'story-1', media_type: 'story' },
+    { id: 'reel-1', media_type: 'reel' },
+  ]
+  const storyIds = storyIdsNeedingLatestOkFallback(posts, latestByPost)
+  assert.deepEqual(storyIds, ['story-1'])
+
+  const fallback = pickLatestOkSnapshotPerPost([
+    insightSnap({
+      id: 'ok-new',
+      post_id: 'story-1',
+      status: 'ok',
+      views: 42,
+      reach: 31,
+      captured_at: '2026-12-20T20:00:00.000Z',
+    }),
+    insightSnap({
+      id: 'ok-old',
+      post_id: 'story-1',
+      status: 'ok',
+      views: 10,
+      reach: 8,
+      captured_at: '2026-12-20T10:00:00.000Z',
+    }),
+  ])
+  applyStoryLatestOkFallback(latestByPost, fallback, storyIds)
+  assert.equal(latestByPost.get('story-1')?.id, 'ok-new')
+  assert.equal(latestByPost.get('story-1')?.views, 42)
+  assert.equal(latestByPost.get('story-1')?.status, 'ok')
+})
+
+test('Rendimiento Story fallback leaves non-Story latest rows unchanged', () => {
+  const reelLatest = insightSnap({
+    id: 'reel-err',
+    post_id: 'reel-1',
+    status: 'error',
+    error_code: 'meta_error',
+  })
+  const imageLatest = insightSnap({
+    id: 'img-ok',
+    post_id: 'img-1',
+    status: 'ok',
+    views: 9,
+  })
+  const latestByPost = new Map<string, InsightSnapshot>([
+    ['reel-1', reelLatest],
+    ['img-1', imageLatest],
+  ])
+  const storyIds = storyIdsNeedingLatestOkFallback(
+    [
+      { id: 'reel-1', media_type: 'reel' },
+      { id: 'img-1', media_type: 'image' },
+    ],
+    latestByPost,
+  )
+  assert.deepEqual(storyIds, [])
+  applyStoryLatestOkFallback(
+    latestByPost,
+    new Map([
+      [
+        'reel-1',
+        insightSnap({ id: 'reel-ok', post_id: 'reel-1', status: 'ok', views: 99 }),
+      ],
+    ]),
+    storyIds,
+  )
+  assert.equal(latestByPost.get('reel-1'), reelLatest)
+  assert.equal(latestByPost.get('img-1'), imageLatest)
 })
