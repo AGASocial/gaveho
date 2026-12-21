@@ -257,7 +257,16 @@ test('insights metric list uses views (not impressions/plays) and reel extras', 
   assert.ok(reel.includes('ig_reels_video_view_total_time'))
 
   const story = insightsMetricsForMediaType('story')
-  assert.deepEqual(story, ['views', 'reach', 'replies', 'navigation', 'shares', 'total_interactions'])
+  assert.deepEqual(story, [
+    'views',
+    'reach',
+    'replies',
+    'shares',
+    'total_interactions',
+    'navigation',
+    'follows',
+    'profile_visits',
+  ])
   assert.ok(!story.includes('likes'))
   assert.ok(!story.includes('comments'))
   assert.ok(!story.includes('saved'))

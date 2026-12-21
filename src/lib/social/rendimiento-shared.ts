@@ -21,6 +21,8 @@ export type InsightsErrorCode =
   | 'rate_limited'
   | 'unsupported_platform'
   | 'youtube_error'
+  | 'story_insufficient_viewers'
+  | 'story_expired'
 
 export type InsightSnapshot = {
   id: string
@@ -39,6 +41,14 @@ export type InsightSnapshot = {
   total_interactions: number | null
   avg_watch_time_ms: number | null
   video_view_total_time_ms: number | null
+  replies: number | null
+  navigation: number | null
+  taps_forward: number | null
+  taps_back: number | null
+  exits: number | null
+  swipe_forward: number | null
+  follows: number | null
+  profile_visits: number | null
 }
 
 export type RendimientoPost = {
@@ -55,6 +65,8 @@ export type RendimientoPost = {
   caption: string
   published_at: string | null
   published_permalink: string | null
+  published_media_id: string | null
+  story_metrics_finalized_at: string | null
   category: string | null
   topic: string | null
   summary: string | null
@@ -138,6 +150,55 @@ export function displayMediaType(mediaType: string, mediaUrls: string[], platfor
   if (mediaType === 'story') return 'story'
   if ((mediaUrls?.length ?? 0) > 1) return 'carrusel'
   return 'imagen'
+}
+
+export type StoryCaptureState = 'active' | 'finalized' | 'expired_no_data' | 'no_media_id' | null
+
+/** Unfinalized Stories stay "active" through the 24 h–24 h 30 m grace window. */
+const STORY_FINALIZE_AFTER_MS = (24 * 60 + 30) * 60 * 1000
+
+/** Story capture lifecycle for Rendimiento badges. Non-stories return null. */
+export function storyCaptureState(
+  post: Pick<
+    RendimientoPost,
+    'media_type' | 'published_at' | 'published_media_id' | 'story_metrics_finalized_at' | 'latest'
+  >,
+  now: Date = new Date(),
+): StoryCaptureState {
+  if (post.media_type !== 'story') return null
+  if (!post.published_media_id) return 'no_media_id'
+
+  const latestOk = post.latest?.status === 'ok'
+  if (post.story_metrics_finalized_at) {
+    return latestOk ? 'finalized' : 'expired_no_data'
+  }
+
+  const publishedMs = post.published_at ? new Date(post.published_at).getTime() : NaN
+  const age = Number.isFinite(publishedMs) ? now.getTime() - publishedMs : 0
+  // Keep the grace window open until 24 h 30 m so a late capture is not shown as expired.
+  if (age >= STORY_FINALIZE_AFTER_MS) {
+    return latestOk ? 'finalized' : 'expired_no_data'
+  }
+  return 'active'
+}
+
+/** Spanish badge copy for Story capture / Meta viewer-floor states. */
+export function storyStatusLabel(
+  post: Pick<
+    RendimientoPost,
+    'media_type' | 'published_at' | 'published_media_id' | 'story_metrics_finalized_at' | 'latest'
+  >,
+  now: Date = new Date(),
+): string | null {
+  const state = storyCaptureState(post, now)
+  if (!state) return null
+  if (state === 'no_media_id') return 'Sin ID de medio'
+  if (post.latest?.error_code === 'story_insufficient_viewers' && state === 'active') {
+    return '< 5 vistas'
+  }
+  if (state === 'finalized') return 'Guardada · 24h'
+  if (state === 'expired_no_data') return 'Expiró sin datos'
+  return 'Activa · captura antes de 24h'
 }
 
 export function formatWatchSeconds(ms: number | null | undefined): string {

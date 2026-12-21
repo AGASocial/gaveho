@@ -9,7 +9,10 @@ import {
   isRendimientoPostId,
   mergePostContentFields,
   SIN_DATO_BUCKET,
+  storyCaptureState,
+  storyStatusLabel,
   type InsightSnapshot,
+  type RendimientoPost,
 } from './rendimiento-shared'
 
 function snap(partial: Partial<InsightSnapshot> & { views?: number | null }): InsightSnapshot {
@@ -30,6 +33,14 @@ function snap(partial: Partial<InsightSnapshot> & { views?: number | null }): In
     total_interactions: null,
     avg_watch_time_ms: null,
     video_view_total_time_ms: null,
+    replies: null,
+    navigation: null,
+    taps_forward: null,
+    taps_back: null,
+    exits: null,
+    swipe_forward: null,
+    follows: null,
+    profile_visits: null,
     ...partial,
   }
 }
@@ -159,4 +170,81 @@ test('aggregateWorkingGroups ignores non-ok latest snapshots', () => {
     'style',
   )
   assert.equal(rows.length, 0)
+})
+
+function storyPost(over: Partial<RendimientoPost> = {}): RendimientoPost {
+  return {
+    id: 'story-1',
+    account_id: 'a1',
+    account_username: 'gaveho',
+    account_label: 'GAVEHO',
+    platform: 'instagram',
+    media_type: 'story',
+    media_urls: ['https://cdn.example/s.jpg'],
+    cover_url: null,
+    thumbnail_url: null,
+    caption: '',
+    published_at: '2026-12-20T12:00:00.000Z',
+    published_permalink: null,
+    published_media_id: 'media-story',
+    story_metrics_finalized_at: null,
+    category: null,
+    topic: null,
+    summary: null,
+    notes: null,
+    blog_url: null,
+    producer: null,
+    style: null,
+    series: null,
+    duration_sec: null,
+    tags: [],
+    metadata: null,
+    latest: snap({ status: 'ok', views: 20, replies: 1 }),
+    history: [],
+    ...over,
+  }
+}
+
+test('storyCaptureState / storyStatusLabel: active, finalized, expired, no media id', () => {
+  const now = new Date('2026-12-20T18:00:00.000Z')
+  assert.equal(storyCaptureState(storyPost({ media_type: 'reel' }), now), null)
+  assert.equal(storyCaptureState(storyPost({ published_media_id: null }), now), 'no_media_id')
+  assert.equal(storyStatusLabel(storyPost({ published_media_id: null }), now), 'Sin ID de medio')
+
+  assert.equal(storyCaptureState(storyPost(), now), 'active')
+  assert.equal(storyStatusLabel(storyPost(), now), 'Activa · captura antes de 24h')
+
+  const insufficient = storyPost({
+    latest: snap({
+      status: 'skipped',
+      error_code: 'story_insufficient_viewers',
+      views: null,
+    }),
+  })
+  assert.equal(storyCaptureState(insufficient, now), 'active')
+  assert.equal(storyStatusLabel(insufficient, now), '< 5 vistas')
+
+  const finalized = storyPost({
+    published_at: '2026-12-19T12:00:00.000Z',
+    story_metrics_finalized_at: '2026-12-20T12:05:00.000Z',
+    latest: snap({ status: 'ok', views: 80 }),
+  })
+  assert.equal(storyCaptureState(finalized, now), 'finalized')
+  assert.equal(storyStatusLabel(finalized, now), 'Guardada · 24h')
+
+  const expired = storyPost({
+    published_at: '2026-12-19T12:00:00.000Z',
+    story_metrics_finalized_at: '2026-12-20T12:05:00.000Z',
+    latest: snap({ status: 'skipped', error_code: 'story_expired', views: null }),
+  })
+  assert.equal(storyCaptureState(expired, now), 'expired_no_data')
+  assert.equal(storyStatusLabel(expired, now), 'Expiró sin datos')
+
+  const graceUnfinalized = storyPost({
+    published_at: '2026-12-19T17:45:00.000Z',
+    story_metrics_finalized_at: null,
+    latest: snap({ status: 'skipped', error_code: 'story_expired', views: null }),
+  })
+  // 24h15m after publish, still unfinalized → active (grace window through 24h30m).
+  assert.equal(storyCaptureState(graceUnfinalized, now), 'active')
 })

@@ -6,6 +6,32 @@ import {
 /** Leave margin under maxDuration=300 for claim/recovery/response. */
 export const RUN_BUDGET_MS = 280_000
 
+/** Matches the social-publisher route maxDuration (seconds → ms). */
+export const PUBLISHER_MAX_DURATION_MS = 300_000
+/** Reserve this much of the invocation for the JSON response after Story capture. */
+export const PUBLISHER_STORY_RESPONSE_MARGIN_MS = 15_000
+
+/** Story capture after publish needs this much remaining invocation time. */
+export const STORY_CAPTURE_MIN_REMAINING_MS = 20_000
+/** Cap Story capture so publishing + capture stay inside the invocation ceiling. */
+export const STORY_CAPTURE_MAX_DURATION_MS = 45_000
+/** Leave this much of remaining time unused when starting Story capture. */
+export const STORY_CAPTURE_MARGIN_MS = 5_000
+
+/**
+ * Duration passed to Story capture, or null when remaining time is too short.
+ * `remainingFromInvocationMs` is measured from invocation start against
+ * PUBLISHER_MAX_DURATION_MS minus the response margin.
+ * Caller must skip capture when this returns null.
+ */
+export function storyCaptureDurationMs(remainingFromInvocationMs: number): number | null {
+  if (remainingFromInvocationMs < STORY_CAPTURE_MIN_REMAINING_MS) return null
+  return Math.min(
+    STORY_CAPTURE_MAX_DURATION_MS,
+    remainingFromInvocationMs - STORY_CAPTURE_MARGIN_MS,
+  )
+}
+
 /** Non-YouTube posts: defer when less than this remains in the shared run budget. */
 export const NON_YOUTUBE_DEFER_FLOOR_MS = 10_000
 

@@ -4,10 +4,14 @@ import { supabaseAdmin } from '@/lib/supabase'
 import { type ClaimedPost, publishClaimedPost } from '@/lib/social/store'
 import {
   deferredClaimResetPatch,
+  PUBLISHER_MAX_DURATION_MS,
+  PUBLISHER_STORY_RESPONSE_MARGIN_MS,
   RUN_BUDGET_MS,
   shouldDeferClaimedPost,
+  storyCaptureDurationMs,
   youtubeBudgetForRemaining,
 } from '@/lib/social/publisher-run'
+import { syncActiveStoryInsights, type StoryInsightsSyncSummary } from '@/lib/social/insights-sync'
 
 // Reels may poll Meta for up to 30 s each; YouTube uses ~200 s budget (shared across the run).
 export const maxDuration = 300
@@ -37,6 +41,7 @@ async function deferClaimedPosts(posts: ClaimedPost[]) {
 }
 
 export async function GET(request: Request) {
+  const invocationStart = Date.now()
   if (!isAuthorizedCron(request)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   // Recover interrupted publishes. They are marked failed (not re-queued) because the platform may already
   // have received the upload; an admin checks the account and retries from the publisher.
@@ -94,5 +99,33 @@ export async function GET(request: Request) {
       }),
     )
   }
-  return NextResponse.json({ recovered: stale?.length ?? 0, claimed: results.length, results: results.map(({ id, status }) => ({ id, status })) })
+
+  let storyInsights: StoryInsightsSyncSummary | { skipped: true; reason: 'time_budget' } | { error: true } | undefined
+  const storyCaptureDeadline =
+    invocationStart + PUBLISHER_MAX_DURATION_MS - PUBLISHER_STORY_RESPONSE_MARGIN_MS
+  const remainingFromInvocationMs = storyCaptureDeadline - Date.now()
+  const storyBudgetMs = storyCaptureDurationMs(remainingFromInvocationMs)
+  if (storyBudgetMs != null) {
+    try {
+      storyInsights = await syncActiveStoryInsights({
+        maxDurationMs: storyBudgetMs,
+        now: new Date(),
+      })
+    } catch (err) {
+      console.error(
+        '[social-publisher] story insights capture failed:',
+        err instanceof Error ? err.message : err,
+      )
+      storyInsights = { error: true }
+    }
+  } else {
+    storyInsights = { skipped: true, reason: 'time_budget' }
+  }
+
+  return NextResponse.json({
+    recovered: stale?.length ?? 0,
+    claimed: results.length,
+    results: results.map(({ id, status }) => ({ id, status })),
+    storyInsights,
+  })
 }

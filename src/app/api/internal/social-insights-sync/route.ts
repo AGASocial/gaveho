@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
-import { InsightsSyncInProgressError, runInsightsSync } from '@/lib/social/insights-sync'
+import {
+  InsightsSyncInProgressError,
+  retryInsightsSyncWhileBusy,
+  runInsightsSync,
+} from '@/lib/social/insights-sync'
 
 // Insights sync: up to ~80 posts/account × a few accounts, concurrency 3.
 export const maxDuration = 300
@@ -8,8 +12,11 @@ export const dynamic = 'force-dynamic'
 
 export async function GET(request: Request) {
   if (!isAuthorizedCron(request)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  const invocationDeadline = Date.now() + 275_000
   try {
-    const summary = await runInsightsSync()
+    const summary = await retryInsightsSyncWhileBusy(runInsightsSync, {
+      deadlineMs: invocationDeadline,
+    })
     return NextResponse.json(summary)
   } catch (err) {
     if (err instanceof InsightsSyncInProgressError) {

@@ -47,8 +47,12 @@ export const RENDIMIENTO_MAX_POSTS = 200
 export const RENDIMIENTO_MAX_HISTORY_PER_POST = 30
 /** PostgREST `.in` chunk size. */
 export const RENDIMIENTO_IN_CHUNK = 100
+/** Parallel Story ok fallback lookups (each query is limit 1). */
+export const RENDIMIENTO_STORY_OK_FALLBACK_BATCH = 8
 
 const SNAPSHOT_COLS =
+  'id,post_id,account_id,captured_at,status,error_code,error_message,views,reach,likes,comments,saved,shares,total_interactions,avg_watch_time_ms,video_view_total_time_ms,replies,navigation,taps_forward,taps_back,exits,swipe_forward,follows,profile_visits'
+const SNAPSHOT_COLS_BASE =
   'id,post_id,account_id,captured_at,status,error_code,error_message,views,reach,likes,comments,saved,shares,total_interactions,avg_watch_time_ms,video_view_total_time_ms'
 
 const CONTENT_LOG_COLS = 'id,topic,category,summary,notes,instagram_url,blog_url'
@@ -91,9 +95,12 @@ export function permalinkPathNeedle(permalink: string | null | undefined): strin
     if (!path || path === '/') return null
     const trimmed =
       path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
-    // Strict shortcode only — rejects `,().` and other PostgREST `.or()` separators.
-    const match = trimmed.match(/^\/(reel|p|tv|stories)\/[A-Za-z0-9_-]+$/)
-    return match ? match[0] : null
+    // Strict shortcode only — rejects `,()"'` and other PostgREST `.or()` separators.
+    const feed = trimmed.match(/^\/(reel|p|tv)\/[A-Za-z0-9_-]+$/)
+    if (feed) return feed[0]
+    // Stories: /stories/username/mediaId (username may include . or _).
+    const story = trimmed.match(/^\/stories\/[A-Za-z0-9._]+\/[A-Za-z0-9_-]+$/)
+    return story ? story[0] : null
   } catch {
     return null
   }
@@ -112,17 +119,145 @@ export function escapeIlikePattern(value: string): string {
 export async function loadPostInsightHistory(postId: string): Promise<InsightSnapshot[]> {
   if (!isRendimientoPostId(postId)) return []
   const db = supabaseAdmin()
-  const { data, error } = await db
-    .from('gaveho_social_post_insights')
-    .select(SNAPSHOT_COLS)
-    .eq('post_id', postId)
-    .order('captured_at', { ascending: false })
-    .limit(RENDIMIENTO_MAX_HISTORY_PER_POST)
+  const query = (cols: string) =>
+    db
+      .from('gaveho_social_post_insights')
+      .select(cols)
+      .eq('post_id', postId)
+      .order('captured_at', { ascending: false })
+      .limit(RENDIMIENTO_MAX_HISTORY_PER_POST)
+
+  let { data, error } = await query(SNAPSHOT_COLS)
+  if (error && isUndefinedColumnError(error)) {
+    console.warn('[rendimiento] Story insight columns missing; loading history without them')
+    const retry = await query(SNAPSHOT_COLS_BASE)
+    data = retry.data
+    error = retry.error
+  }
   if (error) {
     console.error('[rendimiento] post history:', error.message)
     return []
   }
-  return (data ?? []) as InsightSnapshot[]
+  return ((data ?? []) as unknown as InsightSnapshot[]).map(normalizeInsightSnapshot)
+}
+
+/** Story ids whose latest view row is missing, error, or skipped — eligible for ok fallback. */
+export function storyIdsNeedingLatestOkFallback(
+  posts: Array<{ id: string; media_type: string }>,
+  latestByPost: Map<string, Pick<InsightSnapshot, 'status'> | undefined>,
+): string[] {
+  const ids: string[] = []
+  for (const post of posts) {
+    if (post.media_type !== 'story') continue
+    const latest = latestByPost.get(post.id)
+    if (!latest || latest.status === 'error' || latest.status === 'skipped') ids.push(post.id)
+  }
+  return ids
+}
+
+/** Keep the newest status='ok' snapshot per post_id from a captured_at-desc (or mixed) row list. */
+export function pickLatestOkSnapshotPerPost(rows: InsightSnapshot[]): Map<string, InsightSnapshot> {
+  const sorted = [...rows].sort((a, b) => b.captured_at.localeCompare(a.captured_at))
+  const out = new Map<string, InsightSnapshot>()
+  for (const row of sorted) {
+    if (row.status !== 'ok') continue
+    if (!out.has(row.post_id)) out.set(row.post_id, row)
+  }
+  return out
+}
+
+/** Replace Story latest rows with a prior ok snapshot. Non-Story map entries stay untouched. */
+export function applyStoryLatestOkFallback(
+  latestByPost: Map<string, InsightSnapshot>,
+  fallbackOkByPost: Map<string, InsightSnapshot>,
+  storyIds: Iterable<string>,
+): void {
+  for (const id of storyIds) {
+    const current = latestByPost.get(id)
+    if (current?.status === 'ok') continue
+    const fallback = fallbackOkByPost.get(id)
+    if (fallback) latestByPost.set(id, fallback)
+  }
+}
+
+/**
+ * Load the newest status='ok' snapshot for each Story with one bounded query per id.
+ * Used when the latest view is still newest-any-status (pre-migration) or a Story
+ * has no ok row. Never scan multi-Story ok history through PostgREST.
+ */
+export async function loadStoryOkFallbacks(
+  storyIds: string[],
+  loadOne: (postId: string) => Promise<InsightSnapshot | null> = loadNewestOkSnapshotForPost,
+): Promise<Map<string, InsightSnapshot>> {
+  const out = new Map<string, InsightSnapshot>()
+  if (!storyIds.length) return out
+  for (let i = 0; i < storyIds.length; i += RENDIMIENTO_STORY_OK_FALLBACK_BATCH) {
+    const batch = storyIds.slice(i, i + RENDIMIENTO_STORY_OK_FALLBACK_BATCH)
+    const rows = await Promise.all(batch.map((id) => loadOne(id)))
+    for (let j = 0; j < batch.length; j++) {
+      const row = rows[j]
+      if (row) out.set(batch[j], row)
+    }
+  }
+  return out
+}
+
+async function loadNewestOkSnapshotForPost(postId: string): Promise<InsightSnapshot | null> {
+  const db = supabaseAdmin()
+  const query = (cols: string) =>
+    db
+      .from('gaveho_social_post_insights')
+      .select(cols)
+      .eq('post_id', postId)
+      .eq('status', 'ok')
+      .order('captured_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+
+  let { data, error } = await query(SNAPSHOT_COLS)
+  if (error && isUndefinedColumnError(error)) {
+    console.warn('[rendimiento] Story insight columns missing; loading ok fallback without them')
+    const retry = await query(SNAPSHOT_COLS_BASE)
+    data = retry.data
+    error = retry.error
+  }
+  if (error) {
+    console.error('[rendimiento] story ok fallback:', error.message)
+    return null
+  }
+  if (!data) return null
+  return normalizeInsightSnapshot(
+    data as unknown as Partial<InsightSnapshot> & Pick<InsightSnapshot, 'id' | 'post_id'>,
+  )
+}
+
+function normalizeInsightSnapshot(row: Partial<InsightSnapshot> & Pick<InsightSnapshot, 'id' | 'post_id'>): InsightSnapshot {
+  return {
+    id: row.id,
+    post_id: row.post_id,
+    account_id: row.account_id ?? '',
+    captured_at: row.captured_at ?? '',
+    status: row.status ?? 'error',
+    error_code: row.error_code ?? null,
+    error_message: row.error_message ?? null,
+    views: row.views ?? null,
+    reach: row.reach ?? null,
+    likes: row.likes ?? null,
+    comments: row.comments ?? null,
+    saved: row.saved ?? null,
+    shares: row.shares ?? null,
+    total_interactions: row.total_interactions ?? null,
+    avg_watch_time_ms: row.avg_watch_time_ms ?? null,
+    video_view_total_time_ms: row.video_view_total_time_ms ?? null,
+    replies: row.replies ?? null,
+    navigation: row.navigation ?? null,
+    taps_forward: row.taps_forward ?? null,
+    taps_back: row.taps_back ?? null,
+    exits: row.exits ?? null,
+    swipe_forward: row.swipe_forward ?? null,
+    follows: row.follows ?? null,
+    profile_visits: row.profile_visits ?? null,
+  }
 }
 
 /**
@@ -168,11 +303,11 @@ export async function loadContentLogsForPermalinks(
 }
 
 const RENDIMIENTO_POST_COLS_FULL =
-  'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,status,metadata'
+  'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,published_media_id,story_metrics_finalized_at,status,metadata'
 const RENDIMIENTO_POST_COLS_THUMB =
-  'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,status'
+  'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,published_media_id,story_metrics_finalized_at,status'
 const RENDIMIENTO_POST_COLS_BASE =
-  'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,status'
+  'id,account_id,platform,media_type,media_urls,cover_url,caption,published_at,published_permalink,published_media_id,status'
 
 export async function loadRendimientoData(): Promise<RendimientoPayload> {
   const db = supabaseAdmin()
@@ -210,7 +345,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     }
   }
   if (postsErr && isUndefinedColumnError(postsErr)) {
-    console.warn('[rendimiento] thumbnail_url column missing; loading posts without it')
+    console.warn('[rendimiento] thumbnail_url / story columns missing; loading posts without them')
     const retry = await postsQuery(RENDIMIENTO_POST_COLS_BASE)
     posts = retry.data
     postsErr = retry.error
@@ -230,6 +365,8 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     caption: string | null
     published_at: string | null
     published_permalink: string | null
+    published_media_id?: string | null
+    story_metrics_finalized_at?: string | null
     status: string
     metadata?: Record<string, unknown> | null
   }
@@ -246,17 +383,33 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     // Latest snapshot only on page load; history is lazy-loaded per expanded row.
     try {
       for (const chunk of chunkIds(postIds, RENDIMIENTO_IN_CHUNK)) {
-        const { data: latestRows, error: latestErr } = await db
-          .from('gaveho_social_post_insights_latest')
-          .select(SNAPSHOT_COLS)
-          .in('post_id', chunk)
+        const latestQuery = (cols: string) =>
+          db.from('gaveho_social_post_insights_latest').select(cols).in('post_id', chunk)
+        let { data: latestRows, error: latestErr } = await latestQuery(SNAPSHOT_COLS)
+        if (latestErr && isUndefinedColumnError(latestErr)) {
+          console.warn('[rendimiento] Story insight columns missing; loading latest without them')
+          const retry = await latestQuery(SNAPSHOT_COLS_BASE)
+          latestRows = retry.data
+          latestErr = retry.error
+        }
         if (latestErr) {
           console.error('[rendimiento] insights latest:', latestErr.message)
           break
         }
-        for (const row of (latestRows ?? []) as InsightSnapshot[]) {
-          latestByPost.set(row.post_id, row)
+        for (const row of (latestRows ?? []) as unknown as InsightSnapshot[]) {
+          latestByPost.set(row.post_id, normalizeInsightSnapshot(row))
         }
+      }
+
+      // Pre-migration latest view is newest-any-status; after Story-prefer-ok, this
+      // only runs for Stories with no ok row. Each lookup is one post, limit 1.
+      const storyFallbackIds = storyIdsNeedingLatestOkFallback(postList, latestByPost)
+      if (storyFallbackIds.length) {
+        applyStoryLatestOkFallback(
+          latestByPost,
+          await loadStoryOkFallbacks(storyFallbackIds),
+          storyFallbackIds,
+        )
       }
     } catch (err) {
       console.error('[rendimiento] insights load failed:', err instanceof Error ? err.message : err)
@@ -282,6 +435,8 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       caption: p.caption ?? '',
       published_at: p.published_at,
       published_permalink: p.published_permalink,
+      published_media_id: p.published_media_id ?? null,
+      story_metrics_finalized_at: p.story_metrics_finalized_at ?? null,
       category: merged.category,
       topic: merged.topic,
       summary: merged.summary,

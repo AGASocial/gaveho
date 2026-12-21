@@ -46,12 +46,20 @@ export const STORY_INSIGHTS_METRICS = [
   'views',
   'reach',
   'replies',
-  'navigation',
   'shares',
   'total_interactions',
+  'navigation',
+  'follows',
+  'profile_visits',
 ] as const
 
-/** Story fallback when Meta rejects the full Story metric list. */
+/**
+ * Mid Story fallback when Meta rejects the full list (code 100 incompatible metric).
+ * Keeps navigation so a later breakdown call can still split tap/swipe actions.
+ */
+export const MID_STORY_INSIGHTS_METRICS = ['views', 'reach', 'replies', 'navigation'] as const
+
+/** Final Story fallback when Meta still rejects the mid list. */
 export const CORE_STORY_INSIGHTS_METRICS = ['views', 'reach', 'replies'] as const
 
 export function insightsMetricsForMediaType(mediaType: string): string[] {
@@ -80,13 +88,77 @@ export function isIncompatibleMetricError(error: unknown): boolean {
 /** Per-request ceiling so one hung Graph call cannot burn the sync time budget. */
 export const META_INSIGHTS_FETCH_TIMEOUT_MS = 15_000
 
-async function metaRequest<T>(api: Api, path: string): Promise<T> {
+export type InsightsFetchOptions = {
+  /** Per-call timeout ceiling; Graph uses min(default, this, remaining deadline). */
+  requestTimeoutMs?: number
+  /** Absolute epoch ms; remaining time is checked before each Graph call. */
+  deadlineMs?: number
+}
+
+/** Meta returned HTTP 200 for a Story with no parsed metric values. */
+export class EmptyStoryInsightsError extends Error {
+  constructor(message = 'Instagram returned an empty Story insights payload.') {
+    super(message)
+    this.name = 'EmptyStoryInsightsError'
+  }
+}
+
+export function storyInsightsHasParsedMetrics(
+  metrics: InstagramInsights['metrics'],
+): boolean {
+  return Object.values(metrics).some(
+    (value) => typeof value === 'number' && Number.isFinite(value),
+  )
+}
+
+export function remainingInsightsMs(
+  deadlineMs: number | undefined,
+  now = Date.now(),
+): number | null {
+  if (deadlineMs == null) return null
+  return deadlineMs - now
+}
+
+/**
+ * Graph timeout for the next insights call.
+ * Returns 0 when the deadline has already passed so callers can fail closed.
+ */
+export function computeInsightsFetchTimeoutMs(
+  opts?: InsightsFetchOptions,
+  now = Date.now(),
+  defaultTimeout = META_INSIGHTS_FETCH_TIMEOUT_MS,
+): number {
+  const remaining = remainingInsightsMs(opts?.deadlineMs, now)
+  if (remaining != null && remaining <= 0) return 0
+  let timeout = defaultTimeout
+  if (opts?.requestTimeoutMs != null && Number.isFinite(opts.requestTimeoutMs)) {
+    timeout = Math.min(timeout, opts.requestTimeoutMs)
+  }
+  if (remaining != null) timeout = Math.min(timeout, remaining)
+  return timeout
+}
+
+function throwInsightsTimeout(): never {
+  throw Object.assign(new Error('The operation was aborted due to timeout'), {
+    name: 'TimeoutError',
+  })
+}
+
+function assertInsightsDeadline(opts?: InsightsFetchOptions): void {
+  const remaining = remainingInsightsMs(opts?.deadlineMs)
+  if (remaining != null && remaining <= 0) throwInsightsTimeout()
+}
+
+async function metaRequest<T>(api: Api, path: string, opts?: InsightsFetchOptions): Promise<T> {
   // AbortSignal.timeout: hung Graph calls must not burn the sync soft budget.
   // Timeouts propagate as TimeoutError/AbortError → classifyInsightsError (non-fatal).
+  assertInsightsDeadline(opts)
+  const timeoutMs = computeInsightsFetchTimeoutMs(opts)
+  if (timeoutMs <= 0) throwInsightsTimeout()
   const response = await fetch(`${graphBase(api.host)}/${path}`, {
     headers: { Authorization: `Bearer ${api.token}` },
     cache: 'no-store',
-    signal: AbortSignal.timeout(META_INSIGHTS_FETCH_TIMEOUT_MS),
+    signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
   })
   const data = (await response.json().catch(() => ({}))) as T & MetaErrorResponse
   if (!response.ok) {
@@ -144,6 +216,12 @@ export type InstagramInsights = {
     total_interactions?: number
     replies?: number
     navigation?: number
+    taps_forward?: number
+    taps_back?: number
+    exits?: number
+    swipe_forward?: number
+    follows?: number
+    profile_visits?: number
     ig_reels_avg_watch_time?: number
     ig_reels_video_view_total_time?: number
   }
@@ -179,6 +257,55 @@ export function isMetaMediaNotFoundMessage(message: string): boolean {
 }
 
 /**
+ * Story insights with fewer than 5 viewers: Meta returns code 10 and
+ * "Not enough viewers for the media to show insights". Distinct from permission loss.
+ */
+export function isInsufficientStoryViewersError(error: unknown): boolean {
+  if (!(error instanceof MetaApiError)) return false
+  if (error.code !== 10) return false
+  return /not enough viewers/i.test(error.message)
+}
+
+type StoryNavigationBreakdown = {
+  taps_forward?: number
+  taps_back?: number
+  exits?: number
+  swipe_forward?: number
+}
+
+type InsightsMetricRow = {
+  name: string
+  values?: Array<{ value: number }>
+  total_value?: {
+    value?: number
+    breakdowns?: Array<{
+      results?: Array<{ dimension_values?: string[]; value?: number }>
+    }>
+  }
+}
+
+/**
+ * Parse Story navigation breakdown results case-insensitively.
+ * Expects data[0].total_value.breakdowns[0].results from a navigation-only request.
+ */
+export function parseStoryNavigationBreakdown(response: {
+  data?: InsightsMetricRow[]
+}): StoryNavigationBreakdown {
+  const results = response.data?.[0]?.total_value?.breakdowns?.[0]?.results ?? []
+  const out: StoryNavigationBreakdown = {}
+  for (const row of results) {
+    const key = (row.dimension_values?.[0] ?? '').trim().toLowerCase()
+    const value = row.value
+    if (typeof value !== 'number' || !Number.isFinite(value)) continue
+    if (key === 'tap_forward') out.taps_forward = value
+    else if (key === 'tap_back') out.taps_back = value
+    else if (key === 'tap_exit') out.exits = value
+    else if (key === 'swipe_forward') out.swipe_forward = value
+  }
+  return out
+}
+
+/**
  * Map Meta / load errors to an HTTP response. Never leak raw Meta messages to the client.
  * Detail stays in server logs.
  */
@@ -189,6 +316,9 @@ export function mapInsightsError(error: unknown): { status: number; error: strin
       return { status: 401, error: 'Instagram access token expired or invalid. Reconnect the account.' }
     }
     // Graph 10 / 200 first: clear permission loss → 403; never treat as media 404.
+    if (isInsufficientStoryViewersError(error)) {
+      return { status: 502, error: 'Instagram insights request failed.' }
+    }
     if (
       (error.code === 10 || error.code === 200) &&
       isClearInsightsPermissionLoss(error.message, error.subcode)
@@ -211,10 +341,18 @@ export function mapInsightsError(error: unknown): { status: number; error: strin
   return { status: 502, error: 'Could not fetch insights.' }
 }
 
+function metricNumericValue(metric: InsightsMetricRow): number | undefined {
+  const fromValues = metric.values?.[0]?.value
+  if (fromValues !== undefined && fromValues !== null) return fromValues
+  const fromTotal = metric.total_value?.value
+  if (fromTotal !== undefined && fromTotal !== null) return fromTotal
+  return undefined
+}
+
 function parseInsightsResponse(
   mediaId: string,
   mediaType: string,
-  response: { data?: Array<{ name: string; values: Array<{ value: number }> }> },
+  response: { data?: InsightsMetricRow[] },
   metricsFallback?: string[],
 ): InstagramInsights {
   const isReel = mediaType === 'reel'
@@ -227,7 +365,7 @@ function parseInsightsResponse(
 
   if (response.data) {
     for (const metric of response.data) {
-      const value = metric.values?.[0]?.value
+      const value = metricNumericValue(metric)
       if (value !== undefined && value !== null) {
         result.metrics[metric.name as keyof typeof result.metrics] = value
       }
@@ -241,39 +379,98 @@ async function requestMediaInsights(
   api: Api,
   mediaId: string,
   metrics: string[],
-): Promise<{ data?: Array<{ name: string; values: Array<{ value: number }> }> }> {
+  opts?: InsightsFetchOptions,
+): Promise<{ data?: InsightsMetricRow[] }> {
+  assertInsightsDeadline(opts)
   const path = `${encodeURIComponent(mediaId)}/insights?metric=${metrics.join(',')}`
-  return metaRequest(api, path)
+  return metaRequest(api, path, opts)
+}
+
+/**
+ * Best-effort Story navigation breakdown. Must be a separate request:
+ * Meta errors if breakdown=story_navigation_action_type is combined with other metrics.
+ */
+async function fetchStoryNavigationBreakdown(
+  api: Api,
+  mediaId: string,
+  opts?: InsightsFetchOptions,
+): Promise<StoryNavigationBreakdown> {
+  assertInsightsDeadline(opts)
+  const path =
+    `${encodeURIComponent(mediaId)}/insights?metric=navigation&breakdown=story_navigation_action_type`
+  const response = await metaRequest<{ data?: InsightsMetricRow[] }>(api, path, opts)
+  return parseStoryNavigationBreakdown(response)
+}
+
+function storyMetricAttempts(): string[][] {
+  return [
+    [...STORY_INSIGHTS_METRICS],
+    [...MID_STORY_INSIGHTS_METRICS],
+    [...CORE_STORY_INSIGHTS_METRICS],
+  ]
 }
 
 /**
  * Fetch Instagram insights for a published media item given an already-resolved API client.
  *
  * Required permission (Instagram Login): instagram_business_manage_insights
- * On code 100 incompatible-metric, retries with CORE_STORY_INSIGHTS_METRICS for stories
- * and CORE_MEDIA_INSIGHTS_METRICS otherwise.
+ * On code 100 incompatible-metric, stories retry MID then CORE Story metrics;
+ * other media retries CORE_MEDIA_INSIGHTS_METRICS.
+ * Stories then attempt a separate navigation breakdown (best-effort).
  */
 export async function fetchInstagramMediaInsights(
   api: Api,
   mediaId: string,
   mediaType: string,
+  opts?: InsightsFetchOptions,
 ): Promise<InstagramInsights> {
-  const metrics = insightsMetricsForMediaType(mediaType)
-  const core = insightsFallbackMetricsForMediaType(mediaType)
+  const attempts =
+    mediaType === 'story'
+      ? storyMetricAttempts()
+      : [insightsMetricsForMediaType(mediaType), insightsFallbackMetricsForMediaType(mediaType)]
 
-  try {
-    const response = await requestMediaInsights(api, mediaId, metrics)
-    return parseInsightsResponse(mediaId, mediaType, response)
-  } catch (err) {
-    if (!isIncompatibleMetricError(err)) throw err
-    // Avoid retrying the same set if the caller already asked for core-only.
-    const alreadyCore =
-      metrics.length === core.length && metrics.every((m, i) => m === core[i])
-    if (alreadyCore) throw err
-
-    const response = await requestMediaInsights(api, mediaId, core)
-    return parseInsightsResponse(mediaId, mediaType, response, core)
+  let lastError: unknown
+  let parsed: InstagramInsights | null = null
+  for (let i = 0; i < attempts.length; i++) {
+    const metrics = attempts[i]!
+    try {
+      assertInsightsDeadline(opts)
+      const response = await requestMediaInsights(api, mediaId, metrics, opts)
+      parsed = parseInsightsResponse(
+        mediaId,
+        mediaType,
+        response,
+        i === 0 ? undefined : metrics,
+      )
+      break
+    } catch (err) {
+      lastError = err
+      if (!isIncompatibleMetricError(err) || i === attempts.length - 1) throw err
+    }
   }
+  if (!parsed) throw lastError
+
+  if (mediaType === 'story') {
+    // HTTP 200 + data: [] (or rows with no numeric values) must not become an all-null ok snapshot.
+    if (!storyInsightsHasParsedMetrics(parsed.metrics)) {
+      throw new EmptyStoryInsightsError()
+    }
+    const remaining = remainingInsightsMs(opts?.deadlineMs)
+    if (remaining == null || remaining > 0) {
+      try {
+        const breakdown = await fetchStoryNavigationBreakdown(api, mediaId, opts)
+        parsed.metrics = { ...parsed.metrics, ...breakdown }
+      } catch (err) {
+        console.warn(
+          '[instagram-insights] story navigation breakdown failed:',
+          mediaId,
+          err instanceof Error ? err.message : err,
+        )
+      }
+    }
+  }
+
+  return parsed
 }
 
 /**
@@ -284,10 +481,12 @@ export async function fetchInstagramMediaInsights(
 export async function fetchInstagramMediaThumbnailUrl(
   api: Api,
   mediaId: string,
+  opts?: InsightsFetchOptions,
 ): Promise<string | null> {
   const data = await metaRequest<{ thumbnail_url?: string | null }>(
     api,
     `${encodeURIComponent(mediaId)}?fields=thumbnail_url,media_type`,
+    opts,
   )
   const url = data.thumbnail_url?.trim()
   return url || null
