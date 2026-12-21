@@ -111,9 +111,9 @@ curl -sS -X POST "$BASE/api/agent/social/posts" -H "Authorization: Bearer $KEY" 
 
 Publishing a reel: we create a `REELS` container, then poll Meta's `status_code` for up to ~60 s.
 
-- `201` + `permalink`: published.
+- `201` + `permalink`: published. Once Meta marks the container `PUBLISHED`, the post is saved as published even if the media id lookup is empty.
 - `202` + `status: "publishing"`: Meta is still processing the video. The post keeps its `container_id`; the publisher cron (every 15 min) resumes polling and publishes it. Check with `GET /api/agent/social/posts`.
-- `502` + `error`: Meta returned `ERROR`/`EXPIRED` (or another failure). The post is `failed`; containers older than ~23 h are treated as expired.
+- `502` + `error`: Meta returned `ERROR`/`EXPIRED` (or another failure). The post is `failed`. After ~23 h we re-check the container: `PUBLISHED` (or a stored media id) still finalizes the post, even if the media id lookup is empty. A definitive Meta client error such as “object does not exist”, a readable status that is not `PUBLISHED`, or an unreadable container older than 24 h marks the post `failed` and clears the container. Transient Graph/network errors keep `publishing` until that 24 h bound.
 
 ## Stories
 
@@ -148,9 +148,9 @@ curl -sS -X POST "$GAVEHO/api/agent/social/posts" \
 
 Publishing a story: we create a `STORIES` container (`image_url` or `video_url`), poll `status_code` until `FINISHED` (video processing can outlast the request, same resume-from-cron path as Reels), then `media_publish`.
 
-- `201` + `permalink` / `media_id` when Meta returns them (story permalinks are not always available).
+- `201` + `permalink` / `media_id` when Meta returns them (story permalinks are not always available). Once Meta marks the container `PUBLISHED`, the post is saved as published even if the media id cannot be resolved.
 - `202` + `status: "publishing"`: Meta is still processing. The post keeps `container_id`; the publisher cron resumes it.
-- `502` + `error`: Meta rejected the story or processing failed.
+- `502` + `error`: Meta rejected the story or processing failed. Container TTL matches Reels: ~23 h re-check, 24 h unreadable bound, transient errors stay `publishing`.
 
 `GET /api/agent/social/posts` returns `media_type: "story"`. `PATCH` on a draft/scheduled story may leave `caption` empty.
 
@@ -187,7 +187,8 @@ the token in the URL authorizes exactly this one path). The URL is valid for 2 h
 **3. Create the post** with `media_path`. The server checks that the path is under `agent/<account_id>/` of the
 post's account (another account's upload → `403`), that the object exists (`422` if you skipped step 2), and that
 its size is within the limits (videos ≤ 300 MB, images ≤ 25 MB; the declared `size_bytes` is not
-re-checked) and its content type matches the declared one; videos are then validated (MP4/MOV, 3 s–15 min, video track) as above.
+re-checked) and its content type matches the declared one; videos are then validated (MP4/MOV, video track).
+Reel videos: 3 s–15 min, ≤ 300 MB. Story videos: 3–60 s, ≤ 100 MB.
 A Story `media_path` is additionally capped at 100 MB and 3–60 s when the post is created.
 
 ```bash

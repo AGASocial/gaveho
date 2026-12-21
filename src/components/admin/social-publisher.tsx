@@ -125,9 +125,15 @@ export function SocialPublisher() {
     }
   }
 
+  const platformOf = (id: string) => accounts.find((a) => a.id === id)?.platform
+  const primaryTikTok = platformOf(accountId) === 'tiktok'
+  const primaryYouTube = platformOf(accountId) === 'youtube'
+  const isStory = postType === 'story' && !primaryTikTok && !primaryYouTube
+  const isReel = !isStory && (postType === 'reel' || primaryTikTok || primaryYouTube)
+
   const onFiles = (files: FileList | null) =>
     run('upload', async () => {
-      const room = postType === 'story' ? Math.max(0, 1 - media.length) : 10 - media.length
+      const room = isStory ? Math.max(0, 1 - media.length) : 10 - media.length
       for (const file of Array.from(files ?? []).slice(0, room)) {
         const body = new FormData()
         body.set('image', await prepareInstagramJpeg(file))
@@ -141,7 +147,7 @@ export function SocialPublisher() {
     run('video', async () => {
       if (!file) return
       if (!['video/mp4', 'video/quicktime'].includes(file.type)) throw new Error('Videos must be MP4 or MOV.')
-      const storyVideo = postType === 'story'
+      const storyVideo = isStory
       const maxBytes = storyVideo ? MAX_STORY_VIDEO_BYTES : MAX_VIDEO_BYTES
       if (file.size > maxBytes) throw new Error(storyVideo ? 'Story videos must be 100 MB or smaller.' : 'Video must be 300 MB or smaller.')
       const post = (body: object) =>
@@ -149,7 +155,7 @@ export function SocialPublisher() {
       const signed = await json<{ path: string; token: string }>(await post({ action: 'sign', contentType: file.type, size: file.size, kind: storyVideo ? 'story' : 'reel' }))
       const { error } = await supabase().storage.from('gaveho-social').uploadToSignedUrl(signed.path, signed.token, file, { contentType: file.type })
       if (error) throw new Error(`Upload failed: ${error.message}`)
-      setVideo(await json<VideoMedia>(await post({ action: 'verify', path: signed.path, kind: storyVideo ? 'story' : 'reel' })))
+      setVideo(await json<VideoMedia>(await post({ action: 'verify', path: signed.path, kind: isStory ? 'story' : 'reel' })))
     })
 
   const onCover = (file: File | undefined) =>
@@ -160,11 +166,6 @@ export function SocialPublisher() {
       setCover(await json<Media>(await fetch('/api/admin/social/upload', { method: 'POST', body })))
     })
 
-  const platformOf = (id: string) => accounts.find((a) => a.id === id)?.platform
-  const primaryTikTok = platformOf(accountId) === 'tiktok'
-  const primaryYouTube = platformOf(accountId) === 'youtube'
-  const isStory = postType === 'story' && !primaryTikTok && !primaryYouTube
-  const isReel = !isStory && (postType === 'reel' || primaryTikTok || primaryYouTube)
   const targets = [accountId, ...alsoIds.filter((id) => id !== accountId)]
   const hasTikTok = targets.some((id) => platformOf(id) === 'tiktok')
   const hasYouTube = targets.some((id) => platformOf(id) === 'youtube')

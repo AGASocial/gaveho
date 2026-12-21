@@ -283,13 +283,21 @@ export async function readContainerStatusCode(api: { token: string; host: ApiHos
 }
 
 type IgMediaRef = { id?: string; permalink?: string; timestamp?: string; media_product_type?: string }
+type IgMediaPage = { data?: IgMediaRef[]; paging?: { next?: string; cursors?: { after?: string } } }
 
 const PUBLISH_LOOKUP_SKEW_MS = 5 * 60_000
+const PUBLISH_LOOKUP_PAGE_SIZE = 25
+const PUBLISH_LOOKUP_MAX_PAGES = 8
+
+function mediaTimestampMs(item: IgMediaRef) {
+  return item.timestamp ? new Date(item.timestamp).getTime() : NaN
+}
 
 /**
  * Lookup of media already published from a container.
- * Attaches an id only when exactly one unambiguous candidate exists. Never falls back to the
- * unfiltered account list — a wrong id would point insights/permalinks at another post.
+ * Paginates until the publish window is exhausted (bounded). Attaches an id only when exactly
+ * one unambiguous candidate exists. Never falls back to the unfiltered account list — a wrong
+ * id would point insights/permalinks at another post.
  */
 export async function resolvePublishedMediaFromAccount(
   api: { token: string; host: ApiHost },
@@ -298,18 +306,44 @@ export async function resolvePublishedMediaFromAccount(
   containerCreatedAt?: string | null,
 ): Promise<{ mediaId: string; permalink: string | null } | null> {
   const fields = 'id,permalink,timestamp,media_product_type'
-  const path =
-    kind === 'story'
-      ? `${encodeURIComponent(igUserId)}/stories?fields=${fields}&limit=25`
-      : `${encodeURIComponent(igUserId)}/media?fields=${fields}&limit=25`
-  const data = await metaRequest<{ data?: IgMediaRef[] }>(api, path).catch(() => null)
-  const items = (data?.data ?? []).filter((m) => m.id)
-  if (!items.length) return null
+  const edge = kind === 'story' ? 'stories' : 'media'
   const createdMs = containerCreatedAt ? new Date(containerCreatedAt).getTime() : NaN
+  const windowStart = Number.isNaN(createdMs) ? NaN : createdMs - PUBLISH_LOOKUP_SKEW_MS
+  const items: IgMediaRef[] = []
+  let after: string | undefined
+  let exhaustedWindow = false
+  for (let page = 0; page < PUBLISH_LOOKUP_MAX_PAGES; page++) {
+    const params = new URLSearchParams({ fields, limit: String(PUBLISH_LOOKUP_PAGE_SIZE) })
+    if (after) params.set('after', after)
+    const data = await metaRequest<IgMediaPage>(
+      api,
+      `${encodeURIComponent(igUserId)}/${edge}?${params.toString()}`,
+    ).catch(() => null)
+    if (!data) return null
+    const batch = (data.data ?? []).filter((m) => m.id)
+    items.push(...batch)
+    const oldest = batch.length ? mediaTimestampMs(batch[batch.length - 1]) : NaN
+    if (!Number.isNaN(windowStart) && !Number.isNaN(oldest) && oldest < windowStart) {
+      exhaustedWindow = true
+      break
+    }
+    const nextAfter = data.paging?.cursors?.after
+    // Graph says the last page has no `next`. Instagram sometimes only returns `after`;
+    // a short page without `next` is treated as the end so a leftover cursor cannot hide later items
+    // and a leftover cursor on the last page cannot force an unbounded extra fetch.
+    const hasMore = Boolean(data.paging?.next) || (Boolean(nextAfter) && batch.length >= PUBLISH_LOOKUP_PAGE_SIZE)
+    if (!hasMore || !nextAfter || nextAfter === after) {
+      exhaustedWindow = true
+      break
+    }
+    after = nextAfter
+  }
+  if (!exhaustedWindow) return null
+  if (!items.length) return null
   const candidates = items.filter((m) => {
-    if (kind === 'reel' && m.media_product_type && m.media_product_type !== 'REELS') return false
+    if (kind === 'reel' && m.media_product_type !== 'REELS') return false
     if (Number.isNaN(createdMs)) return true
-    const t = m.timestamp ? new Date(m.timestamp).getTime() : NaN
+    const t = mediaTimestampMs(m)
     if (Number.isNaN(t)) return false
     return t + PUBLISH_LOOKUP_SKEW_MS >= createdMs
   })
