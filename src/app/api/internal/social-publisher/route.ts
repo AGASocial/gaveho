@@ -4,6 +4,8 @@ import { supabaseAdmin } from '@/lib/supabase'
 import { type ClaimedPost, publishClaimedPost } from '@/lib/social/store'
 import {
   deferredClaimResetPatch,
+  PUBLISHER_MAX_DURATION_MS,
+  PUBLISHER_STORY_RESPONSE_MARGIN_MS,
   RUN_BUDGET_MS,
   shouldDeferClaimedPost,
   storyCaptureDurationMs,
@@ -39,6 +41,7 @@ async function deferClaimedPosts(posts: ClaimedPost[]) {
 }
 
 export async function GET(request: Request) {
+  const invocationStart = Date.now()
   if (!isAuthorizedCron(request)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   // Recover interrupted publishes. They are marked failed (not re-queued) because the platform may already
   // have received the upload; an admin checks the account and retries from the publisher.
@@ -98,8 +101,10 @@ export async function GET(request: Request) {
   }
 
   let storyInsights: StoryInsightsSyncSummary | { skipped: true; reason: 'time_budget' } | { error: true } | undefined
-  const remainingAfterPublish = runDeadline - Date.now()
-  const storyBudgetMs = storyCaptureDurationMs(remainingAfterPublish)
+  const storyCaptureDeadline =
+    invocationStart + PUBLISHER_MAX_DURATION_MS - PUBLISHER_STORY_RESPONSE_MARGIN_MS
+  const remainingFromInvocationMs = storyCaptureDeadline - Date.now()
+  const storyBudgetMs = storyCaptureDurationMs(remainingFromInvocationMs)
   if (storyBudgetMs != null) {
     try {
       storyInsights = await syncActiveStoryInsights({

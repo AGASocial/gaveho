@@ -16,6 +16,8 @@ import {
   InsightsSyncLeaseLostError,
   interpretHasOkSnapshotQuery,
   isAbortOrTimeoutError,
+  isEmptyStoryInsightsError,
+  isEmptyStoryInsightsPayload,
   LEASE_RENEW_EVERY_BATCHES,
   mapMetricsToSnapshot,
   matchContentLog,
@@ -25,11 +27,16 @@ import {
   preservePriorStoryOkSnapshot,
   runInsightsSyncWithLock,
   selectPostsForSync,
+  shouldFinalizeStoryAfterFetchFailure,
   shouldInsertStoryFailureSnapshot,
   skippedStorySnapshot,
   skippedTikTokSnapshot,
+  STORY_FETCH_MIN_REMAINING_MS,
+  STORY_FINALIZE_AFTER_MS,
+  STORY_LIFETIME_MS,
   STORY_META_FETCH_LIMIT,
   STORY_SCAN_LIMIT,
+  STORY_STOP_REMAINING_MS,
   storyGraphRequestTimeoutMs,
   syncActiveStoryInsights,
   syncSocialPostInsights,
@@ -54,7 +61,7 @@ import {
   permalinkPathNeedle,
   permalinkUrlCandidates,
 } from './rendimiento-data'
-import type { InstagramInsights } from './instagram-insights'
+import { EmptyStoryInsightsError, type InstagramInsights } from './instagram-insights'
 
 const igAccount = (over: Partial<SyncAccount> = {}): SyncAccount => ({
   id: 'acc-ig-1',
@@ -1367,9 +1374,10 @@ test('syncActiveStoryInsights: insufficient viewers keeps finalized_at null and 
   assert.deepEqual(bagNo._finalized, [])
 })
 
-test('syncSocialPostInsights: expired Story with ok snapshot is finalized without a newer error row', async () => {
+test('syncSocialPostInsights: Story age >= 24h30m is finalized without a Meta fetch', async () => {
   const inserted: InsightsSnapshotInsert[] = []
   const finalized: string[] = []
+  let metaCalls = 0
   const deps: InsightsSyncDeps = {
     listActiveAccounts: async () => [igAccount()],
     listPublishedPosts: async () => [
@@ -1378,7 +1386,7 @@ test('syncSocialPostInsights: expired Story with ok snapshot is finalized withou
         account_id: 'acc-ig-1',
         media_type: 'story',
         published_media_id: 'ms',
-        published_at: '2026-12-18T00:00:00.000Z',
+        published_at: '2026-12-20T00:00:00.000Z',
       }),
     ],
     listPostIdsWithSnapshots: async () => capturedPresence('story-daily'),
@@ -1392,14 +1400,95 @@ test('syncSocialPostInsights: expired Story with ok snapshot is finalized withou
     },
     decrypt: () => 'plain-token',
     fetchInsights: async () => {
-      throw new Error('expired stories must not call Meta')
+      metaCalls++
+      throw new Error('stories past 24h30m must not call Meta')
     },
-    now: () => new Date('2026-12-20T12:00:00.000Z'),
+    now: () => new Date('2026-12-21T00:30:00.000Z'),
   }
   const summary = await syncSocialPostInsights(deps)
+  assert.equal(metaCalls, 0)
   assert.equal(inserted.length, 0)
   assert.deepEqual(finalized, ['story-daily'])
   assert.equal(summary.accounts[0]?.ok, 0)
+})
+
+test('syncSocialPostInsights: Story in 24h–24h30m grace window attempts one Meta fetch then finalizes', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const finalized: string[] = []
+  let metaCalls = 0
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-grace',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => capturedPresence('story-grace'),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => true,
+    finalizeStoryMetrics: async (id) => {
+      finalized.push(id)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      metaCalls++
+      return { media_id: 'ms', media_type: 'story', metrics: { views: 18, reach: 14 } }
+    },
+    now: () => new Date('2026-12-21T00:10:00.000Z'),
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.equal(metaCalls, 1)
+  assert.equal(inserted[0]?.status, 'ok')
+  assert.equal(inserted[0]?.views, 18)
+  assert.deepEqual(finalized, ['story-grace'])
+  assert.equal(summary.accounts[0]?.ok, 1)
+})
+
+test('syncSocialPostInsights: grace-window transient Meta errors do not finalize the Story', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const finalized: string[] = []
+  let metaCalls = 0
+  const timeout = Object.assign(new Error('The operation was aborted due to timeout'), {
+    name: 'TimeoutError',
+  })
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-grace-timeout',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => false,
+    finalizeStoryMetrics: async (id) => {
+      finalized.push(id)
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      metaCalls++
+      throw timeout
+    },
+    now: () => new Date('2026-12-21T00:12:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.equal(metaCalls, 1)
+  assert.equal(inserted[0]?.error_code, 'meta_error')
+  assert.deepEqual(finalized, [])
 })
 
 test('story insights migration is additive and recreates latest view + uncaptured RPC', () => {
@@ -1752,6 +1841,44 @@ test('preservePriorStoryOkSnapshot: keep prior breakdown and refuse all-null cor
   assert.equal(merged?.swipe_forward, 1)
 })
 
+test('preservePriorStoryOkSnapshot: per-field merge keeps every omitted Story metric', () => {
+  const prior: StoryOkSnapshotMetrics = {
+    views: 40,
+    reach: 30,
+    replies: 4,
+    shares: 2,
+    total_interactions: 11,
+    navigation: 9,
+    taps_forward: 6,
+    taps_back: 1,
+    exits: 2,
+    swipe_forward: 1,
+    follows: 3,
+    profile_visits: 5,
+  }
+  const partial = mapMetricsToSnapshot('s', 'a', {
+    media_id: 'm',
+    media_type: 'story',
+    metrics: { views: 41, taps_forward: 7 },
+  })
+  const merged = preservePriorStoryOkSnapshot(partial, prior)
+  assert.ok(merged)
+  assert.equal(merged?.views, 41)
+  assert.equal(merged?.reach, 30)
+  assert.equal(merged?.replies, 4)
+  assert.equal(merged?.shares, 2)
+  assert.equal(merged?.total_interactions, 11)
+  assert.equal(merged?.navigation, 9)
+  assert.equal(merged?.taps_forward, 7)
+  assert.equal(merged?.taps_back, 1)
+  assert.equal(merged?.exits, 2)
+  assert.equal(merged?.swipe_forward, 1)
+  assert.equal(merged?.follows, 3)
+  assert.equal(merged?.profile_visits, 5)
+  assert.equal(merged?.raw?.reach, 30)
+  assert.equal(merged?.raw?.follows, 3)
+})
+
 test('syncActiveStoryInsights: preserves prior ok breakdown when the new capture has none', async () => {
   const inserted: InsightsSnapshotInsert[] = []
   const story = post({
@@ -1844,7 +1971,7 @@ test('classifyStorySyncAction: missing or NaN published_at waits and never final
   assert.equal(classifyStorySyncAction({ ...base, publishedAt: 'not-a-date', force: true }), 'wait')
 })
 
-test('syncActiveStoryInsights: skips Story fetch when remaining budget is under 15s', async () => {
+test('syncActiveStoryInsights: skips Story fetch when remaining budget is under 8s', async () => {
   let fetches = 0
   const deps = storyCaptureDeps({
     stories: [
@@ -1862,20 +1989,48 @@ test('syncActiveStoryInsights: skips Story fetch when remaining budget is under 
     },
   })
   const summary = await syncActiveStoryInsights({
-    maxDurationMs: 12_000,
+    maxDurationMs: 7_000,
     now: new Date('2026-12-20T12:00:00.000Z'),
     deps,
   })
+  assert.equal(STORY_FETCH_MIN_REMAINING_MS, 8_000)
+  assert.equal(STORY_STOP_REMAINING_MS, 4_000)
   assert.equal(fetches, 0)
   assert.equal(summary.synced, 0)
   assert.equal(summary.partial, true)
 })
 
-test('storyGraphRequestTimeoutMs caps Graph calls between 1s and 8s', () => {
+test('syncActiveStoryInsights: 15s capture budget still fetches at least one Story', async () => {
+  let fetches = 0
+  const deps = storyCaptureDeps({
+    stories: [
+      post({
+        id: 'story-tight',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T08:00:00.000Z',
+      }),
+    ],
+    fetchInsights: async () => {
+      fetches++
+      return { media_id: 'ms', media_type: 'story', metrics: { views: 3, reach: 2 } }
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 15_000,
+    now: new Date('2026-12-20T12:00:00.000Z'),
+    deps,
+  })
+  assert.equal(fetches, 1)
+  assert.equal(summary.synced, 1)
+})
+
+test('storyGraphRequestTimeoutMs caps Graph calls at 7s with a 1.5s margin', () => {
   const deadline = 100_000
-  assert.equal(storyGraphRequestTimeoutMs(deadline, 80_000), 8_000)
-  assert.equal(storyGraphRequestTimeoutMs(deadline, 95_000), 3_000)
-  assert.equal(storyGraphRequestTimeoutMs(deadline, 99_500), 1_000)
+  assert.equal(storyGraphRequestTimeoutMs(deadline, 80_000), 7_000)
+  assert.equal(storyGraphRequestTimeoutMs(deadline, 95_000), 3_500)
+  assert.equal(storyGraphRequestTimeoutMs(deadline, 90_000), 7_000)
 })
 
 test('dashboard Story navigation cell uses navigation only; MetricCell rejects non-finite values', () => {
@@ -1886,4 +2041,207 @@ test('dashboard Story navigation cell uses navigation only; MetricCell rejects n
   assert.match(src, /if \(value == null \|\| !Number\.isFinite\(value\)\)/)
   assert.match(src, /<MetricCell value=\{p\.latest\?\.navigation\} \/>/)
   assert.doesNotMatch(src, /p\.latest\?\.navigation \?\? p\.latest\?\.exits/)
+})
+
+test('shouldFinalizeStoryAfterFetchFailure: grace window keeps transient errors retryable', () => {
+  const graceAge = STORY_LIFETIME_MS + 10 * 60 * 1000
+  const timeout = Object.assign(new Error('timeout'), { name: 'TimeoutError' })
+  assert.equal(
+    shouldFinalizeStoryAfterFetchFailure({
+      ageMs: graceAge,
+      error: timeout,
+      errorCode: 'meta_error',
+    }),
+    false,
+  )
+  assert.equal(
+    shouldFinalizeStoryAfterFetchFailure({
+      ageMs: graceAge,
+      error: new MetaApiError(4, 'limit'),
+      errorCode: 'rate_limited',
+    }),
+    false,
+  )
+  assert.equal(
+    shouldFinalizeStoryAfterFetchFailure({
+      ageMs: graceAge,
+      error: new MetaApiError(10, 'Not enough viewers for the media to show insights'),
+      errorCode: 'story_insufficient_viewers',
+    }),
+    false,
+  )
+  assert.equal(
+    shouldFinalizeStoryAfterFetchFailure({
+      ageMs: graceAge,
+      error: new MetaApiError(24, 'Media not found'),
+      errorCode: 'media_not_found',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldFinalizeStoryAfterFetchFailure({
+      ageMs: graceAge,
+      error: new EmptyStoryInsightsError(),
+      errorCode: 'meta_error',
+    }),
+    true,
+  )
+  assert.equal(isEmptyStoryInsightsError(new EmptyStoryInsightsError()), true)
+  assert.equal(isEmptyStoryInsightsPayload({ media_id: 'm', media_type: 'story', metrics: {} }), true)
+  assert.equal(
+    shouldFinalizeStoryAfterFetchFailure({
+      ageMs: STORY_FINALIZE_AFTER_MS,
+      error: timeout,
+      errorCode: 'meta_error',
+    }),
+    true,
+  )
+})
+
+test('syncActiveStoryInsights: grace-window timeout/rate_limit/meta_error leave the Story unfinalized', async () => {
+  const story = post({
+    id: 'story-grace-retry',
+    account_id: 'acc-ig-1',
+    media_type: 'story',
+    published_media_id: 'ms',
+    published_at: '2026-12-20T00:00:00.000Z',
+  })
+  const now = new Date('2026-12-21T00:10:00.000Z')
+  const timeout = Object.assign(new Error('The operation was aborted due to timeout'), {
+    name: 'TimeoutError',
+  })
+
+  for (const err of [
+    timeout,
+    new MetaApiError(4, 'Application request limit reached'),
+    new MetaApiError(1, 'temporary graph error'),
+    new MetaApiError(10, '(#10) Not enough viewers for the media to show insights'),
+  ]) {
+    const deps = storyCaptureDeps({
+      stories: [story],
+      fetchInsights: async () => {
+        throw err
+      },
+    })
+    const summary = await syncActiveStoryInsights({
+      maxDurationMs: 30_000,
+      now,
+      deps,
+    })
+    const bag = deps as StoryCaptureDeps & { _finalized: string[] }
+    assert.equal(summary.finalized, 0, String(err))
+    assert.deepEqual(bag._finalized, [])
+  }
+})
+
+test('syncActiveStoryInsights: grace-window media_not_found and empty payload finalize', async () => {
+  const story = post({
+    id: 'story-grace-gone',
+    account_id: 'acc-ig-1',
+    media_type: 'story',
+    published_media_id: 'ms',
+    published_at: '2026-12-20T00:00:00.000Z',
+  })
+  const now = new Date('2026-12-21T00:10:00.000Z')
+
+  const gone = storyCaptureDeps({
+    stories: [story],
+    fetchInsights: async () => {
+      throw new MetaApiError(24, '(#24) Media not found')
+    },
+  })
+  const goneSummary = await syncActiveStoryInsights({ maxDurationMs: 30_000, now, deps: gone })
+  const goneBag = gone as StoryCaptureDeps & { _finalized: string[] }
+  assert.equal(goneSummary.finalized, 1)
+  assert.deepEqual(goneBag._finalized, ['story-grace-gone'])
+
+  const empty = storyCaptureDeps({
+    stories: [{ ...story, id: 'story-grace-empty' }],
+    fetchInsights: async () => ({ media_id: 'ms', media_type: 'story', metrics: {} }),
+  })
+  const emptySummary = await syncActiveStoryInsights({ maxDurationMs: 30_000, now, deps: empty })
+  const emptyBag = empty as StoryCaptureDeps & { _finalized: string[] }
+  assert.equal(emptySummary.finalized, 1)
+  assert.deepEqual(emptyBag._finalized, ['story-grace-empty'])
+})
+
+test('syncActiveStoryInsights: grace-window successful capture finalizes after the Meta fetch', async () => {
+  let fetches = 0
+  const deps = storyCaptureDeps({
+    stories: [
+      post({
+        id: 'story-grace-ok',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    fetchInsights: async () => {
+      fetches++
+      return { media_id: 'ms', media_type: 'story', metrics: { views: 9, reach: 8 } }
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-21T00:10:00.000Z'),
+    deps,
+  })
+  const bag = deps as StoryCaptureDeps & { _finalized: string[] }
+  assert.equal(fetches, 1)
+  assert.equal(summary.synced, 1)
+  assert.equal(summary.finalized, 1)
+  assert.deepEqual(bag._finalized, ['story-grace-ok'])
+})
+
+test('syncActiveStoryInsights: loadLatestSnapshot error skips that Story instead of treating it as uncaptured', async () => {
+  let fetches = 0
+  const deps = storyCaptureDeps({
+    stories: [
+      post({
+        id: 'story-latest-fail',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T08:00:00.000Z',
+      }),
+    ],
+    loadLatestSnapshot: async () => {
+      throw new Error('Could not load latest story snapshot.')
+    },
+    fetchInsights: async () => {
+      fetches++
+      return { media_id: 'ms', media_type: 'story', metrics: { views: 3, reach: 2 } }
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T12:00:00.000Z'),
+    deps,
+  })
+  assert.equal(fetches, 0)
+  assert.equal(summary.synced, 0)
+  assert.equal(summary.errors, 1)
+})
+
+test('loadLatestSnapshot default implementation throws on DB error', () => {
+  const src = readFileSync(join(process.cwd(), 'src/lib/social/insights-sync.ts'), 'utf8')
+  assert.match(src, /Could not load latest story snapshot/)
+  assert.doesNotMatch(
+    src,
+    /latest story snapshot:', error\.message\)\n\s+return null/,
+  )
+})
+
+test('social-publisher route measures Story capture from invocation start', () => {
+  const src = readFileSync(
+    join(process.cwd(), 'src/app/api/internal/social-publisher/route.ts'),
+    'utf8',
+  )
+  assert.match(src, /const invocationStart = Date\.now\(\)/)
+  assert.match(
+    src,
+    /invocationStart \+ PUBLISHER_MAX_DURATION_MS - PUBLISHER_STORY_RESPONSE_MARGIN_MS/,
+  )
+  assert.match(src, /storyCaptureDurationMs\(remainingFromInvocationMs\)/)
 })

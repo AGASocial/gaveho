@@ -23,11 +23,13 @@
 import { MetaApiError, type ApiHost } from './instagram'
 import { decryptToken } from './crypto'
 import {
+  EmptyStoryInsightsError,
   fetchInstagramMediaInsights,
   fetchInstagramMediaThumbnailUrl,
   isClearInsightsPermissionLoss,
   isInsufficientStoryViewersError,
   isMetaMediaNotFoundMessage,
+  storyInsightsHasParsedMetrics,
   type InsightsFetchOptions,
   type InstagramInsights,
 } from './instagram-insights'
@@ -74,9 +76,9 @@ export const STORY_SYNC_LIMIT = STORY_SCAN_LIMIT
 /** Story capture shares the insights-sync lock with a short lease. */
 export const STORY_CAPTURE_LOCK_LEASE_SECONDS = 120
 /** Do not start a Story Graph fetch unless this much capture budget remains. */
-export const STORY_FETCH_MIN_REMAINING_MS = 15_000
+export const STORY_FETCH_MIN_REMAINING_MS = 8_000
 /** Stop the Story capture loop when remaining budget drops below this. */
-export const STORY_STOP_REMAINING_MS = 10_000
+export const STORY_STOP_REMAINING_MS = 4_000
 export const STORY_LIFETIME_MS = 24 * 60 * 60 * 1000
 export const STORY_FINALIZE_AFTER_MS = (24 * 60 + 30) * 60 * 1000
 const STORY_AGE_30M_MS = 30 * 60 * 1000
@@ -460,12 +462,33 @@ export function shouldInsertStoryFailureSnapshot(hasOkSnapshot: boolean): boolea
 export type StoryOkSnapshotMetrics = {
   views: number | null
   reach: number | null
+  replies?: number | null
+  shares?: number | null
+  total_interactions?: number | null
   navigation?: number | null
   taps_forward: number | null
   taps_back: number | null
   exits: number | null
   swipe_forward: number | null
+  follows?: number | null
+  profile_visits?: number | null
 }
+
+/** Story metric columns preserved per field when a later capture omits them. */
+export const STORY_OK_METRIC_COLUMNS = [
+  'views',
+  'reach',
+  'replies',
+  'shares',
+  'total_interactions',
+  'navigation',
+  'taps_forward',
+  'taps_back',
+  'exits',
+  'swipe_forward',
+  'follows',
+  'profile_visits',
+] as const
 
 const STORY_BREAKDOWN_KEYS = ['taps_forward', 'taps_back', 'exits', 'swipe_forward'] as const
 
@@ -487,6 +510,7 @@ export function storyBreakdownHasValues(row: StoryBreakdownFields): boolean {
 /**
  * Preserve prior ok Story metrics when a later capture is partial.
  * Returns null when the new row would replace non-null views/reach with nulls.
+ * Every Story metric column is merged independently: a null next value keeps the prior value.
  */
 export function preservePriorStoryOkSnapshot(
   next: InsightsSnapshotInsert,
@@ -496,26 +520,26 @@ export function preservePriorStoryOkSnapshot(
   if (next.views == null && next.reach == null && (prior.views != null || prior.reach != null)) {
     return null
   }
-  if (storyBreakdownAllMissing(next) && storyBreakdownHasValues(prior)) {
-    const merged: InsightsSnapshotInsert = {
-      ...next,
-      taps_forward: prior.taps_forward,
-      taps_back: prior.taps_back,
-      exits: prior.exits,
-      swipe_forward: prior.swipe_forward,
+  const merged: InsightsSnapshotInsert = { ...next }
+  let preserved = false
+  for (const col of STORY_OK_METRIC_COLUMNS) {
+    const nextVal = merged[col]
+    const priorVal = prior[col]
+    if (nextVal == null && priorVal != null) {
+      merged[col] = priorVal
+      preserved = true
     }
-    if (merged.raw) {
-      merged.raw = {
-        ...merged.raw,
-        taps_forward: prior.taps_forward ?? undefined,
-        taps_back: prior.taps_back ?? undefined,
-        exits: prior.exits ?? undefined,
-        swipe_forward: prior.swipe_forward ?? undefined,
+  }
+  if (preserved && merged.raw) {
+    const raw = { ...merged.raw }
+    for (const col of STORY_OK_METRIC_COLUMNS) {
+      if (raw[col] == null && prior[col] != null) {
+        raw[col] = prior[col] ?? undefined
       }
     }
-    return merged
+    merged.raw = raw
   }
-  return next
+  return merged
 }
 
 /** Fail closed: a lookup error must never be treated as "no ok snapshot". */
@@ -529,9 +553,37 @@ export function interpretHasOkSnapshotQuery(
   return (data?.length ?? 0) > 0
 }
 
-/** Per-Story Graph timeout: min 1s, max 8s, leaving 2s of deadline margin. */
+/** Per-Story Graph timeout: cap 7s, leaving 1.5s of deadline margin. */
 export function storyGraphRequestTimeoutMs(deadlineMs: number, now = Date.now()): number {
-  return Math.min(8_000, Math.max(1_000, deadlineMs - now - 2_000))
+  return Math.min(7_000, deadlineMs - now - 1_500)
+}
+
+/** True when a Story Graph payload has no parsed numeric metrics. */
+export function isEmptyStoryInsightsPayload(
+  insights: InstagramInsights | null | undefined,
+): boolean {
+  if (!insights) return true
+  return !storyInsightsHasParsedMetrics(insights.metrics)
+}
+
+export function isEmptyStoryInsightsError(error: unknown): boolean {
+  return error instanceof EmptyStoryInsightsError
+}
+
+/**
+ * After a Story Graph failure, freeze metrics only for gone/empty media or after 24 h 30 m.
+ * Transient errors stay unfinalized during the 24 h–24 h 30 m grace window so the next tick can retry.
+ */
+export function shouldFinalizeStoryAfterFetchFailure(input: {
+  ageMs: number
+  error: unknown
+  errorCode: InsightsErrorCode
+}): boolean {
+  if (input.errorCode === 'media_not_found') return true
+  if (isEmptyStoryInsightsError(input.error)) {
+    return Number.isFinite(input.ageMs) && input.ageMs >= STORY_LIFETIME_MS
+  }
+  return Number.isFinite(input.ageMs) && input.ageMs >= STORY_FINALIZE_AFTER_MS
 }
 
 export type StoryLatestSnapshot = {
@@ -1001,7 +1053,9 @@ type StoryProcessResult = {
 
 /**
  * Daily / "Actualizar ahora" Story pass:
- * finalized → skip; >=24h → preserve ok snapshot and stamp; <24h → fetch Story metrics.
+ * finalized → skip; >=24 h 30 m → preserve ok snapshot and stamp without Meta;
+ * 24 h–24 h 30 m → one Meta fetch, then finalize on success / gone / empty payload;
+ * <24 h → fetch Story metrics.
  */
 async function syncAccountStories(
   account: SyncAccount,
@@ -1079,7 +1133,9 @@ async function processDailyStoryPost(
 
   const publishedMs = post.published_at ? Date.parse(post.published_at) : NaN
   const age = Number.isFinite(publishedMs) ? opts.now.getTime() - publishedMs : 0
-  const expired = Number.isFinite(publishedMs) && age >= STORY_LIFETIME_MS
+  const pastFinalize = Number.isFinite(publishedMs) && age >= STORY_FINALIZE_AFTER_MS
+  const inGraceWindow =
+    Number.isFinite(publishedMs) && age >= STORY_LIFETIME_MS && age < STORY_FINALIZE_AFTER_MS
 
   const lookupHasOk = async (): Promise<boolean | null> => {
     try {
@@ -1094,8 +1150,19 @@ async function processDailyStoryPost(
     }
   }
 
+  const finalizeWithoutNewMetrics = async (): Promise<{
+    row?: InsightsSnapshotInsert
+    kind: 'ok' | 'error' | 'skipped' | 'none'
+  } | null> => {
+    const hasOk = await lookupHasOk()
+    if (hasOk == null) return { kind: 'none' }
+    await stampStoryFinalized(post.id, deps)
+    if (hasOk) return { kind: 'none' }
+    return { row: skippedStorySnapshot(post.id, account.id, 'story_expired'), kind: 'skipped' }
+  }
+
   if (!post.published_media_id) {
-    if (expired) {
+    if (pastFinalize) {
       const hasOk = await lookupHasOk()
       if (hasOk == null) return { kind: 'none' }
       if (!hasOk) {
@@ -1107,19 +1174,21 @@ async function processDailyStoryPost(
     return { kind: 'none' }
   }
 
-  if (expired || opts.skipMeta) {
-    if (!expired) return { kind: 'none' }
-    const hasOk = await lookupHasOk()
-    if (hasOk == null) return { kind: 'none' }
-    await stampStoryFinalized(post.id, deps)
-    if (hasOk) return { kind: 'none' }
-    return { row: skippedStorySnapshot(post.id, account.id, 'story_expired'), kind: 'skipped' }
+  // Unconditional expiry without Meta only after the 24 h 30 m grace window.
+  if (pastFinalize) {
+    return finalizeWithoutNewMetrics()
   }
+
+  if (opts.skipMeta) return { kind: 'none' }
 
   try {
     const insights = await deps.fetchInsights(account, token, post, {
       deadlineMs: opts.deadlineAt.getTime(),
     })
+    if (isEmptyStoryInsightsPayload(insights)) {
+      if (inGraceWindow) return finalizeWithoutNewMetrics()
+      throw new EmptyStoryInsightsError()
+    }
     const row = mapMetricsToSnapshot(post.id, account.id, insights)
     let prior: StoryOkSnapshotMetrics | null = null
     if (deps.loadLatestOkSnapshot) {
@@ -1135,6 +1204,7 @@ async function processDailyStoryPost(
       }
     }
     const merged = preservePriorStoryOkSnapshot(row, prior)
+    if (inGraceWindow) await stampStoryFinalized(post.id, deps)
     if (!merged) return { kind: 'none' }
     return { row: merged, kind: 'ok' }
   } catch (err) {
@@ -1155,7 +1225,13 @@ async function processDailyStoryPost(
       }
     }
 
-    if (classified.error_code === 'media_not_found') {
+    if (
+      shouldFinalizeStoryAfterFetchFailure({
+        ageMs: age,
+        error: err,
+        errorCode: classified.error_code,
+      })
+    ) {
       await stampStoryFinalized(post.id, deps)
       if (hasOk) return { kind: 'none' }
       return { row: skippedStorySnapshot(post.id, account.id, 'story_expired'), kind: 'skipped' }
@@ -1856,7 +1932,9 @@ export function createDefaultInsightsSyncDeps(): InsightsSyncDeps {
     async loadLatestOkSnapshot(postId) {
       const { data, error } = await supabaseAdmin()
         .from('gaveho_social_post_insights')
-        .select('views,reach,navigation,taps_forward,taps_back,exits,swipe_forward')
+        .select(
+          'views,reach,replies,shares,total_interactions,navigation,taps_forward,taps_back,exits,swipe_forward,follows,profile_visits',
+        )
         .eq('post_id', postId)
         .eq('status', 'ok')
         .order('captured_at', { ascending: false })
@@ -2053,7 +2131,7 @@ async function createDefaultStoryCaptureDeps(): Promise<StoryCaptureDeps> {
         .maybeSingle<{ captured_at: string; status: string }>()
       if (error) {
         console.error('[insights-sync] latest story snapshot:', error.message)
-        return null
+        throw new Error('Could not load latest story snapshot.')
       }
       return data ? { captured_at: data.captured_at, status: data.status } : null
     },
@@ -2162,8 +2240,12 @@ export async function syncActiveStoryInsights(opts: {
         if (action === 'finalize') {
           // Keep polling until the Story is actually 24 h old so a recent capture is not frozen early.
           if (!Number.isFinite(age) || age < STORY_LIFETIME_MS) continue
-          await finalizeStoryWithPreservation(post, deps, summary)
-          continue
+          // After 24 h 30 m the grace window is closed; freeze without another Meta call.
+          if (age >= STORY_FINALIZE_AFTER_MS) {
+            await finalizeStoryWithPreservation(post, deps, summary)
+            continue
+          }
+          // 24 h–24 h 30 m: fall through and attempt one Meta fetch so transient failures can retry.
         }
 
         if (failedAccountIds.has(post.account_id)) continue
@@ -2213,13 +2295,22 @@ export async function syncActiveStoryInsights(opts: {
             deadlineMs: deadline,
             requestTimeoutMs: storyGraphRequestTimeoutMs(deadline),
           })
+          if (isEmptyStoryInsightsPayload(insights)) {
+            throw new EmptyStoryInsightsError()
+          }
           const row = mapMetricsToSnapshot(post.id, post.account_id, insights)
           let prior: StoryOkSnapshotMetrics | null = null
           if (deps.loadLatestOkSnapshot) {
             prior = await deps.loadLatestOkSnapshot(post.id)
           }
           const merged = preservePriorStoryOkSnapshot(row, prior)
-          if (!merged) continue
+          if (!merged) {
+            if (Number.isFinite(age) && age >= STORY_LIFETIME_MS) {
+              await deps.finalizeStoryMetrics(post.id)
+              summary.finalized++
+            }
+            continue
+          }
           await deps.insertSnapshots([merged])
           summary.synced++
         } catch (err) {
@@ -2237,7 +2328,13 @@ export async function syncActiveStoryInsights(opts: {
             continue
           }
 
-          if (classified.error_code === 'media_not_found' || (Number.isFinite(age) && age >= STORY_LIFETIME_MS)) {
+          if (
+            shouldFinalizeStoryAfterFetchFailure({
+              ageMs: age,
+              error: err,
+              errorCode: classified.error_code,
+            })
+          ) {
             await finalizeStoryWithPreservation(post, deps, summary)
             continue
           }
@@ -2252,7 +2349,7 @@ export async function syncActiveStoryInsights(opts: {
           continue
         }
 
-        if (action === 'final_sync' && Number.isFinite(age) && age >= STORY_LIFETIME_MS) {
+        if (Number.isFinite(age) && age >= STORY_LIFETIME_MS) {
           await deps.finalizeStoryMetrics(post.id)
           summary.finalized++
         }

@@ -37,10 +37,13 @@ test('youtubeBudgetForRemaining never below min start and caps at upload budget'
   assert.equal(youtubeBudgetForRemaining(500_000), YOUTUBE_UPLOAD_BUDGET_MS)
 })
 
-test('storyCaptureDurationMs requires 20s remaining and caps at 25s with a 5s margin', () => {
+test('storyCaptureDurationMs requires 20s remaining and caps at 45s with a 5s margin', () => {
   assert.equal(STORY_CAPTURE_MIN_REMAINING_MS, 20_000)
+  assert.equal(STORY_CAPTURE_MAX_DURATION_MS, 45_000)
   assert.equal(storyCaptureDurationMs(19_999), null)
   assert.equal(storyCaptureDurationMs(20_000), 15_000)
   assert.equal(storyCaptureDurationMs(28_000), 23_000)
-  assert.equal(storyCaptureDurationMs(40_000), STORY_CAPTURE_MAX_DURATION_MS)
+  assert.equal(storyCaptureDurationMs(40_000), 35_000)
+  assert.equal(storyCaptureDurationMs(50_000), STORY_CAPTURE_MAX_DURATION_MS)
+  assert.equal(storyCaptureDurationMs(280_000), STORY_CAPTURE_MAX_DURATION_MS)
 })
