@@ -6,6 +6,22 @@ import {
 /** Leave margin under maxDuration=300 for claim/recovery/response. */
 export const RUN_BUDGET_MS = 280_000
 
+/** Story capture after publish needs this much remaining run budget. */
+export const STORY_CAPTURE_MIN_REMAINING_MS = 20_000
+/** Cap Story capture so publishing + capture stay inside RUN_BUDGET_MS. */
+export const STORY_CAPTURE_MAX_DURATION_MS = 25_000
+/** Leave this much of remaining time unused when starting Story capture. */
+export const STORY_CAPTURE_MARGIN_MS = 5_000
+
+/**
+ * Duration passed to Story capture, or null when remaining time is too short.
+ * Caller must skip capture when this returns null.
+ */
+export function storyCaptureDurationMs(remainingMs: number): number | null {
+  if (remainingMs < STORY_CAPTURE_MIN_REMAINING_MS) return null
+  return Math.min(STORY_CAPTURE_MAX_DURATION_MS, remainingMs - STORY_CAPTURE_MARGIN_MS)
+}
+
 /** Non-YouTube posts: defer when less than this remains in the shared run budget. */
 export const NON_YOUTUBE_DEFER_FLOOR_MS = 10_000
 

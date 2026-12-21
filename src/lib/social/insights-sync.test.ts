@@ -4,14 +4,17 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { MetaApiError } from './instagram'
 import {
+  ACTIVE_STORY_SELECT,
   averageMetricsByKey,
   bannerMessageForAccountError,
   chunkIds,
   classifyInsightsError,
   classifyStorySyncAction,
+  dropShadowingStoryFailures,
   errorSnapshot,
   InsightsSyncInProgressError,
   InsightsSyncLeaseLostError,
+  interpretHasOkSnapshotQuery,
   isAbortOrTimeoutError,
   LEASE_RENEW_EVERY_BATCHES,
   mapMetricsToSnapshot,
@@ -19,14 +22,19 @@ import {
   mergePublishedPostRows,
   normalizePermalink,
   pickActionableAccountError,
+  preservePriorStoryOkSnapshot,
   runInsightsSyncWithLock,
   selectPostsForSync,
   shouldInsertStoryFailureSnapshot,
   skippedStorySnapshot,
   skippedTikTokSnapshot,
+  STORY_META_FETCH_LIMIT,
+  STORY_SCAN_LIMIT,
+  storyGraphRequestTimeoutMs,
   syncActiveStoryInsights,
   syncSocialPostInsights,
   type StoryCaptureDeps,
+  type StoryOkSnapshotMetrics,
   topByViews,
   type InsightsSnapshotInsert,
   type InsightsSyncDeps,
@@ -1252,7 +1260,7 @@ function storyCaptureDeps(over: Partial<StoryCaptureDeps> & { stories: SyncPost[
 test('syncActiveStoryInsights: empty list returns immediately', async () => {
   const deps = storyCaptureDeps({ stories: [] })
   const summary = await syncActiveStoryInsights({
-    maxDurationMs: 15_000,
+    maxDurationMs: 30_000,
     now: new Date('2026-12-20T02:00:00.000Z'),
     deps,
   })
@@ -1274,7 +1282,7 @@ test('syncActiveStoryInsights: expire with prior ok does not insert error/skippe
     loadLatestSnapshot: async () => ({ captured_at: '2026-12-19T20:00:00.000Z', status: 'ok' }),
   })
   const summary = await syncActiveStoryInsights({
-    maxDurationMs: 15_000,
+    maxDurationMs: 30_000,
     now: new Date('2026-12-20T01:00:00.000Z'),
     deps,
   })
@@ -1301,7 +1309,7 @@ test('syncActiveStoryInsights: expire without ok inserts story_expired skipped r
     loadLatestSnapshot: async () => null,
   })
   const summary = await syncActiveStoryInsights({
-    maxDurationMs: 15_000,
+    maxDurationMs: 30_000,
     now: new Date('2026-12-20T01:00:00.000Z'),
     deps,
   })
@@ -1330,7 +1338,7 @@ test('syncActiveStoryInsights: insufficient viewers keeps finalized_at null and 
     },
   })
   const summaryOk = await syncActiveStoryInsights({
-    maxDurationMs: 15_000,
+    maxDurationMs: 30_000,
     now: new Date('2026-12-20T02:00:00.000Z'),
     deps: withOk,
   })
@@ -1347,7 +1355,7 @@ test('syncActiveStoryInsights: insufficient viewers keeps finalized_at null and 
     },
   })
   await syncActiveStoryInsights({
-    maxDurationMs: 15_000,
+    maxDurationMs: 30_000,
     now: new Date('2026-12-20T02:00:00.000Z'),
     deps: noOk,
   })
@@ -1403,7 +1411,479 @@ test('story insights migration is additive and recreates latest view + uncapture
   assert.match(sql, /story_metrics_finalized_at timestamptz null/)
   assert.match(sql, /gaveho_social_posts_active_stories_idx/)
   assert.match(sql, /security_invoker = true/)
-  assert.match(sql, /revoke all on public.gaveho_social_post_insights_latest from anon, authenticated/)
+  assert.match(sql, /revoke all on public.gaveho_social_post_insights_latest from public, anon, authenticated/)
   assert.match(sql, /story_metrics_finalized_at is not null/)
   assert.match(sql, /grant execute on function public.gaveho_list_uncaptured_published_posts/)
+})
+
+test('interpretHasOkSnapshotQuery: DB error throws instead of returning false', () => {
+  assert.equal(interpretHasOkSnapshotQuery(null, [{ id: 'ok-1' }]), true)
+  assert.equal(interpretHasOkSnapshotQuery(null, []), false)
+  assert.throws(
+    () => interpretHasOkSnapshotQuery({ message: 'connection reset' }, null),
+    /Could not check existing ok insights snapshot/,
+  )
+})
+
+test('syncActiveStoryInsights: hasOkSnapshot error does not insert a failure snapshot', async () => {
+  const story = post({
+    id: 'story-lookup-fail',
+    account_id: 'acc-ig-1',
+    media_type: 'story',
+    published_media_id: 'ms',
+    published_at: '2026-12-20T00:00:00.000Z',
+  })
+  const inserted: InsightsSnapshotInsert[] = []
+  const deps = storyCaptureDeps({
+    stories: [story],
+    hasOkSnapshot: async () => {
+      throw new Error('ok lookup failed')
+    },
+    fetchInsights: async () => {
+      throw new MetaApiError(1, 'temporary graph error')
+    },
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T02:00:00.000Z'),
+    deps,
+  })
+  assert.equal(inserted.length, 0)
+  assert.equal(summary.errors, 1)
+})
+
+test('syncSocialPostInsights: hasOkSnapshot error skips Story failure insert', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-daily-lookup',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => {
+      throw new Error('ok lookup failed')
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      throw new MetaApiError(1, 'temporary graph error')
+    },
+    now: () => new Date('2026-12-20T02:00:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.equal(inserted.length, 0)
+})
+
+test('dropShadowingStoryFailures: recheck drops Story failure rows when an ok snapshot appeared', async () => {
+  const rows: InsightsSnapshotInsert[] = [
+    errorSnapshot('story-1', 'acc-ig-1', classifyInsightsError(new MetaApiError(1, 'boom'))),
+    errorSnapshot('reel-1', 'acc-ig-1', classifyInsightsError(new MetaApiError(1, 'boom'))),
+  ]
+  const kept = await dropShadowingStoryFailures(rows, new Set(['story-1']), async (id) => id === 'story-1')
+  assert.deepEqual(
+    kept.map((r) => r.post_id),
+    ['reel-1'],
+  )
+
+  const dropped = await dropShadowingStoryFailures(rows, new Set(['story-1']), async () => {
+    throw new Error('recheck failed')
+  })
+  assert.deepEqual(
+    dropped.map((r) => r.post_id),
+    ['reel-1'],
+  )
+})
+
+test('syncSocialPostInsights: Story failure buffered then dropped if ok snapshot appears before insert', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  let lookups = 0
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'story-race',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+    hasOkSnapshot: async () => {
+      lookups++
+      // First lookup (during process) sees no ok; pre-insert recheck sees the concurrent ok row.
+      return lookups > 1
+    },
+    decrypt: () => 'plain-token',
+    fetchInsights: async () => {
+      throw new MetaApiError(1, 'temporary graph error')
+    },
+    now: () => new Date('2026-12-20T02:00:00.000Z'),
+  }
+  await syncSocialPostInsights(deps)
+  assert.ok(lookups >= 2)
+  assert.equal(inserted.length, 0)
+})
+
+test('syncActiveStoryInsights: busy insights lock skips capture cleanly', async () => {
+  let listed = 0
+  let released = 0
+  const deps = storyCaptureDeps({
+    stories: [
+      post({
+        id: 'story-busy',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T00:00:00.000Z',
+      }),
+    ],
+    listActiveStories: async () => {
+      listed++
+      return []
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T02:00:00.000Z'),
+    deps,
+    lock: {
+      acquire: async () => null,
+      renew: async () => true,
+      release: async () => {
+        released++
+      },
+    },
+  })
+  assert.equal(summary.skippedBusy, true)
+  assert.equal(summary.scanned, 0)
+  assert.equal(listed, 0)
+  assert.equal(released, 0)
+})
+
+test('syncActiveStoryInsights: acquires and releases the insights lock around capture', async () => {
+  const events: string[] = []
+  const deps = storyCaptureDeps({ stories: [] })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T02:00:00.000Z'),
+    deps,
+    lock: {
+      acquire: async (lease) => {
+        events.push(`acquire:${lease}`)
+        return 'story-run'
+      },
+      renew: async () => true,
+      release: async (runId) => {
+        events.push(`release:${runId}`)
+      },
+    },
+  })
+  assert.equal(summary.skippedBusy, undefined)
+  assert.deepEqual(events, ['acquire:120', 'release:story-run'])
+})
+
+test('listActiveStories query scans soonest-expiry Stories and skips no-media / thumbnail columns', () => {
+  const src = readFileSync(join(process.cwd(), 'src/lib/social/insights-sync.ts'), 'utf8')
+  assert.equal(STORY_SCAN_LIMIT, 100)
+  assert.equal(STORY_META_FETCH_LIMIT, 15)
+  assert.doesNotMatch(ACTIVE_STORY_SELECT, /thumbnail_url/)
+  assert.match(src, /\.not\('published_media_id', 'is', null\)/)
+  assert.match(src, /\.order\('published_at', \{ ascending: true, nullsFirst: false \}\)/)
+  assert.match(src, /\.limit\(STORY_SCAN_LIMIT\)/)
+})
+
+test('syncActiveStoryInsights: wait rows do not consume the Meta fetch cap', async () => {
+  const now = new Date('2026-12-20T12:00:00.000Z')
+  const waiters = Array.from({ length: 20 }, (_, i) =>
+    post({
+      id: `wait-${i}`,
+      account_id: 'acc-ig-1',
+      media_type: 'story',
+      published_media_id: `mw-${i}`,
+      published_at: '2026-12-20T11:50:00.000Z',
+    }),
+  )
+  const due = Array.from({ length: 3 }, (_, i) =>
+    post({
+      id: `due-${i}`,
+      account_id: 'acc-ig-1',
+      media_type: 'story',
+      published_media_id: `md-${i}`,
+      published_at: '2026-12-20T08:00:00.000Z',
+    }),
+  )
+  const fetched: string[] = []
+  const deps = storyCaptureDeps({
+    stories: [...due, ...waiters],
+    fetchInsights: async (_account, _token, p) => {
+      fetched.push(p.id)
+      return { media_id: p.published_media_id ?? 'm', media_type: 'story', metrics: { views: 9, reach: 8 } }
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now,
+    deps,
+  })
+  assert.deepEqual(fetched, ['due-0', 'due-1', 'due-2'])
+  assert.equal(summary.synced, 3)
+})
+
+test('syncActiveStoryInsights: Meta fetch cap stops after STORY_META_FETCH_LIMIT Stories', async () => {
+  const now = new Date('2026-12-20T12:00:00.000Z')
+  const stories = Array.from({ length: STORY_META_FETCH_LIMIT + 3 }, (_, i) =>
+    post({
+      id: `due-${i}`,
+      account_id: 'acc-ig-1',
+      media_type: 'story',
+      published_media_id: `md-${i}`,
+      published_at: new Date(now.getTime() - (4 + i) * 60 * 60 * 1000).toISOString(),
+    }),
+  )
+  let fetches = 0
+  const deps = storyCaptureDeps({
+    stories,
+    fetchInsights: async () => {
+      fetches++
+      return { media_id: 'm', media_type: 'story', metrics: { views: 4, reach: 3 } }
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now,
+    deps,
+  })
+  assert.equal(fetches, STORY_META_FETCH_LIMIT)
+  assert.equal(summary.synced, STORY_META_FETCH_LIMIT)
+  assert.equal(summary.partial, true)
+})
+
+test('syncActiveStoryInsights: fatal account error isolates that account only', async () => {
+  const fetched: string[] = []
+  const stories = [
+    post({
+      id: 'a1-first',
+      account_id: 'acc-ig-1',
+      media_type: 'story',
+      published_media_id: 'm1',
+      published_at: '2026-12-20T08:00:00.000Z',
+    }),
+    post({
+      id: 'a1-second',
+      account_id: 'acc-ig-1',
+      media_type: 'story',
+      published_media_id: 'm2',
+      published_at: '2026-12-20T08:10:00.000Z',
+    }),
+    post({
+      id: 'a2-first',
+      account_id: 'acc-ig-2',
+      media_type: 'story',
+      published_media_id: 'm3',
+      published_at: '2026-12-20T08:20:00.000Z',
+    }),
+  ]
+  const deps = storyCaptureDeps({
+    stories,
+    loadAccount: async (id) => (id === 'acc-ig-2' ? cadenza() : igAccount()),
+    fetchInsights: async (account, _token, p) => {
+      fetched.push(p.id)
+      if (account.id === 'acc-ig-1') {
+        throw new MetaApiError(190, 'Error validating access token: Session has expired')
+      }
+      return { media_id: p.published_media_id ?? 'm', media_type: 'story', metrics: { views: 6, reach: 5 } }
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T12:00:00.000Z'),
+    deps,
+  })
+  assert.deepEqual(fetched, ['a1-first', 'a2-first'])
+  assert.equal(summary.synced, 1)
+  assert.equal(summary.errors, 1)
+})
+
+test('preservePriorStoryOkSnapshot: keep prior breakdown and refuse all-null core metrics', () => {
+  const prior: StoryOkSnapshotMetrics = {
+    views: 40,
+    reach: 30,
+    taps_forward: 6,
+    taps_back: 1,
+    exits: 2,
+    swipe_forward: 1,
+  }
+  const emptyCore = mapMetricsToSnapshot('s', 'a', {
+    media_id: 'm',
+    media_type: 'story',
+    metrics: { replies: 1 },
+  })
+  assert.equal(preservePriorStoryOkSnapshot(emptyCore, prior), null)
+
+  const missingBreakdown = mapMetricsToSnapshot('s', 'a', {
+    media_id: 'm',
+    media_type: 'story',
+    metrics: { views: 41, reach: 31, navigation: 9 },
+  })
+  const merged = preservePriorStoryOkSnapshot(missingBreakdown, prior)
+  assert.ok(merged)
+  assert.equal(merged?.views, 41)
+  assert.equal(merged?.taps_forward, 6)
+  assert.equal(merged?.taps_back, 1)
+  assert.equal(merged?.exits, 2)
+  assert.equal(merged?.swipe_forward, 1)
+})
+
+test('syncActiveStoryInsights: preserves prior ok breakdown when the new capture has none', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const story = post({
+    id: 'story-merge',
+    account_id: 'acc-ig-1',
+    media_type: 'story',
+    published_media_id: 'ms',
+    published_at: '2026-12-20T08:00:00.000Z',
+  })
+  const deps = storyCaptureDeps({
+    stories: [story],
+    loadLatestOkSnapshot: async () => ({
+      views: 20,
+      reach: 18,
+      taps_forward: 4,
+      taps_back: 1,
+      exits: 2,
+      swipe_forward: 1,
+    }),
+    fetchInsights: async () => ({
+      media_id: 'ms',
+      media_type: 'story',
+      metrics: { views: 22, reach: 19, navigation: 8 },
+    }),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T12:00:00.000Z'),
+    deps,
+  })
+  assert.equal(summary.synced, 1)
+  assert.equal(inserted[0]?.views, 22)
+  assert.equal(inserted[0]?.taps_forward, 4)
+  assert.equal(inserted[0]?.exits, 2)
+})
+
+test('syncActiveStoryInsights: skips a new ok row that would wipe prior views/reach', async () => {
+  const inserted: InsightsSnapshotInsert[] = []
+  const story = post({
+    id: 'story-wipe',
+    account_id: 'acc-ig-1',
+    media_type: 'story',
+    published_media_id: 'ms',
+    published_at: '2026-12-20T08:00:00.000Z',
+  })
+  const deps = storyCaptureDeps({
+    stories: [story],
+    loadLatestOkSnapshot: async () => ({
+      views: 20,
+      reach: 18,
+      taps_forward: 4,
+      taps_back: null,
+      exits: null,
+      swipe_forward: null,
+    }),
+    fetchInsights: async () => ({
+      media_id: 'ms',
+      media_type: 'story',
+      metrics: { replies: 1 },
+    }),
+    insertSnapshots: async (rows) => {
+      inserted.push(...rows)
+      return rows.length
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 30_000,
+    now: new Date('2026-12-20T12:00:00.000Z'),
+    deps,
+  })
+  assert.equal(summary.synced, 0)
+  assert.equal(inserted.length, 0)
+})
+
+test('classifyStorySyncAction: missing or NaN published_at waits and never finalizes', () => {
+  const base = {
+    publishedMediaId: 'media-1',
+    latestSnapshot: null as { captured_at: string } | null,
+    finalizedAt: null as string | null,
+    force: false,
+    now: new Date('2026-12-21T12:00:00.000Z'),
+  }
+  assert.equal(classifyStorySyncAction({ ...base, publishedAt: null }), 'wait')
+  assert.equal(classifyStorySyncAction({ ...base, publishedAt: null, force: true }), 'wait')
+  assert.equal(classifyStorySyncAction({ ...base, publishedAt: 'not-a-date' }), 'wait')
+  assert.equal(classifyStorySyncAction({ ...base, publishedAt: 'not-a-date', force: true }), 'wait')
+})
+
+test('syncActiveStoryInsights: skips Story fetch when remaining budget is under 15s', async () => {
+  let fetches = 0
+  const deps = storyCaptureDeps({
+    stories: [
+      post({
+        id: 'story-budget',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'ms',
+        published_at: '2026-12-20T08:00:00.000Z',
+      }),
+    ],
+    fetchInsights: async () => {
+      fetches++
+      return { media_id: 'ms', media_type: 'story', metrics: { views: 3, reach: 2 } }
+    },
+  })
+  const summary = await syncActiveStoryInsights({
+    maxDurationMs: 12_000,
+    now: new Date('2026-12-20T12:00:00.000Z'),
+    deps,
+  })
+  assert.equal(fetches, 0)
+  assert.equal(summary.synced, 0)
+  assert.equal(summary.partial, true)
+})
+
+test('storyGraphRequestTimeoutMs caps Graph calls between 1s and 8s', () => {
+  const deadline = 100_000
+  assert.equal(storyGraphRequestTimeoutMs(deadline, 80_000), 8_000)
+  assert.equal(storyGraphRequestTimeoutMs(deadline, 95_000), 3_000)
+  assert.equal(storyGraphRequestTimeoutMs(deadline, 99_500), 1_000)
+})
+
+test('dashboard Story navigation cell uses navigation only; MetricCell rejects non-finite values', () => {
+  const src = readFileSync(
+    join(process.cwd(), 'src/components/admin/rendimiento-dashboard.tsx'),
+    'utf8',
+  )
+  assert.match(src, /if \(value == null \|\| !Number\.isFinite\(value\)\)/)
+  assert.match(src, /<MetricCell value=\{p\.latest\?\.navigation\} \/>/)
+  assert.doesNotMatch(src, /p\.latest\?\.navigation \?\? p\.latest\?\.exits/)
 })

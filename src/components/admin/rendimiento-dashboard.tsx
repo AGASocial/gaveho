@@ -86,7 +86,7 @@ function Sparkline({ values }: { values: number[] }) {
 }
 
 function MetricCell({ value }: { value: number | null | undefined }) {
-  if (value == null) return <span className="text-muted-foreground">—</span>
+  if (value == null || !Number.isFinite(value)) return <span className="text-muted-foreground">—</span>
   return <span>{value.toLocaleString('es-MX')}</span>
 }
 
@@ -837,7 +837,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                     <td className="p-2"><MetricCell value={p.latest?.shares} /></td>
                     <td className="p-2">
                       {isStory ? (
-                        <MetricCell value={p.latest?.navigation ?? p.latest?.exits} />
+                        <MetricCell value={p.latest?.navigation} />
                       ) : (
                         <span className="text-muted-foreground">—</span>
                       )}

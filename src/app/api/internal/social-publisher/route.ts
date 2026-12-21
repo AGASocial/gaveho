@@ -6,6 +6,7 @@ import {
   deferredClaimResetPatch,
   RUN_BUDGET_MS,
   shouldDeferClaimedPost,
+  storyCaptureDurationMs,
   youtubeBudgetForRemaining,
 } from '@/lib/social/publisher-run'
 import { syncActiveStoryInsights, type StoryInsightsSyncSummary } from '@/lib/social/insights-sync'
@@ -98,10 +99,11 @@ export async function GET(request: Request) {
 
   let storyInsights: StoryInsightsSyncSummary | { skipped: true; reason: 'time_budget' } | { error: true } | undefined
   const remainingAfterPublish = runDeadline - Date.now()
-  if (remainingAfterPublish >= 15_000) {
+  const storyBudgetMs = storyCaptureDurationMs(remainingAfterPublish)
+  if (storyBudgetMs != null) {
     try {
       storyInsights = await syncActiveStoryInsights({
-        maxDurationMs: remainingAfterPublish,
+        maxDurationMs: storyBudgetMs,
         now: new Date(),
       })
     } catch (err) {

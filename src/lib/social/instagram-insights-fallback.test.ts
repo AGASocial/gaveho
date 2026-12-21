@@ -2,8 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { MetaApiError } from './instagram'
 import {
+  computeInsightsFetchTimeoutMs,
   CORE_MEDIA_INSIGHTS_METRICS,
   CORE_STORY_INSIGHTS_METRICS,
+  EmptyStoryInsightsError,
   fetchInstagramMediaInsights,
   isInsufficientStoryViewersError,
   MEDIA_INSIGHTS_METRICS,
@@ -288,6 +290,99 @@ test('fetchInstagramMediaInsights: story success requests breakdown in a separat
     assert.equal(result.metrics.follows, 2)
     assert.equal(result.metrics.profile_visits, 3)
     assert.equal(result.metrics.exits, 5)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('fetchInstagramMediaInsights: empty Story payload is rejected instead of an all-null ok result', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('breakdown=story_navigation_action_type')) {
+      throw new Error('breakdown should not run for an empty Story payload')
+    }
+    return new Response(JSON.stringify({ data: [] }), { status: 200 })
+  }) as typeof fetch
+
+  try {
+    await assert.rejects(
+      () =>
+        fetchInstagramMediaInsights({ token: 'test-token', host: 'facebook' }, 'story-empty', 'story'),
+      (err: unknown) => err instanceof EmptyStoryInsightsError,
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('computeInsightsFetchTimeoutMs: min(default, request, remaining) and 0 after deadline', () => {
+  assert.equal(computeInsightsFetchTimeoutMs(undefined, 0), META_INSIGHTS_FETCH_TIMEOUT_MS)
+  assert.equal(
+    computeInsightsFetchTimeoutMs({ requestTimeoutMs: 8_000 }, 0),
+    8_000,
+  )
+  assert.equal(
+    computeInsightsFetchTimeoutMs({ deadlineMs: 5_000, requestTimeoutMs: 8_000 }, 1_000),
+    4_000,
+  )
+  assert.equal(computeInsightsFetchTimeoutMs({ deadlineMs: 1_000 }, 1_000), 0)
+  assert.equal(computeInsightsFetchTimeoutMs({ deadlineMs: 900 }, 1_000), 0)
+})
+
+test('fetchInstagramMediaInsights: expired deadline skips Graph and times out', async () => {
+  let calls = 0
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => {
+    calls++
+    return new Response(JSON.stringify({ data: [] }), { status: 200 })
+  }) as typeof fetch
+
+  try {
+    await assert.rejects(
+      () =>
+        fetchInstagramMediaInsights(
+          { token: 'test-token', host: 'facebook' },
+          'story-deadline',
+          'story',
+          { deadlineMs: Date.now() - 1 },
+        ),
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+    )
+    assert.equal(calls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('fetchInstagramMediaInsights: remaining deadline caps AbortSignal timeout', async () => {
+  const originalFetch = globalThis.fetch
+  const timeouts: number[] = []
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    assert.ok(init?.signal)
+    timeouts.push(1)
+    return new Response(
+      JSON.stringify({
+        data: [{ name: 'views', values: [{ value: 9 }] }],
+      }),
+      { status: 200 },
+    )
+  }) as typeof fetch
+
+  try {
+    const result = await fetchInstagramMediaInsights(
+      { token: 'test-token', host: 'facebook' },
+      'media-deadline',
+      'image',
+      { deadlineMs: Date.now() + 2_500, requestTimeoutMs: 8_000 },
+    )
+    assert.equal(result.metrics.views, 9)
+    assert.equal(timeouts.length, 1)
+    const remaining = computeInsightsFetchTimeoutMs(
+      { deadlineMs: Date.now() + 2_500, requestTimeoutMs: 8_000 },
+    )
+    assert.ok(remaining > 0)
+    assert.ok(remaining <= 2_500)
   } finally {
     globalThis.fetch = originalFetch
   }
