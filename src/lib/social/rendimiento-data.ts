@@ -6,18 +6,17 @@ import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { supabaseAdmin } from '@/lib/supabase'
 import {
   LOOKBACK_DAYS,
-  averageMetricsByKey,
   bannerMessageForAccountError,
   chunkIds,
   matchContentLog,
   normalizePermalink,
   pickActionableAccountError,
-  topByViews,
   type ContentLogRow,
 } from './insights-sync'
 import { normalizeMetadataForDisplay, truncateMetadataForList } from './post-metadata'
 import {
-  aggregateWorkingGroups,
+  buildFeedRendimientoAggregates,
+  buildStoryRendimientoStats,
   isRendimientoPostId,
   mergePostContentFields,
   type AccountBanner,
@@ -473,34 +472,8 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     })
   }
 
-  const okRows = rendimientoPosts
-    .filter((p) => p.latest?.status === 'ok')
-    .map((p) => ({
-      id: p.id,
-      account: p.account_username ? `@${p.account_username}` : p.account_label,
-      topic: p.topic,
-      permalink: p.published_permalink,
-      categoryKey: p.category ?? '(sin categoría)',
-      accountKey: p.account_username ? `@${p.account_username}` : p.account_label,
-      views: p.latest!.views,
-      reach: p.latest!.reach,
-      likes: p.latest!.likes,
-      comments: p.latest!.comments,
-      saved: p.latest!.saved,
-      shares: p.latest!.shares,
-      total_interactions: p.latest!.total_interactions,
-    }))
-
-  const byCategory = averageMetricsByKey(okRows.map((r) => ({ ...r, key: r.categoryKey })))
-  const byAccount = averageMetricsByKey(okRows.map((r) => ({ ...r, key: r.accountKey })))
-  const byWorking = aggregateWorkingGroups(rendimientoPosts, 'style')
-  const top5 = topByViews(okRows, 5).map((r) => ({
-    id: r.id,
-    account: r.account,
-    topic: r.topic,
-    views: r.views,
-    permalink: r.permalink,
-  }))
+  const { byCategory, byAccount, byWorking, top5 } = buildFeedRendimientoAggregates(rendimientoPosts)
+  const stories = buildStoryRendimientoStats(rendimientoPosts)
 
   const categories = [
     ...new Set(rendimientoPosts.map((p) => p.category).filter((c): c is string => !!c)),
@@ -528,6 +501,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     byAccount,
     byWorking,
     top5,
+    stories,
     accounts: accountList.map((a) => ({
       id: a.id,
       username: a.username,

@@ -1,15 +1,20 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  aggregateStoryWorkingGroups,
   aggregateWorkingGroups,
+  buildFeedRendimientoAggregates,
+  buildStoryRendimientoStats,
   chicagoDateKey,
   compareNullableNumber,
+  emptyStoryRendimientoStats,
   engagementRateFromLatest,
   formatChicago,
   isRendimientoPostId,
   mergePostContentFields,
   SIN_DATO_BUCKET,
   storyCaptureState,
+  storyRateFromLatest,
   storyStatusLabel,
   type InsightSnapshot,
   type RendimientoPost,
@@ -247,4 +252,237 @@ test('storyCaptureState / storyStatusLabel: active, finalized, expired, no media
   })
   // 24h15m after publish, still unfinalized → active (grace window through 24h30m).
   assert.equal(storyCaptureState(graceUnfinalized, now), 'active')
+})
+
+function feedPost(over: Partial<RendimientoPost> = {}): RendimientoPost {
+  return storyPost({
+    id: 'reel-1',
+    media_type: 'reel',
+    published_permalink: 'https://www.instagram.com/reel/ABC',
+    latest: snap({
+      status: 'ok',
+      views: 1000,
+      reach: 800,
+      likes: 50,
+      comments: 4,
+      saved: 3,
+      shares: 2,
+      total_interactions: 59,
+    }),
+    ...over,
+  })
+}
+
+test('buildFeedRendimientoAggregates: Stories never enter byCategory, byAccount, top5, or byWorking', () => {
+  const posts = [
+    feedPost({
+      id: 'reel-low',
+      category: 'cine',
+      style: 'toon',
+      account_username: 'gaveho',
+      latest: snap({ views: 100, reach: 80, likes: 10, comments: 1, saved: 1, shares: 0, total_interactions: 12 }),
+    }),
+    feedPost({
+      id: 'tiktok-1',
+      platform: 'tiktok',
+      media_type: 'reel',
+      category: 'cine',
+      style: 'toon',
+      account_username: 'gaveho.tt',
+      latest: snap({ views: 40, reach: 30, likes: 2, comments: 0, saved: 0, shares: 0, total_interactions: 2 }),
+    }),
+    storyPost({
+      id: 'story-hot',
+      category: 'cine',
+      style: 'toon',
+      account_username: 'gaveho',
+      latest: snap({
+        views: 99999,
+        reach: 88888,
+        replies: 400,
+        shares: 50,
+        navigation: 20,
+        exits: 10,
+        likes: 1,
+        comments: 1,
+        saved: 1,
+      }),
+    }),
+  ]
+
+  const feed = buildFeedRendimientoAggregates(posts)
+  const cine = feed.byCategory.find((r) => r.key === 'cine')!
+  assert.equal(cine.count, 2)
+  assert.equal(cine.views, 70) // (100+40)/2 rounded; Story 99999 excluded
+  assert.equal(feed.byAccount.some((r) => r.count === 1 && r.views === 99999), false)
+  assert.deepEqual(
+    feed.top5.map((r) => r.id),
+    ['reel-low', 'tiktok-1'],
+  )
+  assert.equal(feed.top5.some((r) => r.id === 'story-hot'), false)
+  const toon = feed.byWorking.find((r) => r.key === 'toon')!
+  assert.equal(toon.count, 2)
+  assert.equal(toon.avg_views, 70)
+
+  const workingOnlyStories = aggregateWorkingGroups(
+    posts.filter((p) => p.media_type === 'story'),
+    'style',
+  )
+  assert.equal(workingOnlyStories.length, 0)
+})
+
+test('buildStoryRendimientoStats: empty lookback is backward-compatible empty block', () => {
+  assert.deepEqual(buildStoryRendimientoStats([]), emptyStoryRendimientoStats())
+  assert.deepEqual(buildStoryRendimientoStats([feedPost()]), emptyStoryRendimientoStats())
+})
+
+test('buildStoryRendimientoStats: only Stories, grouping, nulls, top5 order, rates', () => {
+  const posts = [
+    feedPost({
+      id: 'reel-should-not-count',
+      category: 'ia',
+      style: 'clay-3d',
+      latest: snap({ views: 5000, reach: 4000, likes: 10, comments: 0, saved: 0, shares: 0 }),
+    }),
+    storyPost({
+      id: 's-a',
+      account_username: 'gaveho',
+      category: 'ia',
+      style: 'clay-3d',
+      producer: 'claude',
+      tags: ['hook'],
+      topic: 'tema A',
+      published_permalink: 'https://www.instagram.com/stories/gaveho/1',
+      latest: snap({
+        views: 200,
+        reach: 180,
+        replies: 10,
+        shares: 4,
+        navigation: 30,
+        exits: 20,
+      }),
+    }),
+    storyPost({
+      id: 's-b',
+      account_username: 'cadenza',
+      account_label: 'Cadenza',
+      category: 'ia',
+      style: 'clay-3d',
+      producer: null,
+      tags: [],
+      topic: 'tema B',
+      published_permalink: 'https://www.instagram.com/stories/cadenza/2',
+      latest: snap({
+        views: 100,
+        reach: null,
+        replies: null,
+        shares: 2,
+        navigation: 10,
+        exits: 5,
+      }),
+    }),
+    storyPost({
+      id: 's-c',
+      account_username: 'gaveho',
+      category: null,
+      style: null,
+      topic: 'tema C',
+      latest: snap({
+        views: 300,
+        reach: 250,
+        replies: 3,
+        shares: null,
+        navigation: null,
+        exits: null,
+      }),
+    }),
+    storyPost({
+      id: 's-err',
+      category: 'ia',
+      style: 'clay-3d',
+      latest: snap({ status: 'error', views: 9999, replies: 99, exits: 99 }),
+    }),
+    storyPost({
+      id: 's-d',
+      account_username: 'gaveho',
+      category: 'cine',
+      style: 'toon',
+      latest: snap({ views: 50, reach: 40, replies: 0, exits: 1, navigation: 2 }),
+    }),
+    storyPost({
+      id: 's-e',
+      account_username: 'gaveho',
+      category: 'cine',
+      style: 'toon',
+      latest: snap({ views: 10, reach: 8, replies: 1, exits: 0, navigation: 1 }),
+    }),
+    storyPost({
+      id: 's-f',
+      account_username: 'gaveho',
+      category: 'cine',
+      style: 'toon',
+      latest: snap({ views: 5, reach: 4, replies: 0, exits: 0, navigation: 0 }),
+    }),
+  ]
+
+  const stats = buildStoryRendimientoStats(posts)
+  assert.equal(stats.totals.count, 7)
+  assert.equal(stats.totals.withMetrics, 6)
+  // views: (200+100+300+50+10+5)/6 = 110.833...
+  assert.equal(stats.totals.avg_views, (200 + 100 + 300 + 50 + 10 + 5) / 6)
+  // reach ignores null on s-b
+  assert.equal(stats.totals.avg_reach, (180 + 250 + 40 + 8 + 4) / 5)
+  // replies ignore null on s-b; 0 on s-d/s-f is a real zero
+  assert.equal(stats.totals.avg_replies, (10 + 3 + 0 + 1 + 0) / 5)
+  assert.equal(stats.totals.avg_shares, (4 + 2) / 2)
+  assert.equal(stats.totals.avg_navigation, (30 + 10 + 2 + 1 + 0) / 5)
+  assert.equal(stats.totals.avg_exits, (20 + 5 + 1 + 0 + 0) / 5)
+  // exit rates only when both exits and views present: 20/200, 5/100, 1/50, 0/10, 0/5
+  assert.equal(stats.totals.exit_rate, (0.1 + 0.05 + 0.02 + 0 + 0) / 5)
+  // reply rates: 10/200, 3/300, 0/50, 1/10, 0/5 (s-b replies null)
+  assert.equal(stats.totals.reply_rate, (0.05 + 0.01 + 0 + 0.1 + 0) / 5)
+
+  const gaveho = stats.byAccount.find((r) => r.key === '@gaveho')!
+  assert.equal(gaveho.count, 5)
+  const cadenza = stats.byAccount.find((r) => r.key === '@cadenza')!
+  assert.equal(cadenza.count, 1)
+  assert.equal(cadenza.avg_reach, null)
+  assert.equal(cadenza.avg_replies, null)
+
+  const ia = stats.byCategory.find((r) => r.key === 'ia')!
+  assert.equal(ia.count, 2)
+  assert.ok(stats.byCategory.some((r) => r.key === '(sin categoría)' && r.count === 1))
+  assert.equal(stats.byCategory.some((r) => r.avg_views === 5000), false)
+
+  assert.deepEqual(
+    stats.top5.map((r) => r.id),
+    ['s-c', 's-a', 's-b', 's-d', 's-e'],
+  )
+  assert.equal(stats.top5[0].views, 300)
+  assert.equal(stats.top5[0].replies, 3)
+  assert.equal(stats.top5.some((r) => r.id === 'reel-should-not-count'), false)
+  assert.equal(stats.top5.some((r) => r.id === 's-err'), false)
+
+  const byStyle = stats.byWorking
+  const clay = byStyle.find((r) => r.key === 'clay-3d')!
+  assert.equal(clay.count, 2)
+  assert.equal(clay.avg_views, 150)
+  assert.equal(clay.avg_replies, 10) // s-b replies null ignored
+  assert.equal(clay.avg_exits, 12.5)
+  assert.ok(byStyle.some((r) => r.key === SIN_DATO_BUCKET && r.count === 1))
+
+  const byProducer = aggregateStoryWorkingGroups(posts, 'producer')
+  assert.ok(byProducer.some((r) => r.key === 'claude' && r.count === 1))
+  assert.ok(byProducer.some((r) => r.key === SIN_DATO_BUCKET))
+
+  const byTag = aggregateStoryWorkingGroups(posts, 'tag')
+  assert.equal(byTag.find((r) => r.key === 'hook')!.count, 1)
+})
+
+test('storyRateFromLatest: requires views>0 and numerator present; zero is kept', () => {
+  assert.equal(storyRateFromLatest(null, 100), null)
+  assert.equal(storyRateFromLatest(5, null), null)
+  assert.equal(storyRateFromLatest(5, 0), null)
+  assert.equal(storyRateFromLatest(0, 50), 0)
+  assert.equal(storyRateFromLatest(10, 200), 0.05)
 })
