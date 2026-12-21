@@ -250,7 +250,8 @@ async function requestMediaInsights(
  * Fetch Instagram insights for a published media item given an already-resolved API client.
  *
  * Required permission (Instagram Login): instagram_business_manage_insights
- * On code 100 incompatible-metric, retries with CORE_MEDIA_INSIGHTS_METRICS.
+ * On code 100 incompatible-metric, retries with CORE_STORY_INSIGHTS_METRICS for stories
+ * and CORE_MEDIA_INSIGHTS_METRICS otherwise.
  */
 export async function fetchInstagramMediaInsights(
   api: Api,

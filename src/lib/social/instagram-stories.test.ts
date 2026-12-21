@@ -522,7 +522,7 @@ test('container persist failure is treated as a definitive publish failure', () 
   assert.match(src, /InstagramContainerPersistError/)
   assert.match(src, /await persistPublishingContainer\(post\.id, containerId\)/)
   assert.match(src, /liveContainerId = containerId/)
-  assert.match(src, /!persistFailed &&\s+igContainer/)
+  assert.match(src, /shouldKeepInstagramPublishingOnFailure/)
 })
 
 test('finalizeAlreadyPublishedContainer uses a stored media id and skips account listing', async () => {

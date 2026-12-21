@@ -22,6 +22,8 @@ import {
   isDefinitiveMetaClientError,
   isInstagramContainerExpiredError,
   isInstagramContainerKeepError,
+  isTransientGraphFailure,
+  MetaApiError,
   publishInstagramMedia,
   publishReelContainer,
   readContainerStatusCode,
@@ -147,6 +149,77 @@ export function shouldClearInstagramContainerOnFailure(input: {
   if (input.persistFailed || !input.igContainer) return true
   if (isInstagramContainerKeepError(input.cause)) return false
   return isDefinitiveContainerProcessingError(input.cause) || isInstagramContainerExpiredError(input.cause)
+}
+
+const LOCAL_ACCOUNT_ERROR_RE =
+  /Social account (is disabled|not found)|Publishing to .+ is not supported|SOCIAL_TOKEN_ENCRYPTION_KEY|Unsupported encrypted token format|unable to authenticate data|Unsupported state or unable to authenticate/i
+
+export const IG_LOCAL_ACCOUNT_RETRY_HINT =
+  'Check the Instagram account/connection before retrying.'
+
+function errorText(cause: unknown): string {
+  if (cause instanceof Error) return cause.message
+  if (cause && typeof cause === 'object' && 'message' in cause) return String((cause as { message: unknown }).message ?? '')
+  return String(cause ?? '')
+}
+
+/** Local account, token, or encryption-key failures that will not recover by leaving the row in publishing. */
+export function isLocalInstagramAccountFailure(cause: unknown): boolean {
+  return LOCAL_ACCOUNT_ERROR_RE.test(errorText(cause))
+}
+
+function networkFailureCode(cause: unknown): string {
+  if (!cause || typeof cause !== 'object' || !('code' in cause)) return ''
+  return typeof (cause as { code: unknown }).code === 'string' ? (cause as { code: string }).code : ''
+}
+
+/** Node/undici fetch failures that can succeed on the next cron resume. */
+export function isInstagramNetworkFailure(cause: unknown): boolean {
+  if (!cause || typeof cause !== 'object') return false
+  const err = cause as { name?: string; message?: string; cause?: unknown }
+  if (err.name === 'AbortError' || err.name === 'TimeoutError') return true
+  const code = networkFailureCode(cause)
+  if (
+    /^(ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET)$/.test(
+      code,
+    )
+  ) {
+    return true
+  }
+  if (/fetch failed|network|socket hang up|ECONNRESET|ETIMEDOUT/i.test(String(err.message ?? ''))) return true
+  return err.cause ? isInstagramNetworkFailure(err.cause) : false
+}
+
+/**
+ * Keep publishing only for transient Graph/network failures. Local account/token errors
+ * and unexpected non-Meta errors must fail so the row does not stay publishing forever.
+ */
+export function isTransientInstagramResumeFailure(cause: unknown): boolean {
+  if (cause instanceof MetaApiError) return isTransientGraphFailure(cause)
+  return isInstagramNetworkFailure(cause)
+}
+
+export function shouldKeepInstagramPublishingOnFailure(input: {
+  persistFailed: boolean
+  igContainer: string | null
+  cause: unknown
+  confirmedIgContainerFailure: boolean
+  keepContainerFailure: boolean
+  metaPublished: boolean
+}): boolean {
+  if (input.persistFailed || !input.igContainer) return false
+  if (input.confirmedIgContainerFailure || input.keepContainerFailure) return false
+  if (isDefinitiveMetaClientError(input.cause) || isLocalInstagramAccountFailure(input.cause)) return false
+  if (isTransientInstagramResumeFailure(input.cause)) return true
+  // Meta already accepted the Story/Reel. Cron can retry the DB save; retry finalizes the same container.
+  return input.metaPublished
+}
+
+export function formatInstagramPublishFailureMessage(cause: unknown, story: boolean): string {
+  const raw = story ? formatStoryPublishError(cause) : cause instanceof Error ? cause.message : 'Publishing failed.'
+  if (!isLocalInstagramAccountFailure(cause)) return raw
+  if (/check the Instagram account/i.test(raw)) return raw
+  return `${raw} ${IG_LOCAL_ACCOUNT_RETRY_HINT}`
 }
 
 async function persistPublishedMediaId(postId: string, mediaId: string, permalink: string | null) {
@@ -375,8 +448,7 @@ export async function publishClaimedPost(
     if (error) throw error
     return { id: post.id, status: 'published', permalink: result.permalink, mediaId: result.mediaId }
   } catch (cause) {
-    const message =
-      post.media_type === 'story' ? formatStoryPublishError(cause) : cause instanceof Error ? cause.message : 'Publishing failed.'
+    const message = formatInstagramPublishFailureMessage(cause, post.media_type === 'story')
     console.error('[social] publish failed', { postId: post.id, message })
     const igContainer =
       platform === 'instagram' && (post.media_type === 'story' || post.media_type === 'reel')
@@ -387,13 +459,18 @@ export async function publishClaimedPost(
     const confirmedIgContainerFailure =
       persistFailed || isDefinitiveContainerProcessingError(cause) || isInstagramContainerExpiredError(cause)
     // Persist never recorded the container, and media_publish has not run yet: fail so retry can create a new one.
-    // Transient Graph/network errors after a container exists: keep publishing so resume cannot create a second Story/Reel.
+    // Keep publishing only for transient Graph/network failures, or a Meta-already-published save retry.
+    // Local account/token/config errors and other unexpected failures must mark the row failed and keep
+    // container_id so admin retry resumes the same Story/Reel instead of creating a second one.
     if (
-      !persistFailed &&
-      igContainer &&
-      !confirmedIgContainerFailure &&
-      !keepContainerFailure &&
-      !isDefinitiveMetaClientError(cause)
+      shouldKeepInstagramPublishingOnFailure({
+        persistFailed,
+        igContainer,
+        cause,
+        confirmedIgContainerFailure,
+        keepContainerFailure,
+        metaPublished,
+      })
     ) {
       await db
         .from('gaveho_social_posts')
@@ -403,24 +480,10 @@ export async function publishClaimedPost(
       return {
         id: post.id,
         status: 'publishing',
-        containerId: igContainer,
+        containerId: igContainer!,
         message: metaPublished
           ? 'Instagram already published this post; the publisher cron will save the result (runs every 15 minutes).'
           : 'Instagram publish is unconfirmed; the publisher cron will finish it (runs every 15 minutes).',
-      }
-    }
-    // Meta already accepted the Story/Reel: keep container_id so retry finalizes instead of posting again.
-    if (!persistFailed && metaPublished && igContainer && !keepContainerFailure) {
-      await db
-        .from('gaveho_social_posts')
-        .update({ last_attempt_at: new Date().toISOString(), error: message.slice(0, 1000) })
-        .eq('id', post.id)
-        .eq('status', 'publishing')
-      return {
-        id: post.id,
-        status: 'publishing',
-        containerId: igContainer,
-        message: 'Instagram already published this post; the publisher cron will save the result (runs every 15 minutes).',
       }
     }
     // Drop container only for persist failure or confirmed ERROR/EXPIRED. TTL/unreadable keeps container_id
