@@ -24,6 +24,33 @@ export class PostError extends Error {
   }
 }
 
+const STORY_MIGRATION_MESSAGE =
+  'Stories need the Instagram Stories migration (media_type story). Apply supabase/migrations/20261221003836_gaveho_social_stories.sql, then retry.'
+
+/** True when insert failed because media_type=story is not allowed yet (migration not applied). */
+export function isStoryMediaTypeCheckError(
+  error: { code?: string; message?: string } | null | undefined,
+  mediaType?: string | null,
+): boolean {
+  if (!error || mediaType !== 'story') return false
+  const msg = (error.message ?? '').toLowerCase()
+  const checkFailed = error.code === '23514' || msg.includes('check constraint')
+  if (!checkFailed) return false
+  return (
+    msg.includes('gaveho_social_posts_media_type_check') ||
+    msg.includes('media_type') ||
+    msg.includes('gaveho_social_posts_story_')
+  )
+}
+
+function storyInsertErrorStatus(error: { code?: string; message?: string } | null | undefined, mediaType?: string | null) {
+  return isStoryMediaTypeCheckError(error, mediaType) ? 503 : 500
+}
+
+function storyInsertErrorMessage(error: { code?: string; message?: string } | null | undefined, mediaType?: string | null) {
+  return isStoryMediaTypeCheckError(error, mediaType) ? STORY_MIGRATION_MESSAGE : 'Could not save post.'
+}
+
 /** Reject stored Story videos that exceed 3–60 s or 100 MB (admin create reuses already-uploaded URLs). */
 export async function enforceStoryVideoLimits(mediaUrl: string) {
   if (!isStoryVideoUrl(mediaUrl)) return
@@ -131,7 +158,7 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
     if (hasMetadata && isMetadataStorageUnavailableError(error)) {
       throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
     }
-    throw new PostError(500, 'Could not save post.')
+    throw new PostError(storyInsertErrorStatus(error, input.mediaType), storyInsertErrorMessage(error, input.mediaType))
   }
   if (queued) return { post, result: { id: post.id, status: 'scheduled' as const, message: 'Queued: the publisher cron publishes it within ~15 minutes.' } }
   if (status !== 'publishing') return { post, result: null }

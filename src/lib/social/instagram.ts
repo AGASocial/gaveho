@@ -241,10 +241,28 @@ export function isDefinitiveContainerProcessingError(cause: unknown): boolean {
   return /\((ERROR|EXPIRED)\b/.test(raw)
 }
 
-/** True when the 23 h TTL path confirmed the container is no longer usable. */
+/** True when the TTL path confirmed Meta marked the container ERROR or EXPIRED. */
 export function isInstagramContainerExpiredError(cause: unknown): boolean {
   const raw = cause instanceof Error ? cause.message : String(cause ?? '')
   return /media container expired/i.test(raw)
+}
+
+/** Operator guidance when a Story/Reel container cannot be confirmed after TTL or retry. */
+export const IG_CONTAINER_CHECK_ACCOUNT_ERROR =
+  'Could not confirm whether Instagram already published this Story or Reel. Check the Instagram account before retrying. Retry will resume the existing container and will not upload again unless Meta reports the container as ERROR or EXPIRED.'
+
+export class InstagramContainerKeepError extends Error {
+  constructor(message = IG_CONTAINER_CHECK_ACCOUNT_ERROR) {
+    super(message)
+    this.name = 'InstagramContainerKeepError'
+  }
+}
+
+/** True when publish must fail without clearing container_id. */
+export function isInstagramContainerKeepError(cause: unknown): boolean {
+  if (cause instanceof InstagramContainerKeepError) return true
+  const raw = cause instanceof Error ? cause.message : String(cause ?? '')
+  return /Check the Instagram account before retrying/i.test(raw)
 }
 
 async function pollContainerStatus(api: { token: string; host: ApiHost }, containerId: string) {
@@ -282,75 +300,6 @@ export async function readContainerStatusCode(api: { token: string; host: ApiHos
   return c.status_code
 }
 
-type IgMediaRef = { id?: string; permalink?: string; timestamp?: string; media_product_type?: string }
-type IgMediaPage = { data?: IgMediaRef[]; paging?: { next?: string; cursors?: { after?: string } } }
-
-const PUBLISH_LOOKUP_SKEW_MS = 5 * 60_000
-const PUBLISH_LOOKUP_PAGE_SIZE = 25
-const PUBLISH_LOOKUP_MAX_PAGES = 8
-
-function mediaTimestampMs(item: IgMediaRef) {
-  return item.timestamp ? new Date(item.timestamp).getTime() : NaN
-}
-
-/**
- * Lookup of media already published from a container.
- * Paginates until the publish window is exhausted (bounded). Attaches an id only when exactly
- * one unambiguous candidate exists. Never falls back to the unfiltered account list — a wrong
- * id would point insights/permalinks at another post.
- */
-export async function resolvePublishedMediaFromAccount(
-  api: { token: string; host: ApiHost },
-  igUserId: string,
-  kind: 'story' | 'reel',
-  containerCreatedAt?: string | null,
-): Promise<{ mediaId: string; permalink: string | null } | null> {
-  const fields = 'id,permalink,timestamp,media_product_type'
-  const edge = kind === 'story' ? 'stories' : 'media'
-  const createdMs = containerCreatedAt ? new Date(containerCreatedAt).getTime() : NaN
-  const windowStart = Number.isNaN(createdMs) ? NaN : createdMs - PUBLISH_LOOKUP_SKEW_MS
-  const items: IgMediaRef[] = []
-  let after: string | undefined
-  let exhaustedWindow = false
-  for (let page = 0; page < PUBLISH_LOOKUP_MAX_PAGES; page++) {
-    const params = new URLSearchParams({ fields, limit: String(PUBLISH_LOOKUP_PAGE_SIZE) })
-    if (after) params.set('after', after)
-    const data = await metaRequest<IgMediaPage>(
-      api,
-      `${encodeURIComponent(igUserId)}/${edge}?${params.toString()}`,
-    ).catch(() => null)
-    if (!data) return null
-    const batch = (data.data ?? []).filter((m) => m.id)
-    items.push(...batch)
-    const oldest = batch.length ? mediaTimestampMs(batch[batch.length - 1]) : NaN
-    if (!Number.isNaN(windowStart) && !Number.isNaN(oldest) && oldest < windowStart) {
-      exhaustedWindow = true
-      break
-    }
-    const nextAfter = data.paging?.cursors?.after
-    // Graph says the last page has no `next`. Instagram sometimes only returns `after`;
-    // a short page without `next` is treated as the end so a leftover cursor cannot hide later items
-    // and a leftover cursor on the last page cannot force an unbounded extra fetch.
-    const hasMore = Boolean(data.paging?.next) || (Boolean(nextAfter) && batch.length >= PUBLISH_LOOKUP_PAGE_SIZE)
-    if (!hasMore || !nextAfter || nextAfter === after) {
-      exhaustedWindow = true
-      break
-    }
-    after = nextAfter
-  }
-  if (!exhaustedWindow) return null
-  if (!items.length) return null
-  const candidates = items.filter((m) => {
-    if (kind === 'reel' && m.media_product_type !== 'REELS') return false
-    if (Number.isNaN(createdMs)) return true
-    const t = mediaTimestampMs(m)
-    if (Number.isNaN(t)) return false
-    return t + PUBLISH_LOOKUP_SKEW_MS >= createdMs
-  })
-  if (candidates.length !== 1 || !candidates[0]?.id) return null
-  return { mediaId: candidates[0].id, permalink: candidates[0].permalink ?? null }
-}
-
 async function readPublishedMedia(
   api: { token: string; host: ApiHost },
   mediaId: string,
@@ -363,24 +312,21 @@ async function readPublishedMedia(
   return { mediaId: media.id || mediaId, permalink: media.permalink ?? fallbackPermalink }
 }
 
-/** Finalize a container Meta already marked PUBLISHED. Never calls media_publish. */
+/**
+ * Finalize a container Meta already marked PUBLISHED. Never calls media_publish.
+ * Uses only the media id stored from the media_publish response. Does not infer an id
+ * from /stories or /media — a wrong id would point insights at another post.
+ */
 export async function finalizeAlreadyPublishedContainer(input: {
   token: string
   host: ApiHost
-  igUserId: string
-  containerId: string
-  kind: 'story' | 'reel'
-  containerCreatedAt?: string | null
   publishedMediaId?: string | null
   publishedPermalink?: string | null
 }): Promise<{ mediaId: string; permalink: string | null }> {
-  const api = { token: input.token, host: input.host }
   if (input.publishedMediaId) {
-    return readPublishedMedia(api, input.publishedMediaId, input.publishedPermalink ?? null)
+    return readPublishedMedia({ token: input.token, host: input.host }, input.publishedMediaId, input.publishedPermalink ?? null)
   }
-  const resolved = await resolvePublishedMediaFromAccount(api, input.igUserId, input.kind, input.containerCreatedAt).catch(() => null)
-  if (!resolved) return { mediaId: '', permalink: null }
-  return readPublishedMedia(api, resolved.mediaId, resolved.permalink)
+  return { mediaId: '', permalink: input.publishedPermalink ?? null }
 }
 
 export async function publishReelContainer(input: { token: string; host: ApiHost; igUserId: string; containerId: string }) {

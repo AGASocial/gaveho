@@ -269,7 +269,7 @@ export async function POST(request: Request) {
         media_urls: post.media_urls,
         metadata: 'metadata' in post ? ((post as { metadata?: unknown }).metadata ?? null) : metaParsed.metadata ?? null,
         ...(reel ? { cover_url: post.cover_url, thumb_offset: post.thumb_offset, share_to_feed: post.share_to_feed } : {}),
-        ...(result?.status === 'published' ? { permalink: result.permalink, media_id: result.mediaId } : {}),
+        ...(result?.status === 'published' ? { permalink: result.permalink, media_id: result.mediaId || null } : {}),
         ...(result?.status === 'publishing' ? { container_id: result.containerId, message: result.message } : {}),
         ...(result?.status === 'scheduled' ? { message: result.message } : {}),
         ...(result?.status === 'failed' ? { error: result.error } : {}),

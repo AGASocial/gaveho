@@ -2,6 +2,7 @@ import {
   type ApiHost,
   createStoryContainer,
   finalizeAlreadyPublishedContainer,
+  InstagramContainerKeepError,
   isDefinitiveMetaClientError,
   isStoryVideoUrl,
   isTransientGraphFailure,
@@ -21,7 +22,7 @@ export type StoryAdvanceResult =
   | { state: 'published'; mediaId: string; permalink: string | null; containerId: string; created: boolean }
   | { state: 'in_progress'; containerId: string; created: boolean; video: boolean }
 
-export type ExpiredContainerDecision = 'finalize' | 'expired' | 'unconfirmed'
+export type ExpiredContainerDecision = 'finalize' | 'expired' | 'unconfirmed' | 'resume' | 'keep_failed'
 
 export function containerPastTtl(containerCreatedAt?: string | null, now = Date.now()) {
   if (!containerCreatedAt) return false
@@ -36,9 +37,10 @@ export function containerPastHardTtl(containerCreatedAt?: string | null, now = D
 }
 
 /**
- * After the 23 h TTL, only a confirmed PUBLISHED container or a stored media id may finalize.
- * Transient Graph/network failures stay unconfirmed until 24 h; a definitive client error,
- * a readable non-PUBLISHED status, or an unreadable container older than 24 h is expired.
+ * After the 23 h TTL: PUBLISHED or a stored media id finalizes; confirmed ERROR/EXPIRED may
+ * clear the container. FINISHED/IN_PROGRESS resume the same container before 24 h. Anything
+ * else that cannot be confirmed (token errors, code 100, unreadable past 24 h) is keep_failed
+ * so retry never creates a second Story/Reel.
  */
 export async function decideExpiredContainer(input: {
   api: { token: string; host: ApiHost }
@@ -54,38 +56,48 @@ export async function decideExpiredContainer(input: {
     readError = cause
   }
   if (status === 'PUBLISHED' || input.publishedMediaId) return 'finalize'
+  if (status === 'ERROR' || status === 'EXPIRED') return 'expired'
   if (readError) {
     if (isTransientGraphFailure(readError) && !containerPastHardTtl(input.containerCreatedAt)) return 'unconfirmed'
-    return 'expired'
+    return 'keep_failed'
   }
   if (!status) {
     if (!containerPastHardTtl(input.containerCreatedAt)) return 'unconfirmed'
-    return 'expired'
+    return 'keep_failed'
   }
-  return 'expired'
+  if (status === 'FINISHED' || status === 'IN_PROGRESS') {
+    if (!containerPastHardTtl(input.containerCreatedAt)) return 'resume'
+    return status === 'FINISHED' ? 'resume' : 'keep_failed'
+  }
+  return 'keep_failed'
+}
+
+export function throwKeepOrExpired(decision: ExpiredContainerDecision): void {
+  if (decision === 'keep_failed') throw new InstagramContainerKeepError()
+  if (decision === 'expired') {
+    throw new Error('Instagram media container expired (ERROR or EXPIRED). Retry to upload again.')
+  }
 }
 
 async function recoverPublishedStory(input: {
   api: StoryPublishApi
   containerId: string
-  containerCreatedAt?: string | null
   publishedMediaId?: string | null
   publishedPermalink?: string | null
   created: boolean
-  video: boolean
 }): Promise<StoryAdvanceResult> {
   const published = await finalizeAlreadyPublishedContainer({
     token: input.api.token,
     host: input.api.host,
-    igUserId: input.api.igUserId,
-    containerId: input.containerId,
-    kind: 'story',
-    containerCreatedAt: input.containerCreatedAt,
     publishedMediaId: input.publishedMediaId,
     publishedPermalink: input.publishedPermalink,
   })
   // Meta already published. A missing insights id must not hold the post in publishing.
   return { state: 'published', ...published, containerId: input.containerId, created: input.created }
+}
+
+function stopIfPastHardTtl(containerCreatedAt: string | null | undefined, created: boolean) {
+  if (!created && containerPastHardTtl(containerCreatedAt)) throw new InstagramContainerKeepError()
 }
 
 /**
@@ -117,18 +129,17 @@ export async function advanceStoryPublish(input: {
       publishedMediaId: input.publishedMediaId,
     })
     if (decision === 'unconfirmed') return { state: 'in_progress', containerId, created, video }
-    if (decision === 'expired') {
-      throw new Error('Instagram media container expired before the story finished processing. Retry to upload again.')
+    throwKeepOrExpired(decision)
+    if (decision === 'finalize') {
+      return recoverPublishedStory({
+        api: input.api,
+        containerId,
+        publishedMediaId: input.publishedMediaId,
+        publishedPermalink: input.publishedPermalink,
+        created,
+      })
     }
-    return recoverPublishedStory({
-      api: input.api,
-      containerId,
-      containerCreatedAt: input.containerCreatedAt,
-      publishedMediaId: input.publishedMediaId,
-      publishedPermalink: input.publishedPermalink,
-      created,
-      video,
-    })
+    // resume: same container, never create a new one while this id is stored.
   }
   if (!containerId) {
     containerId = await createStoryContainer({
@@ -140,23 +151,30 @@ export async function advanceStoryPublish(input: {
     created = true
     if (input.onContainerCreated) await input.onContainerCreated(containerId)
   }
-  const state = await waitForStoryContainer(
-    { token: input.api.token, host: input.api.host },
-    containerId,
-    input.waitMs,
-    video ? 5000 : 1500,
-    video,
-  )
-  if (state === 'in_progress') return { state: 'in_progress', containerId, created, video }
+  let state: Awaited<ReturnType<typeof waitForStoryContainer>>
+  try {
+    state = await waitForStoryContainer(
+      { token: input.api.token, host: input.api.host },
+      containerId,
+      input.waitMs,
+      video ? 5000 : 1500,
+      video,
+    )
+  } catch (cause) {
+    if (!created && isDefinitiveMetaClientError(cause)) throw new InstagramContainerKeepError()
+    throw cause
+  }
+  if (state === 'in_progress') {
+    stopIfPastHardTtl(input.containerCreatedAt, created)
+    return { state: 'in_progress', containerId, created, video }
+  }
   if (state === 'published') {
     return recoverPublishedStory({
       api: input.api,
       containerId,
-      containerCreatedAt: input.containerCreatedAt,
       publishedMediaId: input.publishedMediaId,
       publishedPermalink: input.publishedPermalink,
       created,
-      video,
     })
   }
   try {
@@ -177,17 +195,16 @@ export async function advanceStoryPublish(input: {
       return recoverPublishedStory({
         api: input.api,
         containerId,
-        containerCreatedAt: input.containerCreatedAt,
         publishedMediaId: input.publishedMediaId,
         publishedPermalink: input.publishedPermalink,
         created,
-        video,
       })
     }
     if (status === 'ERROR' || status === 'EXPIRED') throw cause
     // Unreadable, FINISHED, or IN_PROGRESS: media_publish may have landed. Keep the container.
     if (status == null || status === 'FINISHED' || status === 'IN_PROGRESS') {
       if (status != null && isDefinitiveMetaClientError(cause)) throw cause
+      stopIfPastHardTtl(input.containerCreatedAt, created)
       return { state: 'in_progress', containerId, created, video }
     }
     throw cause

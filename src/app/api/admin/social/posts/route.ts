@@ -5,7 +5,7 @@ import { createSocialPosts, listSocialPosts, multiStatus, outcomeStatus, PostErr
 import { socialMediaPrefix } from '@/lib/social/store'
 import { parseCreatePost } from '@/lib/social/validation'
 
-export const maxDuration = 60
+export const maxDuration = 300
 
 export async function GET() {
   const guard = await requireAdminApi()

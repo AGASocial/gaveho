@@ -27,7 +27,8 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
   if (current.media_type !== 'story' && !current.caption?.trim()) {
     return NextResponse.json({ error: 'Add a caption first.' }, { status: 422, headers: noStoreHeaders })
   }
-  if (current.media_type === 'story' && current.media_urls?.[0]) {
+  // Re-check Story limits only when this retry will create a new container.
+  if (current.media_type === 'story' && current.media_urls?.[0] && !current.container_id) {
     try {
       await enforceStoryVideoLimits(current.media_urls[0])
     } catch (e) {

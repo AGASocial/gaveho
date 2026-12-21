@@ -43,7 +43,7 @@ En **Casos de uso → Administrar mensajes y contenido en Instagram → API setu
 
 En `/admin/social`, elige **Story**: una foto (JPEG 9:16 recomendado) o un video MP4/MOV (3–60 s, ≤ 100 MB). El caption es opcional; Meta lo ignora. Hace falta una cuenta de Instagram Business/profesional. La API no publica stickers interactivos ni links.
 
-Publicación: contenedor `media_type=STORIES` + `image_url` o `video_url` → `status_code` hasta `FINISHED` (el video puede seguir en el cron, igual que un Reel) → `media_publish`.
+Publicación: contenedor `media_type=STORIES` + `image_url` o `video_url` → `status_code` hasta `FINISHED` (el video puede seguir en el cron, igual que un Reel) → `media_publish`. El `published_media_id` sale solo de la respuesta de `media_publish`; si Meta ya marcó el contenedor `PUBLISHED` y no hay id guardado, el post queda publicado con media id nulo (sin adivinar un id de `/stories` o `/media`). Sin ese id no hay insights. `ERROR`/`EXPIRED` → `failed` y se puede reintentar con un contenedor nuevo. Si tras ~23–24 h no se puede confirmar el contenedor (token, “object does not exist”, estado ilegible), el post queda `failed` **con** el `container_id`: revisa la cuenta de Instagram antes de reintentar; el retry reanuda ese contenedor y no sube otro salvo que Meta confirme `ERROR`/`EXPIRED`.
 
 ## Reels
 
@@ -51,7 +51,7 @@ En `/admin/social`, elige **Reel**: sube un video MP4/MOV (3 s–15 min, ≤ 300
 
 - El video sube directo del navegador a Supabase Storage (bucket `gaveho-social`, carpeta `reels/`) con una URL firmada, porque Vercel limita el cuerpo de las funciones a ~4.5 MB.
 - El bucket acepta `image/jpeg`, `video/mp4` y `video/quicktime` hasta 300 MB (migración `20261103100000_gaveho_social_reels.sql`). **Además**, Supabase tiene un límite global de subida por proyecto (Dashboard → Storage → Settings → "Upload file size limit", 50 MB por defecto). Debe ser ≥ 300 MB para videos grandes.
-- Publicación (igual en graph.instagram.com y graph.facebook.com): contenedor `media_type=REELS` + `video_url` → se consulta `status_code` hasta `FINISHED` → `media_publish` → permalink. Si Meta sigue procesando tras ~40–60 s, el post queda en `publishing` y el cron `/api/internal/social-publisher` (cada 15 min, `maxDuration` 300) lo termina. `ERROR`/`EXPIRED` → `failed` (se puede reintentar; se crea un contenedor nuevo).
+- Publicación (igual en graph.instagram.com y graph.facebook.com): contenedor `media_type=REELS` + `video_url` → se consulta `status_code` hasta `FINISHED` → `media_publish` → permalink. Si Meta sigue procesando tras ~40–60 s, el post queda en `publishing` y el cron `/api/internal/social-publisher` (cada 15 min, `maxDuration` 300) lo termina. El media id se guarda solo desde `media_publish`; no se infiere desde la lista de media de la cuenta. `ERROR`/`EXPIRED` → `failed` (se puede reintentar; se crea un contenedor nuevo). Si el contenedor no se puede confirmar tras el TTL, el post queda `failed` conservando `container_id`: revisa Instagram antes de reintentar; el retry reanuda el mismo contenedor.
 - Codecs recomendados por Meta: H.264 o HEVC, audio AAC, 23–60 fps.
 
 ## Variables de entorno en Vercel

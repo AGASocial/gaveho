@@ -111,9 +111,9 @@ curl -sS -X POST "$BASE/api/agent/social/posts" -H "Authorization: Bearer $KEY" 
 
 Publishing a reel: we create a `REELS` container, then poll Meta's `status_code` for up to ~60 s.
 
-- `201` + `permalink`: published. Once Meta marks the container `PUBLISHED`, the post is saved as published even if the media id lookup is empty.
+- `201` + `permalink`: published. Once Meta marks the container `PUBLISHED`, the post is saved as published even if the media id is unknown. `media_id` is taken only from the `media_publish` response (or a previously stored id). It is never inferred from the account media list. If the id is missing, `media_id` is `null` and insights are skipped.
 - `202` + `status: "publishing"`: Meta is still processing the video. The post keeps its `container_id`; the publisher cron (every 15 min) resumes polling and publishes it. Check with `GET /api/agent/social/posts`.
-- `502` + `error`: Meta returned `ERROR`/`EXPIRED` (or another failure). The post is `failed`. After ~23 h we re-check the container: `PUBLISHED` (or a stored media id) still finalizes the post, even if the media id lookup is empty. A definitive Meta client error such as “object does not exist”, a readable status that is not `PUBLISHED`, or an unreadable container older than 24 h marks the post `failed` and clears the container. Transient Graph/network errors keep `publishing` until that 24 h bound.
+- `502` + `error`: Meta returned `ERROR`/`EXPIRED` (or another failure). The post is `failed`. After ~23 h we re-check the container: `PUBLISHED` (or a stored media id) still finalizes the post. Confirmed `ERROR`/`EXPIRED` clears the container so a later retry can upload again. A token error, “object does not exist”, an unreadable container older than 24 h, or any other unconfirmed status marks the post `failed` and **keeps** `container_id`. Check the Instagram account before retrying; retry resumes that container and does not create a new one unless Meta confirms `ERROR`/`EXPIRED`. Transient Graph/network errors keep `publishing` until the 24 h bound.
 
 ## Stories
 
@@ -148,9 +148,9 @@ curl -sS -X POST "$GAVEHO/api/agent/social/posts" \
 
 Publishing a story: we create a `STORIES` container (`image_url` or `video_url`), poll `status_code` until `FINISHED` (video processing can outlast the request, same resume-from-cron path as Reels), then `media_publish`.
 
-- `201` + `permalink` / `media_id` when Meta returns them (story permalinks are not always available). Once Meta marks the container `PUBLISHED`, the post is saved as published even if the media id cannot be resolved.
+- `201` + `permalink` / `media_id` when Meta returns them (story permalinks are not always available). Once Meta marks the container `PUBLISHED`, the post is saved as published even if the media id cannot be resolved. Unknown ids are stored as `null`; they are not guessed from `/stories`.
 - `202` + `status: "publishing"`: Meta is still processing. The post keeps `container_id`; the publisher cron resumes it.
-- `502` + `error`: Meta rejected the story or processing failed. Container TTL matches Reels: ~23 h re-check, 24 h unreadable bound, transient errors stay `publishing`.
+- `502` + `error`: Meta rejected the story or processing failed. Container TTL matches Reels: confirmed `ERROR`/`EXPIRED` may clear the container; an unconfirmed TTL failure keeps `container_id` and asks the operator to check Instagram before retrying.
 
 `GET /api/agent/social/posts` returns `media_type: "story"`. `PATCH` on a draft/scheduled story may leave `caption` empty.
 
