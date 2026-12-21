@@ -11,6 +11,8 @@
  * - Per-account concurrency capped at CONCURRENCY; Meta is not called again for an
  *   account after a fatal auth/permission error in that run (no placeholders for unattempted)
  * - Soft time budget (INSIGHTS_SYNC_TIME_BUDGET_MS) stops starting new Meta calls; partial summary
+ * - Daily Instagram sync captures Stories before Reel/Image feed posts so live Stories near
+ *   24 h expiry are not starved by feed work or a fatal feed error
  * - Lease renew mid-batches; renew failure stops Meta so the lock can expire cleanly
  * - After each run: purge snapshots older than INSIGHTS_RETENTION_DAYS (keep latest per post);
  *   purge failures are logged and non-fatal
@@ -69,6 +71,11 @@ export const STORY_INSIGHT_COLUMNS = [
  * Wider than the Meta fetch cap so 'wait' rows cannot starve Stories near 24 h expiry.
  */
 export const STORY_SCAN_LIMIT = 100
+/**
+ * Bound expired unfinalized Stories appended after the live scan so backlog
+ * cannot fill STORY_SCAN_LIMIT and starve live Stories.
+ */
+export const STORY_EXPIRED_SCAN_LIMIT = 25
 /** Bound actual Meta Graph fetches per publisher tick. */
 export const STORY_META_FETCH_LIMIT = 15
 /** Alias kept for existing imports; capture now scans STORY_SCAN_LIMIT rows. */
@@ -131,6 +138,36 @@ export const CONCURRENCY = 3
 export const MAX_POSTS_PER_ACCOUNT = 80
 /** Soft ceiling under route maxDuration=300: stop starting new Meta calls after this. */
 export const INSIGHTS_SYNC_TIME_BUDGET_MS = 240_000
+/** Daily cron invocation ceiling: 25s under maxDuration=300 for wrap-up. */
+export const INSIGHTS_SYNC_INVOCATION_CEILING_MS = 275_000
+/** Reserve this much of the invocation ceiling for inserts, purge, and lease release. */
+export const INSIGHTS_SYNC_WRAP_UP_MS = 10_000
+/** Floor for a shortened invocation-aware Meta budget. */
+export const INSIGHTS_SYNC_MIN_BUDGET_MS = 15_000
+/** Stop cron lock retries when less than this remains before the invocation deadline. */
+export const INSIGHTS_SYNC_RETRY_MIN_REMAINING_MS = 30_000
+
+export type InsightsSyncDeadlineOpts = {
+  deadlineMs?: number
+  maxDurationMs?: number
+}
+
+/** Effective Meta budget after the lock is held, capped to the invocation ceiling. */
+export function insightsSyncBudgetForInvocation(
+  invocationDeadlineMs: number | undefined,
+  nowMs = Date.now(),
+): number {
+  if (invocationDeadlineMs == null) return INSIGHTS_SYNC_TIME_BUDGET_MS
+  return Math.min(
+    INSIGHTS_SYNC_TIME_BUDGET_MS,
+    Math.max(INSIGHTS_SYNC_MIN_BUDGET_MS, invocationDeadlineMs - nowMs - INSIGHTS_SYNC_WRAP_UP_MS),
+  )
+}
+
+function invocationDeadlineFromOpts(opts?: InsightsSyncDeadlineOpts): number | undefined {
+  return opts?.deadlineMs ?? opts?.maxDurationMs
+}
+
 /** Renew the sync lease every N Meta batches inside a single account run. */
 export const LEASE_RENEW_EVERY_BATCHES = 3
 /** Keep snapshots newer than this; always retain the latest row per post. */
@@ -1432,9 +1469,31 @@ async function syncInstagramAccount(
   let stoppedEarly: 'time_budget' | 'lease_lost' | undefined
   let batchesCompleted = 0
 
+  // Stories first: live Stories near 24h expiry must not wait behind feed posts.
+  if (pendingStories.length) {
+    const storyResult = await syncAccountStories(account, token, pendingStories, deps, {
+      now: opts.now,
+      deadlineAt: opts.deadlineAt,
+      concurrency: opts.concurrency,
+      presence,
+    })
+    rows.push(...storyResult.rows)
+    storyFinalizeIds.push(...storyResult.finalizeIds)
+    ok += storyResult.ok
+    errors += storyResult.errors
+    skipped += storyResult.skipped
+    if (storyResult.fatalCode) fatalCode = storyResult.fatalCode
+    if (storyResult.stoppedEarly) stoppedEarly = storyResult.stoppedEarly
+  }
+
   // Process in chunks of concurrency so we can stop the account after a fatal error
   // without starting more Meta calls. Unattempted posts get no placeholder rows.
-  for (let i = 0; i < selected.length && !stop; i += opts.concurrency) {
+  // Skip feed Meta after a Story fatal error or when the account already stopped early.
+  for (
+    let i = 0;
+    i < selected.length && !stop && !fatalCode && stoppedEarly == null;
+    i += opts.concurrency
+  ) {
     const clock = deps.now?.() ?? new Date()
     if (clock.getTime() >= opts.deadlineAt.getTime()) {
       stoppedEarly = 'time_budget'
@@ -1489,22 +1548,6 @@ async function syncInstagramAccount(
         break
       }
     }
-  }
-
-  if (stoppedEarly !== 'lease_lost' && !fatalCode && pendingStories.length) {
-    const storyResult = await syncAccountStories(account, token, pendingStories, deps, {
-      now: opts.now,
-      deadlineAt: opts.deadlineAt,
-      concurrency: opts.concurrency,
-      presence,
-    })
-    rows.push(...storyResult.rows)
-    storyFinalizeIds.push(...storyResult.finalizeIds)
-    ok += storyResult.ok
-    errors += storyResult.errors
-    skipped += storyResult.skipped
-    if (storyResult.fatalCode) fatalCode = storyResult.fatalCode
-    if (storyResult.stoppedEarly) stoppedEarly = storyResult.stoppedEarly
   }
 
   // Thumbnail backfill: even when insights already exist / lookback skipped the post.
@@ -2115,10 +2158,15 @@ export async function runInsightsSyncWithLock(
   }
 }
 
-export async function runInsightsSync(): Promise<SyncSummary> {
+export async function runInsightsSync(opts: InsightsSyncDeadlineOpts = {}): Promise<SyncSummary> {
   return runInsightsSyncWithLock(async ({ renewLease }) => {
     const deps = createDefaultInsightsSyncDeps()
     deps.renewLease = renewLease
+    const invocationDeadline = invocationDeadlineFromOpts(opts)
+    if (invocationDeadline != null) {
+      const budgetMs = insightsSyncBudgetForInvocation(invocationDeadline)
+      deps.deadlineAt = new Date(Date.now() + budgetMs)
+    }
     return syncSocialPostInsights(deps)
   }, createInsightsSyncLock())
 }
@@ -2132,12 +2180,14 @@ export const INSIGHTS_CRON_BUSY_RETRY_INTERVAL_MS = 5_000
  * A capture tick at 11:00 UTC must not make the daily insights cron 409 and skip the day.
  */
 export async function retryInsightsSyncWhileBusy(
-  run: () => Promise<SyncSummary> = runInsightsSync,
+  run: (syncOpts?: InsightsSyncDeadlineOpts) => Promise<SyncSummary> = runInsightsSync,
   opts: {
     budgetMs?: number
     intervalMs?: number
     now?: () => number
     sleep?: (ms: number) => Promise<void>
+    deadlineMs?: number
+    maxDurationMs?: number
   } = {},
 ): Promise<SyncSummary> {
   const budgetMs = opts.budgetMs ?? INSIGHTS_CRON_BUSY_RETRY_BUDGET_MS
@@ -2146,13 +2196,24 @@ export async function retryInsightsSyncWhileBusy(
   const sleep =
     opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
   const deadline = now() + budgetMs
+  const invocationDeadline = invocationDeadlineFromOpts(opts)
+  const syncOpts: InsightsSyncDeadlineOpts | undefined =
+    invocationDeadline != null
+      ? { deadlineMs: invocationDeadline, maxDurationMs: invocationDeadline }
+      : undefined
   while (true) {
     try {
-      return await run()
+      return await run(syncOpts)
     } catch (err) {
       if (!(err instanceof InsightsSyncInProgressError)) throw err
       const remaining = deadline - now()
       if (remaining <= 0) throw err
+      if (
+        invocationDeadline != null &&
+        invocationDeadline - now() < INSIGHTS_SYNC_RETRY_MIN_REMAINING_MS
+      ) {
+        throw err
+      }
       await sleep(Math.min(intervalMs, remaining))
     }
   }
@@ -2172,9 +2233,57 @@ export type ActiveStoryRow = SyncPost & {
   story_metrics_finalized_at: string | null
 }
 
+export type ActiveStoryScanFilter = {
+  publishedAtGte?: string
+  expiredBefore?: string
+  limit: number
+}
+
 /** Columns selected for the 15-minute Story capture scan (no thumbnail_url). */
 export const ACTIVE_STORY_SELECT =
   'id,account_id,platform,media_type,published_media_id,published_at,published_permalink,story_metrics_finalized_at'
+
+export function mapActiveStoryRow(
+  row: Partial<ActiveStoryRow> & Pick<ActiveStoryRow, 'id'>,
+): ActiveStoryRow {
+  return {
+    id: row.id,
+    account_id: row.account_id ?? '',
+    platform: row.platform ?? 'instagram',
+    media_type: row.media_type ?? 'story',
+    published_media_id: row.published_media_id ?? null,
+    published_at: row.published_at ?? null,
+    published_permalink: row.published_permalink ?? null,
+    thumbnail_url: row.thumbnail_url ?? null,
+    story_metrics_finalized_at: row.story_metrics_finalized_at ?? null,
+  }
+}
+
+/** Live Stories always precede the expired unfinalized backlog. */
+export function appendExpiredStoriesAfterLive(
+  live: ActiveStoryRow[],
+  expired: ActiveStoryRow[],
+): ActiveStoryRow[] {
+  return [...live, ...expired]
+}
+
+/**
+ * Two bounded scans: live unfinalized Stories first (soonest expiry), then a
+ * capped expired backlog so >100 expired rows cannot starve live Stories.
+ */
+export async function loadActiveStoriesForCapture(opts: {
+  now?: Date
+  query: (filter: ActiveStoryScanFilter) => Promise<ActiveStoryRow[]>
+}): Promise<ActiveStoryRow[]> {
+  const now = opts.now ?? new Date()
+  const cutoff = new Date(now.getTime() - STORY_FINALIZE_AFTER_MS).toISOString()
+  const live = await opts.query({ publishedAtGte: cutoff, limit: STORY_SCAN_LIMIT })
+  const expired = await opts.query({
+    expiredBefore: cutoff,
+    limit: STORY_EXPIRED_SCAN_LIMIT,
+  })
+  return appendExpiredStoriesAfterLive(live, expired)
+}
 
 export type StoryCaptureDeps = {
   listActiveStories: () => Promise<ActiveStoryRow[]>
@@ -2205,34 +2314,40 @@ async function createDefaultStoryCaptureDeps(): Promise<StoryCaptureDeps> {
   const base = createDefaultInsightsSyncDeps()
   return {
     async listActiveStories() {
-      const { data, error } = await supabaseAdmin()
-        .from('gaveho_social_posts')
-        .select(ACTIVE_STORY_SELECT)
-        .eq('platform', 'instagram')
-        .eq('media_type', 'story')
-        .eq('status', 'published')
-        .is('story_metrics_finalized_at', null)
-        .not('published_media_id', 'is', null)
-        .order('published_at', { ascending: true, nullsFirst: false })
-        .limit(STORY_SCAN_LIMIT)
-      if (error) {
-        if (isUndefinedColumnError(error)) {
-          console.warn('[insights-sync] story metrics columns missing; skip active story capture')
-          return []
-        }
-        throw new Error('Could not load active stories.')
-      }
-      return ((data ?? []) as Array<Partial<ActiveStoryRow> & Pick<ActiveStoryRow, 'id'>>).map((row) => ({
-        id: row.id,
-        account_id: row.account_id ?? '',
-        platform: row.platform ?? 'instagram',
-        media_type: row.media_type ?? 'story',
-        published_media_id: row.published_media_id ?? null,
-        published_at: row.published_at ?? null,
-        published_permalink: row.published_permalink ?? null,
-        thumbnail_url: row.thumbnail_url ?? null,
-        story_metrics_finalized_at: row.story_metrics_finalized_at ?? null,
-      }))
+      return loadActiveStoriesForCapture({
+        now: new Date(),
+        async query(filter) {
+          let query = supabaseAdmin()
+            .from('gaveho_social_posts')
+            .select(ACTIVE_STORY_SELECT)
+            .eq('platform', 'instagram')
+            .eq('media_type', 'story')
+            .eq('status', 'published')
+            .is('story_metrics_finalized_at', null)
+            .not('published_media_id', 'is', null)
+          if (filter.publishedAtGte) {
+            query = query.gte('published_at', filter.publishedAtGte)
+          }
+          if (filter.expiredBefore) {
+            query = query.or(
+              `published_at.lt.${filter.expiredBefore},published_at.is.null`,
+            )
+          }
+          const { data, error } = await query
+            .order('published_at', { ascending: true, nullsFirst: false })
+            .limit(filter.limit)
+          if (error) {
+            if (isUndefinedColumnError(error)) {
+              console.warn('[insights-sync] story metrics columns missing; skip active story capture')
+              return []
+            }
+            throw new Error('Could not load active stories.')
+          }
+          return ((data ?? []) as Array<Partial<ActiveStoryRow> & Pick<ActiveStoryRow, 'id'>>).map(
+            mapActiveStoryRow,
+          )
+        },
+      })
     },
     async loadLatestSnapshot(postId) {
       const { data, error } = await supabaseAdmin()

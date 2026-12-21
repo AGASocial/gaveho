@@ -12,8 +12,11 @@ export const dynamic = 'force-dynamic'
 
 export async function GET(request: Request) {
   if (!isAuthorizedCron(request)) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  const invocationDeadline = Date.now() + 275_000
   try {
-    const summary = await retryInsightsSyncWhileBusy(runInsightsSync)
+    const summary = await retryInsightsSyncWhileBusy(runInsightsSync, {
+      deadlineMs: invocationDeadline,
+    })
     return NextResponse.json(summary)
   } catch (err) {
     if (err instanceof InsightsSyncInProgressError) {

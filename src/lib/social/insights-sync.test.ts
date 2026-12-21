@@ -14,12 +14,14 @@ import {
   errorSnapshot,
   InsightsSyncInProgressError,
   InsightsSyncLeaseLostError,
+  insightsSyncBudgetForInvocation,
   retryInsightsSyncWhileBusy,
   interpretHasOkSnapshotQuery,
   isAbortOrTimeoutError,
   isEmptyStoryInsightsError,
   isEmptyStoryInsightsPayload,
   LEASE_RENEW_EVERY_BATCHES,
+  loadActiveStoriesForCapture,
   mapMetricsToSnapshot,
   matchContentLog,
   mergePublishedPostRows,
@@ -32,6 +34,7 @@ import {
   shouldInsertStoryFailureSnapshot,
   skippedStorySnapshot,
   skippedTikTokSnapshot,
+  STORY_EXPIRED_SCAN_LIMIT,
   STORY_FETCH_MIN_REMAINING_MS,
   STORY_FINALIZE_AFTER_MS,
   STORY_LIFETIME_MS,
@@ -45,6 +48,7 @@ import {
   type StoryOkSnapshotMetrics,
   topByViews,
   type InsightsSnapshotInsert,
+  type ActiveStoryRow,
   type InsightsSyncDeps,
   type SnapshotPresence,
   type SyncAccount,
@@ -1704,11 +1708,80 @@ test('syncActiveStoryInsights: acquires and releases the insights lock around ca
 test('listActiveStories query scans soonest-expiry Stories and skips no-media / thumbnail columns', () => {
   const src = readFileSync(join(process.cwd(), 'src/lib/social/insights-sync.ts'), 'utf8')
   assert.equal(STORY_SCAN_LIMIT, 100)
+  assert.equal(STORY_EXPIRED_SCAN_LIMIT, 25)
   assert.equal(STORY_META_FETCH_LIMIT, 15)
   assert.doesNotMatch(ACTIVE_STORY_SELECT, /thumbnail_url/)
   assert.match(src, /\.not\('published_media_id', 'is', null\)/)
+  assert.match(src, /\.gte\('published_at', filter\.publishedAtGte\)/)
+  assert.match(src, /published_at\.lt\.\$\{filter\.expiredBefore\},published_at\.is\.null/)
   assert.match(src, /\.order\('published_at', \{ ascending: true, nullsFirst: false \}\)/)
-  assert.match(src, /\.limit\(STORY_SCAN_LIMIT\)/)
+  assert.match(src, /limit: STORY_SCAN_LIMIT/)
+  assert.match(src, /limit: STORY_EXPIRED_SCAN_LIMIT/)
+})
+
+test('loadActiveStoriesForCapture: live Stories stay ahead of >100 expired unfinalized rows', async () => {
+  const now = new Date('2026-12-20T12:00:00.000Z')
+  const liveCutoffMs = now.getTime() - STORY_FINALIZE_AFTER_MS
+  const liveStory = {
+    id: 'live-soonest',
+    account_id: 'acc-ig-1',
+    platform: 'instagram',
+    media_type: 'story',
+    published_media_id: 'm-live',
+    published_at: new Date(now.getTime() - 23 * 60 * 60 * 1000).toISOString(),
+    published_permalink: null,
+    thumbnail_url: null,
+    story_metrics_finalized_at: null,
+  } satisfies ActiveStoryRow
+  const expired = Array.from({ length: 120 }, (_, i) => ({
+    id: `expired-${i}`,
+    account_id: 'acc-ig-1',
+    platform: 'instagram',
+    media_type: 'story',
+    published_media_id: `m-exp-${i}`,
+    published_at: new Date(liveCutoffMs - (i + 1) * 60_000).toISOString(),
+    published_permalink: null,
+    thumbnail_url: null,
+    story_metrics_finalized_at: null,
+  })) satisfies ActiveStoryRow[]
+  const nullPublished: ActiveStoryRow = {
+    id: 'expired-null',
+    account_id: 'acc-ig-1',
+    platform: 'instagram',
+    media_type: 'story',
+    published_media_id: 'm-null',
+    published_at: null,
+    published_permalink: null,
+    thumbnail_url: null,
+    story_metrics_finalized_at: null,
+  }
+  const universe = [liveStory, ...expired, nullPublished]
+  const scanned = await loadActiveStoriesForCapture({
+    now,
+    async query(filter) {
+      const cutoff = filter.publishedAtGte ?? filter.expiredBefore ?? ''
+      const matched = universe.filter((row) => {
+        if (filter.publishedAtGte) {
+          return Boolean(row.published_at && row.published_at >= cutoff)
+        }
+        return row.published_at == null || (row.published_at != null && row.published_at < cutoff)
+      })
+      matched.sort((a, b) => {
+        if (a.published_at == null) return 1
+        if (b.published_at == null) return -1
+        return a.published_at.localeCompare(b.published_at)
+      })
+      return matched.slice(0, filter.limit)
+    },
+  })
+  assert.equal(scanned[0]?.id, 'live-soonest')
+  assert.ok(scanned.some((row) => row.id.startsWith('expired-')))
+  assert.equal(
+    scanned.filter((row) => row.id !== 'live-soonest').length,
+    STORY_EXPIRED_SCAN_LIMIT,
+  )
+  assert.ok(scanned.findIndex((row) => row.id === 'live-soonest') === 0)
+  assert.ok(scanned.slice(1).every((row) => row.id !== 'live-soonest'))
 })
 
 test('syncActiveStoryInsights: wait rows do not consume the Meta fetch cap', async () => {
@@ -2394,10 +2467,164 @@ test('retryInsightsSyncWhileBusy: waits through a brief Story capture lock then 
   assert.deepEqual(sleeps, [5_000, 5_000])
 })
 
+test('syncSocialPostInsights: daily Instagram sync processes Stories before feed posts', async () => {
+  const order: string[] = []
+  const now = new Date('2026-12-20T23:00:00.000Z')
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'reel-before-story-in-list',
+        account_id: 'acc-ig-1',
+        media_type: 'reel',
+        published_media_id: 'm-reel',
+        published_at: '2026-12-20T10:00:00.000Z',
+      }),
+      post({
+        id: 'story-near-expiry',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'm-story',
+        published_at: '2026-12-20T00:15:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => rows.length,
+    hasOkSnapshot: async () => false,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    now: () => now,
+    fetchInsights: async (_account, _token, p) => {
+      order.push(p.media_type)
+      if (p.media_type === 'story') {
+        return { media_id: 'm-story', media_type: 'story', metrics: { views: 11, reach: 9 } }
+      }
+      return { media_id: 'm-reel', media_type: 'reel', metrics: { views: 20, likes: 2 } }
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.deepEqual(order, ['story', 'reel'])
+  assert.equal(summary.accounts[0]?.ok, 2)
+})
+
+test('syncSocialPostInsights: fatal feed error cannot prevent earlier Story capture', async () => {
+  const order: string[] = []
+  const now = new Date('2026-12-20T23:00:00.000Z')
+  const deps: InsightsSyncDeps = {
+    listActiveAccounts: async () => [igAccount()],
+    listPublishedPosts: async () => [
+      post({
+        id: 'reel-fatal',
+        account_id: 'acc-ig-1',
+        media_type: 'reel',
+        published_media_id: 'm-reel',
+        published_at: '2026-12-20T10:00:00.000Z',
+      }),
+      post({
+        id: 'story-before-fatal-feed',
+        account_id: 'acc-ig-1',
+        media_type: 'story',
+        published_media_id: 'm-story',
+        published_at: '2026-12-20T00:15:00.000Z',
+      }),
+    ],
+    listPostIdsWithSnapshots: async () => emptyPresence(),
+    insertSnapshots: async (rows) => rows.length,
+    hasOkSnapshot: async () => false,
+    decrypt: () => 'plain-token',
+    concurrency: 1,
+    now: () => now,
+    fetchInsights: async (_account, _token, p) => {
+      order.push(p.media_type)
+      if (p.media_type === 'story') {
+        return { media_id: 'm-story', media_type: 'story', metrics: { views: 7, reach: 6 } }
+      }
+      throw new MetaApiError(190, 'Error validating access token: Session has expired')
+    },
+  }
+  const summary = await syncSocialPostInsights(deps)
+  assert.deepEqual(order, ['story', 'reel'])
+  assert.equal(summary.accounts[0]?.ok, 1)
+  assert.equal(summary.accounts[0]?.error_code, 'token_expired')
+})
+
+test('insightsSyncBudgetForInvocation: remaining invocation time shrinks the Meta budget', () => {
+  const now = 1_000_000
+  assert.equal(insightsSyncBudgetForInvocation(undefined, now), 240_000)
+  assert.equal(insightsSyncBudgetForInvocation(now + 275_000, now), 240_000)
+  assert.equal(insightsSyncBudgetForInvocation(now + 40_000, now), 30_000)
+  assert.equal(insightsSyncBudgetForInvocation(now + 20_000, now), 15_000)
+})
+
+test('retryInsightsSyncWhileBusy: stops retrying when invocation deadline remaining is under 30s', async () => {
+  let attempts = 0
+  let receivedDeadline: number | undefined
+  let clock = 0
+  const invocationDeadline = 50_000
+  await assert.rejects(
+    () =>
+      retryInsightsSyncWhileBusy(
+        async (syncOpts) => {
+          attempts++
+          receivedDeadline = syncOpts?.deadlineMs
+          throw new InsightsSyncInProgressError()
+        },
+        {
+          budgetMs: 65_000,
+          intervalMs: 5_000,
+          deadlineMs: invocationDeadline,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms
+          },
+        },
+      ),
+    InsightsSyncInProgressError,
+  )
+  assert.equal(receivedDeadline, invocationDeadline)
+  // Attempts at t=0..25s; at t=25s remaining before the 50s deadline is 25s (< 30s).
+  assert.equal(attempts, 6)
+  assert.equal(clock, 25_000)
+})
+
+test('retryInsightsSyncWhileBusy + runInsightsSync share the invocation deadline after lock wait', async () => {
+  let clock = 0
+  const invocationDeadline = 80_000
+  const budgets: number[] = []
+  const summary = await retryInsightsSyncWhileBusy(
+    async (syncOpts) => {
+      if (clock < 10_000) throw new InsightsSyncInProgressError()
+      const deadlineMs = syncOpts?.deadlineMs ?? syncOpts?.maxDurationMs
+      budgets.push(insightsSyncBudgetForInvocation(deadlineMs, clock))
+      return { accounts: [], inserted: 2 }
+    },
+    {
+      budgetMs: 65_000,
+      intervalMs: 5_000,
+      deadlineMs: invocationDeadline,
+      maxDurationMs: invocationDeadline,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+      },
+    },
+  )
+  assert.equal(summary.inserted, 2)
+  assert.equal(clock, 10_000)
+  assert.deepEqual(budgets, [60_000])
+})
+
 test('social-insights-sync route retries a busy lock before returning 409', () => {
   const src = readFileSync(
     join(process.cwd(), 'src/app/api/internal/social-insights-sync/route.ts'),
     'utf8',
   )
-  assert.match(src, /retryInsightsSyncWhileBusy\(runInsightsSync\)/)
+  assert.match(src, /invocationDeadline = Date\.now\(\) \+ 275_000/)
+  assert.match(src, /retryInsightsSyncWhileBusy\(runInsightsSync, \{\s*deadlineMs: invocationDeadline,/)
+  const syncSrc = readFileSync(join(process.cwd(), 'src/lib/social/insights-sync.ts'), 'utf8')
+  assert.match(syncSrc, /insightsSyncBudgetForInvocation\(invocationDeadline\)/)
+  assert.match(
+    syncSrc,
+    /Math\.min\(\s*INSIGHTS_SYNC_TIME_BUDGET_MS,\s*Math\.max\(INSIGHTS_SYNC_MIN_BUDGET_MS, invocationDeadlineMs - nowMs - INSIGHTS_SYNC_WRAP_UP_MS\)/,
+  )
 })
