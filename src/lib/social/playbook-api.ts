@@ -132,7 +132,7 @@ export async function handleAgentPlaybookPut(
   if (resolved instanceof NextResponse) return resolved
   const keyName = scope.keyId ? await deps.lookupKeyName(scope.keyId) : null
   const fallback = slugifyUpdatedBy(keyName, 'agent')
-  const parsed = parsePlaybookWriteBody(body, fallback)
+  const parsed = parsePlaybookWriteBody(body, fallback, { rejectReservedUpdatedBy: true })
   if (!parsed.ok) return err(parsed.status, parsed.error)
   try {
     const row = await deps.upsertPlaybook(resolved.id, parsed.value)
@@ -177,8 +177,9 @@ export async function handleAdminPlaybookPut(
   if (!body || typeof body !== 'object' || Array.isArray(body)) return err(400, 'Body must be JSON.')
   const resolved = await resolveAllowedAccount(accountRefFrom(request, body), () => true, deps.findAccount)
   if (resolved instanceof NextResponse) return resolved
-  const parsed = parsePlaybookWriteBody(body, 'admin')
+  const parsed = parsePlaybookWriteBody({ ...body, updated_by: 'admin' }, 'admin')
   if (!parsed.ok) return err(parsed.status, parsed.error)
+  parsed.value.updated_by = 'admin'
   try {
     const row = await deps.upsertPlaybook(resolved.id, parsed.value)
     return NextResponse.json({ playbook: playbookJson(resolved, row) }, { headers: noStoreHeaders })

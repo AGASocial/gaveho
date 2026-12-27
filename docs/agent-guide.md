@@ -62,7 +62,9 @@ curl -sS -X PUT "$GAVEHO/api/agent/social/playbook?account=gaveho_ai" \
   -d '{"prompt_markdown":"# Playbook…","change_summary":"Updated after weekly stats"}'
 ```
 
-`prompt_markdown` is required (non-empty, ≤ 50 KB UTF-8). Optional: `change_summary` (≤ 500 chars), `updated_by` (slug, ≤ 64), `source_stats` (JSON object, ≤ 32 KB). `account` may be in the query or the body.
+`prompt_markdown` is required (non-empty, ≤ 50 KB UTF-8). Optional: `change_summary` (≤ 500 chars), `updated_by` (slug, ≤ 64; reserved values `admin` and `seed` are rejected), `source_stats` (JSON object, ≤ 32 KB). `account` may be in the query or the body.
+
+Omitting `source_stats` keeps the previously stored object. Sending `"source_stats": null` clears it. Sending a JSON object replaces it.
 
 ## What each scope allows
 

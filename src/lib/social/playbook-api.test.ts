@@ -15,6 +15,7 @@ import {
   PLAYBOOK_PROMPT_MAX_BYTES,
   PLAYBOOK_STORAGE_UNAVAILABLE,
   PlaybookStoreError,
+  isPlaybookStorageUnavailableError,
   parsePlaybookPrompt,
   parsePlaybookWriteBody,
   setPlaybookStoreForTests,
@@ -97,12 +98,15 @@ class MemoryPlaybookStore {
     if (this.failUnavailable) throw new PlaybookStoreError(503, PLAYBOOK_STORAGE_UNAVAILABLE)
     const now = '2026-12-27T08:00:00.000Z'
     const existing = this.rows.get(accountId)
+    const sourceStats = input.keep_source_stats
+      ? (existing?.source_stats ?? null)
+      : input.source_stats
     const row: SocialPlaybookRow = existing
       ? {
           ...existing,
           prompt_markdown: input.prompt_markdown,
           version: existing.version + 1,
-          source_stats: input.source_stats,
+          source_stats: sourceStats,
           change_summary: input.change_summary,
           updated_by: input.updated_by,
           updated_at: now,
@@ -112,7 +116,7 @@ class MemoryPlaybookStore {
           account_id: accountId,
           prompt_markdown: input.prompt_markdown,
           version: 1,
-          source_stats: input.source_stats,
+          source_stats: sourceStats,
           change_summary: input.change_summary,
           updated_by: input.updated_by,
           created_at: now,
@@ -411,4 +415,204 @@ test('admin PUT 401 when unauthorized', async () => {
 test('parsePlaybookWriteBody rejects invalid updated_by', () => {
   const r = parsePlaybookWriteBody({ prompt_markdown: '# ok', updated_by: 'Not A Slug!' }, 'agent')
   assert.equal(r.ok, false)
+})
+
+test('omitted source_stats is keep; explicit null clears', () => {
+  const omitted = parsePlaybookWriteBody({ prompt_markdown: '# ok' }, 'agent')
+  assert.equal(omitted.ok, true)
+  if (omitted.ok) {
+    assert.equal(omitted.value.keep_source_stats, true)
+    assert.equal(omitted.value.source_stats, null)
+  }
+  const cleared = parsePlaybookWriteBody({ prompt_markdown: '# ok', source_stats: null }, 'agent')
+  assert.equal(cleared.ok, true)
+  if (cleared.ok) {
+    assert.equal(cleared.value.keep_source_stats, false)
+    assert.equal(cleared.value.source_stats, null)
+  }
+  const replaced = parsePlaybookWriteBody(
+    { prompt_markdown: '# ok', source_stats: { cutoff: '2026-12-27' } },
+    'agent',
+  )
+  assert.equal(replaced.ok, true)
+  if (replaced.ok) {
+    assert.equal(replaced.value.keep_source_stats, false)
+    assert.deepEqual(replaced.value.source_stats, { cutoff: '2026-12-27' })
+  }
+})
+
+test('agent PUT omitted source_stats keeps stored stats', async () => {
+  const store = seededStore()
+  const res = await handleAgentPlaybookPut(
+    agentPut('?account=gaveho_ai', {
+      prompt_markdown: '# Playbook v2\nKeep stats.',
+      change_summary: 'Prompt only',
+    }),
+    agentDeps(store),
+  )
+  assert.equal(res.status, 200)
+  const json = (await res.json()) as { version: number; source_stats: unknown }
+  assert.equal(json.version, 2)
+  assert.deepEqual(json.source_stats, { cutoff: '2026-12-26' })
+})
+
+test('admin PUT omitted source_stats keeps stored stats', async () => {
+  const store = seededStore()
+  const res = await handleAdminPlaybookPut(
+    new Request('https://www.gaveho.com/api/admin/social/playbook?account=gaveho_ai', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt_markdown: '# Admin edit', change_summary: 'Editor save' }),
+    }),
+    adminDeps(store),
+  )
+  assert.equal(res.status, 200)
+  const json = (await res.json()) as { playbook: { source_stats: unknown; updated_by: string } }
+  assert.deepEqual(json.playbook.source_stats, { cutoff: '2026-12-26' })
+  assert.equal(json.playbook.updated_by, 'admin')
+})
+
+test('agent PUT explicit null source_stats clears stored stats', async () => {
+  const store = seededStore()
+  const res = await handleAgentPlaybookPut(
+    agentPut('?account=gaveho_ai', {
+      prompt_markdown: '# Playbook v2\nClear stats.',
+      source_stats: null,
+    }),
+    agentDeps(store),
+  )
+  assert.equal(res.status, 200)
+  const json = (await res.json()) as { source_stats: unknown }
+  assert.equal(json.source_stats, null)
+})
+
+test('CHECK violation whose message contains the table name is not storage-unavailable', () => {
+  assert.equal(
+    isPlaybookStorageUnavailableError({
+      code: '23514',
+      message:
+        'new row for relation "gaveho_social_playbooks" violates check constraint "gaveho_social_playbooks_prompt_octet_check"',
+    }),
+    false,
+  )
+  assert.equal(
+    isPlaybookStorageUnavailableError({
+      message:
+        'new row for relation "gaveho_social_playbooks" violates check constraint "gaveho_social_playbooks_source_stats_object_check"',
+    }),
+    false,
+  )
+  assert.equal(
+    isPlaybookStorageUnavailableError({
+      code: '23503',
+      message: 'insert or update on table "gaveho_social_playbooks" violates foreign key constraint',
+    }),
+    false,
+  )
+  assert.equal(
+    isPlaybookStorageUnavailableError({
+      code: '23505',
+      message: 'duplicate key value violates unique constraint "gaveho_social_playbooks_account_id_key"',
+    }),
+    false,
+  )
+})
+
+test('genuine missing table/function errors map to storage unavailable', () => {
+  assert.equal(isPlaybookStorageUnavailableError({ code: '42P01', message: 'undefined_table' }), true)
+  assert.equal(isPlaybookStorageUnavailableError({ code: '42883', message: 'undefined_function' }), true)
+  assert.equal(isPlaybookStorageUnavailableError({ code: 'PGRST202', message: 'Could not find the function' }), true)
+  assert.equal(isPlaybookStorageUnavailableError({ code: 'PGRST205', message: 'Could not find the table' }), true)
+  assert.equal(
+    isPlaybookStorageUnavailableError({
+      message: "Could not find the function public.gaveho_upsert_social_playbook in the schema cache",
+    }),
+    true,
+  )
+  assert.equal(
+    isPlaybookStorageUnavailableError({
+      message: "Could not find the table 'public.gaveho_social_playbooks' in the schema cache",
+    }),
+    true,
+  )
+  assert.equal(
+    isPlaybookStorageUnavailableError({
+      message: 'relation "public.gaveho_social_playbooks" does not exist',
+    }),
+    true,
+  )
+  assert.equal(
+    isPlaybookStorageUnavailableError({
+      code: '22023',
+      message: 'source_stats must be a JSON object ≤ 64 KiB',
+    }),
+    false,
+  )
+})
+
+test('agent PUT rejects reserved updated_by admin and seed', async () => {
+  for (const reserved of ['admin', 'seed', 'Admin']) {
+    const res = await handleAgentPlaybookPut(
+      agentPut('?account=gaveho_ai', { prompt_markdown: '# x', updated_by: reserved }),
+      agentDeps(seededStore()),
+    )
+    assert.equal(res.status, 422, reserved)
+    const json = (await res.json()) as { error: string }
+    assert.match(json.error, /reserved/)
+  }
+})
+
+test('agent PUT still accepts a producer slug for updated_by', async () => {
+  const res = await handleAgentPlaybookPut(
+    agentPut('?account=gaveho_ai', { prompt_markdown: '# x', updated_by: 'claude-reels' }),
+    agentDeps(seededStore()),
+  )
+  assert.equal(res.status, 200)
+  const json = (await res.json()) as { updated_by: string }
+  assert.equal(json.updated_by, 'claude-reels')
+})
+
+test('admin PUT always records updated_by admin even if the body asks otherwise', async () => {
+  const res = await handleAdminPlaybookPut(
+    new Request('https://www.gaveho.com/api/admin/social/playbook?account=gaveho_ai', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt_markdown: '# x', updated_by: 'seed' }),
+    }),
+    adminDeps(seededStore()),
+  )
+  assert.equal(res.status, 200)
+  const json = (await res.json()) as { playbook: { updated_by: string } }
+  assert.equal(json.playbook.updated_by, 'admin')
+})
+
+test('agent GET invalid format is 422', async () => {
+  const res = await handleAgentPlaybookGet(
+    agentGet('?account=gaveho_ai&format=xml'),
+    agentDeps(seededStore()),
+  )
+  assert.equal(res.status, 422)
+  const json = (await res.json()) as { error: string }
+  assert.match(json.error, /format/)
+})
+
+test('agent GET and PUT missing account is 422', async () => {
+  const getRes = await handleAgentPlaybookGet(agentGet(''), agentDeps(seededStore()))
+  assert.equal(getRes.status, 422)
+  const getJson = (await getRes.json()) as { error: string }
+  assert.match(getJson.error, /account is required/)
+
+  const putRes = await handleAgentPlaybookPut(
+    agentPut('', { prompt_markdown: '# x' }),
+    agentDeps(seededStore()),
+  )
+  assert.equal(putRes.status, 422)
+})
+
+test('agent GET empty allowed_account_ids is 403', async () => {
+  const res = await handleAgentPlaybookGet(
+    agentGet('?account=gaveho_ai'),
+    agentDeps(seededStore(), { requireAgentApi: async () => scope({ accountIds: [] }) }),
+  )
+  assert.equal(res.status, 403)
 })

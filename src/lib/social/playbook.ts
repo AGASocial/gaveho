@@ -16,6 +16,7 @@ export const PLAYBOOK_STORAGE_UNAVAILABLE = 'playbook storage not available'
 
 export const PLAYBOOK_PROMPT_EMPTY_MESSAGE = 'prompt_markdown must be a non-empty string.'
 export const PLAYBOOK_PROMPT_SIZE_MESSAGE = `prompt_markdown must be ≤ ${PLAYBOOK_PROMPT_MAX_BYTES} bytes (UTF-8).`
+export const PLAYBOOK_RESERVED_UPDATED_BY = new Set(['admin', 'seed'])
 
 export type PlaybookError = { ok: false; error: string; status: number }
 
@@ -44,6 +45,13 @@ export type PlaybookWriteInput = {
   change_summary: string | null
   updated_by: string
   source_stats: Record<string, unknown> | null
+  /** When true, the RPC keeps the stored source_stats. Omitted field in the PUT body. */
+  keep_source_stats: boolean
+}
+
+export type ParsePlaybookWriteOptions = {
+  /** Agent PUTs must not impersonate reserved identities such as admin or seed. */
+  rejectReservedUpdatedBy?: boolean
 }
 
 export type PlaybookStore = {
@@ -85,15 +93,13 @@ export function isPlaybookStorageUnavailableError(
     return true
   }
   const msg = (error.message ?? '').toLowerCase()
-  return (
+  const missingTableOrFunction =
     (msg.includes('could not find') && msg.includes('function')) ||
     (msg.includes('could not find') && msg.includes('table') && msg.includes('schema cache')) ||
     (msg.includes('relation') && msg.includes('does not exist')) ||
     (msg.includes('function') && msg.includes('does not exist')) ||
-    msg.includes('gaveho_upsert_social_playbook') ||
-    msg.includes('gaveho_social_playbooks') ||
-    msg.includes('gaveho_social_playbook_history')
-  )
+    (msg.includes('table') && msg.includes('does not exist'))
+  return missingTableOrFunction
 }
 
 export function parsePlaybookPrompt(raw: unknown): { ok: true; value: string } | PlaybookError {
@@ -130,6 +136,7 @@ export function parseChangeSummary(raw: unknown): { ok: true; value: string | nu
 export function parseUpdatedBy(
   raw: unknown,
   fallback: string,
+  options: ParsePlaybookWriteOptions = {},
 ): { ok: true; value: string } | PlaybookError {
   if (raw === undefined || raw === null || raw === '') return { ok: true, value: fallback }
   if (typeof raw !== 'string') {
@@ -140,6 +147,13 @@ export function parseUpdatedBy(
     return {
       ok: false,
       error: 'updated_by must be a lowercase slug (a-z, 0-9, ., _, -), 1–64 chars, starting with a letter or digit.',
+      status: 422,
+    }
+  }
+  if (options.rejectReservedUpdatedBy && PLAYBOOK_RESERVED_UPDATED_BY.has(slug)) {
+    return {
+      ok: false,
+      error: 'updated_by cannot be a reserved value (admin, seed).',
       status: 422,
     }
   }
@@ -203,17 +217,29 @@ export function parseSourceStats(
   return { ok: true, value: JSON.parse(serialized) as Record<string, unknown> }
 }
 
+function sourceStatsOmitted(body: Record<string, unknown>): boolean {
+  return !Object.prototype.hasOwnProperty.call(body, 'source_stats')
+}
+
 export function parsePlaybookWriteBody(
   body: Record<string, unknown>,
   updatedByFallback: string,
+  options: ParsePlaybookWriteOptions = {},
 ): { ok: true; value: PlaybookWriteInput } | PlaybookError {
   const prompt = parsePlaybookPrompt(body.prompt_markdown)
   if (!prompt.ok) return prompt
   const summary = parseChangeSummary(body.change_summary)
   if (!summary.ok) return summary
-  const updatedBy = parseUpdatedBy(body.updated_by, updatedByFallback)
+  const fallback =
+    options.rejectReservedUpdatedBy && PLAYBOOK_RESERVED_UPDATED_BY.has(updatedByFallback)
+      ? 'agent'
+      : updatedByFallback
+  const updatedBy = parseUpdatedBy(body.updated_by, fallback, options)
   if (!updatedBy.ok) return updatedBy
-  const stats = parseSourceStats(body.source_stats)
+  const keepSourceStats = sourceStatsOmitted(body)
+  const stats = keepSourceStats
+    ? ({ ok: true as const, value: null })
+    : parseSourceStats(body.source_stats)
   if (!stats.ok) return stats
   return {
     ok: true,
@@ -222,6 +248,7 @@ export function parsePlaybookWriteBody(
       change_summary: summary.value,
       updated_by: updatedBy.value,
       source_stats: stats.value,
+      keep_source_stats: keepSourceStats,
     },
   }
 }
@@ -308,16 +335,19 @@ function liveStore(): PlaybookStore {
       const { data, error } = await supabaseAdmin().rpc('gaveho_upsert_social_playbook', {
         p_account_id: accountId,
         p_prompt_markdown: input.prompt_markdown,
-        p_source_stats: input.source_stats,
+        p_source_stats: input.keep_source_stats ? null : input.source_stats,
         p_change_summary: input.change_summary,
         p_updated_by: input.updated_by,
+        p_keep_source_stats: input.keep_source_stats,
       })
       if (error) {
-        if (isPlaybookStorageUnavailableError(error)) {
-          throw new PlaybookStoreError(503, PLAYBOOK_STORAGE_UNAVAILABLE)
-        }
+        // CHECK/FK/unique messages include the relation name; map those before missing-object 503s.
         if (error.code === '23514' || error.code === '22023') {
           throw new PlaybookStoreError(422, 'Playbook rejected by storage constraints.')
+        }
+        // Missing 6-arg RPC (follow-up migration not applied) is PGRST202 / 42883 → 503.
+        if (isPlaybookStorageUnavailableError(error)) {
+          throw new PlaybookStoreError(503, PLAYBOOK_STORAGE_UNAVAILABLE)
         }
         console.error('[playbook] upsert rpc:', error.message)
         throw new PlaybookStoreError(500, 'Could not save playbook.')
