@@ -229,6 +229,35 @@ test('parseAgentPatchBody rejects oversized / pollution metadata on merge patch'
   }
 })
 
+test('parseAgentPatchBody: producer / generation_context backfill and clear on any status', () => {
+  const published = { status: 'published', caption: 'x', scheduled_at: null as string | null }
+  const backfill = parseAgentPatchBody(
+    { producer: 'Karidecor', generation_context: { hook_text: 'hola' } },
+    published,
+  )
+  assert.equal(backfill.ok, true)
+  if (backfill.ok) {
+    assert.equal(backfill.hasEditableFields, false)
+    assert.deepEqual(backfill.producer, { kind: 'set', value: 'karidecor' })
+    assert.equal(backfill.generationContext.kind, 'set')
+  }
+
+  const clear = parseAgentPatchBody({ producer: null, generation_context: null }, published)
+  assert.equal(clear.ok, true)
+  if (clear.ok) {
+    assert.equal(clear.producer.kind, 'clear')
+    assert.equal(clear.generationContext.kind, 'clear')
+  }
+
+  const invalid = parseAgentPatchBody({ producer: 'NOPE!!' }, published)
+  assert.equal(invalid.ok, false)
+  if (!invalid.ok) assert.equal(invalid.status, 422)
+
+  const keyPatch = parseAgentPatchBody({ agent_key_id: 'x' }, published)
+  assert.equal(keyPatch.ok, false)
+  if (!keyPatch.ok) assert.match(keyPatch.error, /Unknown field/)
+})
+
 test('metadata-only patch is allowed conceptually on published (caller uses hasEditableFields)', () => {
   const published = { status: 'published', caption: 'x', scheduled_at: null as string | null }
   const metaOnly = parseAgentPatchBody({ metadata: { producer: 'human' } }, published)
@@ -242,6 +271,23 @@ test('metadata-only patch is allowed conceptually on published (caller uses hasE
   assert.equal(canMutateAgentPostStatus('published'), false)
   assert.equal(canMutateAgentPostStatus('publishing'), false)
   assert.equal(canMutateAgentPostStatus('failed'), false)
+})
+
+test('insights payload includes producer, creating key, and generation_context', () => {
+  const payload = {
+    media_id: 'm1',
+    media_type: 'reel',
+    metadata: { topic: 'x' },
+    producer: 'claude-reels',
+    agent_key_id: '33333333-3333-4333-8333-333333333333',
+    agent_key_name: 'GAVEHO Agent',
+    generation_context: { hook_text: 'hola', duration_sec: 28 },
+    metrics: { views: 10 },
+  }
+  assert.equal(payload.producer, 'claude-reels')
+  assert.equal(payload.agent_key_name, 'GAVEHO Agent')
+  assert.equal(payload.generation_context.hook_text, 'hola')
+  assert.ok('agent_key_id' in payload)
 })
 
 test('insights metric list uses views (not impressions/plays) and reel extras', () => {

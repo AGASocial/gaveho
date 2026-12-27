@@ -6,6 +6,12 @@ import {
   METADATA_SIZE_LIMIT_MESSAGE,
   METADATA_STORAGE_UNAVAILABLE,
 } from './post-metadata'
+import {
+  GENERATION_CONTEXT_SIZE_LIMIT_MESSAGE,
+  isProducerContextConstraintViolationError,
+  isProducerContextStorageUnavailableError,
+  PRODUCER_CONTEXT_STORAGE_UNAVAILABLE,
+} from './producer-context'
 import { type ClaimedPost, publishClaimedPost } from './store'
 import { defaultTikTokMode } from './tiktok'
 import { resolveYouTubeTitle, type YouTubeOptions } from './youtube'
@@ -17,6 +23,8 @@ export const POST_LIST_COLUMNS =
   'id,account_id,platform,caption,media_urls,media_type,cover_url,thumb_offset,share_to_feed,status,scheduled_at,published_at,published_media_id,published_permalink,error,created_at,account:gaveho_social_accounts(label,username)'
 
 export const POST_LIST_COLUMNS_WITH_METADATA = `${POST_LIST_COLUMNS},metadata`
+export const POST_LIST_PRODUCER_COLUMNS = 'producer,agent_key_id,generation_context'
+export const POST_LIST_COLUMNS_WITH_PRODUCER = `${POST_LIST_COLUMNS_WITH_METADATA},${POST_LIST_PRODUCER_COLUMNS}`
 
 export class PostError extends Error {
   constructor(readonly status: number, message: string) {
@@ -63,8 +71,6 @@ export async function enforceStoryVideoLimits(mediaUrl: string) {
 
 const BASE_POST_COLUMNS =
   'id,account_id,platform,caption,media_urls,media_type,cover_url,thumb_offset,share_to_feed,container_id,container_created_at,status,scheduled_at'
-const BASE_POST_COLUMNS_WITH_METADATA = `${BASE_POST_COLUMNS},metadata`
-
 export type CreateOptions = {
   reelWaitMs?: number
   /** YouTube resumable budget; must fit the route maxDuration (agent/cron use ~200 s). */
@@ -91,6 +97,11 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
   const queued = input.mode === 'now' && opts.enqueue
   const status = input.mode === 'draft' ? 'draft' : input.mode === 'schedule' || queued ? 'scheduled' : 'publishing'
   const hasMetadata = input.metadata != null && typeof input.metadata === 'object' && !Array.isArray(input.metadata)
+  const stampAgentKey = input.agentKeyId !== undefined
+  const hasProducer = typeof input.producer === 'string' && input.producer.length > 0
+  const hasGenerationContext =
+    input.generationContext != null && typeof input.generationContext === 'object' && !Array.isArray(input.generationContext)
+  const producerContextRequested = input.producerContextRequested === true || hasProducer || hasGenerationContext
 
   let youtubeOptions: YouTubeOptions | null = null
   if (youtube) {
@@ -123,19 +134,51 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
     last_attempt_at: status === 'publishing' ? new Date().toISOString() : null,
   }
   if (hasMetadata) row.metadata = input.metadata
+  if (stampAgentKey) row.agent_key_id = input.agentKeyId
+  if (hasProducer) row.producer = input.producer
+  if (hasGenerationContext) row.generation_context = input.generationContext
 
-  const selectCols = (withMeta: boolean) => {
-    const base = withMeta ? BASE_POST_COLUMNS_WITH_METADATA : BASE_POST_COLUMNS
+  const selectCols = (opts: { meta: boolean; producer: boolean }) => {
+    let base = BASE_POST_COLUMNS
+    if (opts.meta) base = `${base},metadata`
+    if (opts.producer) base = `${base},producer,agent_key_id,generation_context`
     if (tiktok) return `${base},tiktok_options`
     if (youtube) return `${base},youtube_options`
     return base
   }
 
+  type CreatedRow = ClaimedPost & {
+    status: string
+    scheduled_at: string | null
+    metadata?: Record<string, unknown> | null
+    producer?: string | null
+    agent_key_id?: string | null
+    generation_context?: Record<string, unknown> | null
+  }
+
   let { data: post, error } = await db
     .from('gaveho_social_posts')
     .insert(row)
-    .select(selectCols(hasMetadata))
-    .single<ClaimedPost & { status: string; scheduled_at: string | null; metadata?: Record<string, unknown> | null }>()
+    .select(selectCols({ meta: hasMetadata, producer: true }))
+    .single<CreatedRow>()
+
+  // Additive columns missing: never silently drop requested producer/generation_context.
+  // agent_key_id stamping must not break create when the column is missing.
+  if (error && isUndefinedColumnError(error)) {
+    if (producerContextRequested) {
+      throw new PostError(503, PRODUCER_CONTEXT_STORAGE_UNAVAILABLE)
+    }
+    delete row.agent_key_id
+    delete row.producer
+    delete row.generation_context
+    const retryProducer = await db
+      .from('gaveho_social_posts')
+      .insert(row)
+      .select(selectCols({ meta: hasMetadata, producer: false }))
+      .single<CreatedRow>()
+    post = retryProducer.data
+    error = retryProducer.error
+  }
 
   // Column missing: never silently drop requested metadata; posts without metadata still create.
   if (error && isUndefinedColumnError(error)) {
@@ -145,8 +188,8 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
     const retry = await db
       .from('gaveho_social_posts')
       .insert(row)
-      .select(selectCols(false))
-      .single<ClaimedPost & { status: string; scheduled_at: string | null }>()
+      .select(selectCols({ meta: false, producer: false }))
+      .single<CreatedRow>()
     post = retry.data
     error = retry.error
   }
@@ -157,6 +200,12 @@ export async function createSocialPost(input: CreatePostInput, createdBy: string
     }
     if (hasMetadata && isMetadataStorageUnavailableError(error)) {
       throw new PostError(503, METADATA_STORAGE_UNAVAILABLE)
+    }
+    if (producerContextRequested && isProducerContextConstraintViolationError(error)) {
+      throw new PostError(422, GENERATION_CONTEXT_SIZE_LIMIT_MESSAGE)
+    }
+    if (producerContextRequested && isProducerContextStorageUnavailableError(error)) {
+      throw new PostError(503, PRODUCER_CONTEXT_STORAGE_UNAVAILABLE)
     }
     throw new PostError(storyInsertErrorStatus(error, input.mediaType), storyInsertErrorMessage(error, input.mediaType))
   }
@@ -192,7 +241,7 @@ export type CreateSocialPostsDeps = {
  * succeeds or fails on its own (a failure never hides another account's success).
  * Extra accounts are always queued for the cron (no inline publish), so a request publishes inline at most
  * once and stays within the route's maxDuration. `enqueueTikTok` also queues a TikTok primary.
- * Metadata (when present) is copied onto every also_accounts row.
+ * Metadata, producer, generation_context, and agent_key_id (when present) are copied onto every also_accounts row.
  */
 export async function createSocialPosts(
   input: CreatePostInput,
@@ -232,7 +281,7 @@ export async function createSocialPosts(
       i > 0 ||
       (opts.enqueueTikTok === true && (platform === 'tiktok' || platform === 'youtube'))
     try {
-      // Spread copies metadata onto every also_accounts row (independent DB inserts).
+      // Spread copies metadata / producer context onto every also_accounts row (independent DB inserts).
       const { post, result } = await createOne({ ...input, accountId: id, alsoAccountIds: [] }, createdBy, {
         reelWaitMs: opts.reelWaitMs,
         youtubeBudgetMs: opts.youtubeBudgetMs,
@@ -267,12 +316,22 @@ export async function listSocialPosts(filter: { status?: string; accountId?: str
     if (filter.accountIds) q = q.in('account_id', filter.accountIds)
     return q
   }
-  // Prefer metadata + platform option columns; fall back when additive columns are missing.
-  let { data, error } = await run(`${POST_LIST_COLUMNS_WITH_METADATA},tiktok_options,youtube_options`)
+  // Prefer producer context + metadata + platform option columns; fall back when additive columns are missing.
+  let { data, error } = await run(`${POST_LIST_COLUMNS_WITH_PRODUCER},tiktok_options,youtube_options`)
   if (error && isUndefinedColumnError(error)) {
     const msg = (error.message ?? '').toLowerCase()
     if (msg.includes('youtube_options')) {
-      ;({ data, error } = await run(`${POST_LIST_COLUMNS_WITH_METADATA},tiktok_options`))
+      ;({ data, error } = await run(`${POST_LIST_COLUMNS_WITH_PRODUCER},tiktok_options`))
+    }
+    if (
+      error &&
+      isUndefinedColumnError(error) &&
+      (msgIncludesProducerCols(error) || !(error.message ?? '').toLowerCase().includes('youtube_options'))
+    ) {
+      ;({ data, error } = await run(`${POST_LIST_COLUMNS_WITH_METADATA},tiktok_options,youtube_options`))
+      if (error && isUndefinedColumnError(error) && (error.message ?? '').toLowerCase().includes('youtube_options')) {
+        ;({ data, error } = await run(`${POST_LIST_COLUMNS_WITH_METADATA},tiktok_options`))
+      }
     }
     if (error && isUndefinedColumnError(error) && (error.message ?? '').toLowerCase().includes('metadata')) {
       ;({ data, error } = await run(`${POST_LIST_COLUMNS},tiktok_options`))
@@ -281,6 +340,67 @@ export async function listSocialPosts(filter: { status?: string; accountId?: str
   if (error) ({ data, error } = await run(POST_LIST_COLUMNS))
   if (error) throw new PostError(500, 'Could not load posts.')
   return data as unknown as Record<string, unknown>[] | null
+}
+
+function msgIncludesProducerCols(error: { message?: string } | null | undefined): boolean {
+  const msg = (error?.message ?? '').toLowerCase()
+  return msg.includes('producer') || msg.includes('generation_context') || msg.includes('agent_key_id')
+}
+
+/** Batch-lookup agent key display names. Missing keys / table → omitted (null names). */
+export async function lookupAgentKeyNames(ids: Array<string | null | undefined>): Promise<Map<string, string>> {
+  const unique = [...new Set(ids.filter((id): id is string => typeof id === 'string' && id.length > 0))]
+  const out = new Map<string, string>()
+  if (!unique.length) return out
+  const { data, error } = await supabaseAdmin()
+    .from('gaveho_social_agent_keys')
+    .select('id,name')
+    .in('id', unique)
+  if (error) {
+    console.error('[social] agent key name lookup:', error.message)
+    return out
+  }
+  for (const row of data ?? []) {
+    if (row && typeof row.id === 'string' && typeof row.name === 'string') out.set(row.id, row.name)
+  }
+  return out
+}
+
+export async function lookupAgentKeyName(id: string | null | undefined): Promise<string | null> {
+  if (!id) return null
+  const names = await lookupAgentKeyNames([id])
+  return names.get(id) ?? null
+}
+
+/** Patch producer and/or generation_context. Null clears. Missing columns → 503. */
+export async function patchSocialPostProducerContext(
+  postId: string,
+  patch: { producer?: string | null; generation_context?: Record<string, unknown> | null },
+): Promise<{ producer: string | null; generation_context: Record<string, unknown> | null; agent_key_id: string | null }> {
+  const updates: Record<string, unknown> = {}
+  if ('producer' in patch) updates.producer = patch.producer ?? null
+  if ('generation_context' in patch) updates.generation_context = patch.generation_context ?? null
+  if (!Object.keys(updates).length) {
+    throw new PostError(422, 'No valid fields to update.')
+  }
+  const { data, error } = await supabaseAdmin()
+    .from('gaveho_social_posts')
+    .update(updates)
+    .eq('id', postId)
+    .select('producer,generation_context,agent_key_id')
+    .maybeSingle<{ producer: string | null; generation_context: Record<string, unknown> | null; agent_key_id: string | null }>()
+  if (error) {
+    if (isProducerContextConstraintViolationError(error)) {
+      throw new PostError(422, GENERATION_CONTEXT_SIZE_LIMIT_MESSAGE)
+    }
+    if (isProducerContextStorageUnavailableError(error) || isUndefinedColumnError(error)) {
+      throw new PostError(503, PRODUCER_CONTEXT_STORAGE_UNAVAILABLE)
+    }
+    console.error('[social] patch producer context:', error.message)
+    throw new PostError(500, 'Could not update producer context.')
+  }
+  if (!data) throw new PostError(404, 'Post not found.')
+  return data
 }
 
 /**

@@ -80,6 +80,10 @@ export type RendimientoPost = {
   tags: string[]
   /** Truncated metadata for list payload; full loaded on expand. */
   metadata: Record<string, unknown> | null
+  agent_key_id: string | null
+  agent_key_name: string | null
+  /** Truncated generation context for list payload; full loaded on expand. */
+  generation_context: Record<string, unknown> | null
   latest: InsightSnapshot | null
   history: InsightSnapshot[]
 }
@@ -134,6 +138,19 @@ export type FeedRendimientoAggregates = {
   byAccount: MetricAverages[]
   byWorking: WorkingGroupRow[]
   top5: FeedTopRow[]
+}
+
+export const SIN_ETIQUETA_PRODUCER = 'sin etiqueta'
+
+export type ProducerComparisonRow = {
+  producer: string
+  count: number
+  median_views: number | null
+  avg_views: number | null
+  avg_watch_time_ms: number | null
+  total_likes: number
+  total_saved: number
+  total_shares: number
 }
 
 export type StoryMetricAverages = {
@@ -196,6 +213,8 @@ export type RendimientoPayload = {
   byAccount: MetricAverages[]
   /** Precomputed “Qué está funcionando” by style (default). Client can regroup via pure helpers. */
   byWorking: WorkingGroupRow[]
+  /** Reels/posts only. Stories never enter this comparison. */
+  byProducer: ProducerComparisonRow[]
   top5: FeedTopRow[]
   /** Instagram Stories only. Empty totals/lists when the lookback has no Stories. */
   stories: StoryRendimientoStats
@@ -319,6 +338,18 @@ export function compareNullableNumber(
 function avg(nums: number[]): number | null {
   if (!nums.length) return null
   return nums.reduce((a, b) => a + b, 0) / nums.length
+}
+
+function median(nums: number[]): number | null {
+  if (!nums.length) return null
+  const sorted = [...nums].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  if (sorted.length % 2 === 1) return sorted[mid]!
+  return (sorted[mid - 1]! + sorted[mid]!) / 2
+}
+
+function sumKnown(nums: Array<number | null | undefined>): number {
+  return nums.reduce<number>((acc, n) => (n == null ? acc : acc + n), 0)
 }
 
 /**
@@ -566,6 +597,55 @@ export function buildFeedRendimientoAggregates(posts: RendimientoPost[]): FeedRe
       permalink: r.permalink,
     })),
   }
+}
+
+type ProducerAggPost = {
+  media_type?: string
+  producer: string | null
+  latest: InsightSnapshot | null
+}
+
+/**
+ * Per-producer comparison for Reels/posts. Stories are excluded.
+ * Uses latest status='ok' snapshots; null metrics are ignored in median/avg (not treated as zero).
+ * Totals sum known likes/saved/shares (missing values skipped).
+ * Null/blank producer groups as "sin etiqueta".
+ */
+export function aggregateByProducer(posts: ProducerAggPost[]): ProducerComparisonRow[] {
+  const ok = posts.filter((p) => p.latest?.status === 'ok' && p.media_type !== 'story')
+  const groups = new Map<string, ProducerAggPost[]>()
+  for (const p of ok) {
+    const key = p.producer?.trim() ? p.producer.trim() : SIN_ETIQUETA_PRODUCER
+    const list = groups.get(key) ?? []
+    list.push(p)
+    groups.set(key, list)
+  }
+
+  const rows: ProducerComparisonRow[] = [...groups.entries()].map(([producer, list]) => {
+    const views = list.map((p) => p.latest!.views).filter((n): n is number => n != null)
+    const watch = list.map((p) => p.latest!.avg_watch_time_ms).filter((n): n is number => n != null)
+    return {
+      producer,
+      count: list.length,
+      median_views: median(views),
+      avg_views: avg(views),
+      avg_watch_time_ms: avg(watch),
+      total_likes: sumKnown(list.map((p) => p.latest!.likes)),
+      total_saved: sumKnown(list.map((p) => p.latest!.saved)),
+      total_shares: sumKnown(list.map((p) => p.latest!.shares)),
+    }
+  })
+
+  rows.sort((a, b) => {
+    const av = a.median_views
+    const bv = b.median_views
+    if (av == null && bv == null) return a.producer.localeCompare(b.producer)
+    if (av == null) return 1
+    if (bv == null) return -1
+    if (bv !== av) return bv - av
+    return a.producer.localeCompare(b.producer)
+  })
+  return rows
 }
 
 export function emptyStoryRendimientoStats(): StoryRendimientoStats {

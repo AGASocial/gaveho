@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  aggregateByProducer,
   aggregateStoryWorkingGroups,
   aggregateWorkingGroups,
   buildFeedRendimientoAggregates,
@@ -13,6 +14,7 @@ import {
   isRendimientoPostId,
   mergePostContentFields,
   SIN_DATO_BUCKET,
+  SIN_ETIQUETA_PRODUCER,
   storyCaptureState,
   storyRateFromLatest,
   storyStatusLabel,
@@ -204,6 +206,9 @@ function storyPost(over: Partial<RendimientoPost> = {}): RendimientoPost {
     duration_sec: null,
     tags: [],
     metadata: null,
+    agent_key_id: null,
+    agent_key_name: null,
+    generation_context: null,
     latest: snap({ status: 'ok', views: 20, replies: 1 }),
     history: [],
     ...over,
@@ -329,6 +334,58 @@ test('buildFeedRendimientoAggregates: Stories never enter byCategory, byAccount,
     'style',
   )
   assert.equal(workingOnlyStories.length, 0)
+})
+
+test('aggregateByProducer: Reels/posts only, sin etiqueta, median/avg/watch/totals; Stories excluded', () => {
+  const rows = aggregateByProducer([
+    feedPost({
+      id: 'g1',
+      producer: 'gaveho',
+      latest: snap({ views: 100, likes: 10, saved: 2, shares: 1, avg_watch_time_ms: 4000 }),
+    }),
+    feedPost({
+      id: 'g2',
+      producer: 'gaveho',
+      latest: snap({ views: 300, likes: 20, saved: 4, shares: 3, avg_watch_time_ms: 6000 }),
+    }),
+    feedPost({
+      id: 'c1',
+      producer: 'claude-reels',
+      latest: snap({ views: 50, likes: 1, saved: 0, shares: 0, avg_watch_time_ms: 2000 }),
+    }),
+    feedPost({
+      id: 'u1',
+      producer: null,
+      latest: snap({ views: 10, likes: 1, saved: 1, shares: 1, avg_watch_time_ms: null }),
+    }),
+    storyPost({
+      id: 'story-hot',
+      producer: 'gaveho',
+      latest: snap({ views: 99999, likes: 9, saved: 9, shares: 9, avg_watch_time_ms: 9000 }),
+    }),
+    feedPost({
+      id: 'err',
+      producer: 'gaveho',
+      latest: snap({ status: 'error', views: 1, likes: 1, saved: 1, shares: 1 }),
+    }),
+  ])
+
+  assert.equal(rows.some((r) => r.count === 1 && r.median_views === 99999), false)
+  const gaveho = rows.find((r) => r.producer === 'gaveho')!
+  assert.equal(gaveho.count, 2)
+  assert.equal(gaveho.median_views, 200)
+  assert.equal(gaveho.avg_views, 200)
+  assert.equal(gaveho.avg_watch_time_ms, 5000)
+  assert.equal(gaveho.total_likes, 30)
+  assert.equal(gaveho.total_saved, 6)
+  assert.equal(gaveho.total_shares, 4)
+
+  const unlabeled = rows.find((r) => r.producer === SIN_ETIQUETA_PRODUCER)!
+  assert.equal(unlabeled.count, 1)
+  assert.equal(unlabeled.avg_watch_time_ms, null)
+
+  const storiesOnly = aggregateByProducer([storyPost({ producer: 'gaveho' })])
+  assert.equal(storiesOnly.length, 0)
 })
 
 test('buildStoryRendimientoStats: empty lookback is backward-compatible empty block', () => {

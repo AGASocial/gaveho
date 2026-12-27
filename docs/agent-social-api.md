@@ -57,6 +57,8 @@ Returns `id, label, username, platform, api_host, is_active, caption_voice, ...`
 | `mode` | `draft` \| `schedule` \| `publish_now` | default `draft` |
 | `scheduled_at` | ISO 8601 | required for `schedule`; must be at least 1 minute in the future |
 | `metadata` | object | optional producer metadata (see [Post metadata](#post-metadata)); copied to every `also_accounts` post |
+| `producer` | string | producer slug (`gaveho`, `claude-reels`, `cadenza-videos`, `karidecor`, `manual`, …). See [Producer and generation context](#producer-and-generation-context). |
+| `generation_context` | object | creative/prompt context used to generate the post (alias `prompts`). Copied to every `also_accounts` post. |
 
 ```bash
 # Draft from a URL
@@ -78,10 +80,10 @@ curl -s -X POST "$GAVEHO/api/agent/social/posts" \
 
 Responses:
 
-- `201`: `{ id, account, status, scheduled_at, media_urls, metadata }`. When the post is published, the response also has `permalink` and `media_id`.
+- `201`: `{ id, account, status, scheduled_at, media_urls, metadata, producer, generation_context }`. When the post is published, the response also has `permalink` and `media_id`.
 - `502`: publishing failed. The response has `status: "failed"` and `error`.
-- `422`: validation error (including invalid `metadata`).
-- `503`: `metadata` was sent but metadata storage is not available yet.
+- `422`: validation error (including invalid `metadata`, `producer`, or `generation_context`).
+- `503`: `metadata`, `producer`, or `generation_context` was sent but that storage is not available yet.
 - `403`: the API key is not allowed to use that account.
 - `404`: unknown account.
 
@@ -248,7 +250,67 @@ curl -s "$GAVEHO/api/agent/social/posts?status=published&account=gaveho_ai&limit
 
 `status` can be one of `draft, scheduled, publishing, published, failed`. `limit` defaults to 20 (max 100).
 
-Each post includes `metadata` (`null` when none). **LIST only:** long string fields (e.g. `script`, `notes`, `hook`) are truncated to ~500 characters, and `metadata_truncated` is `true` when any field was shortened. Full metadata is returned on create/PATCH responses and on `GET …/insights` (there is no separate GET-by-id).
+Each post includes `metadata` (`null` when none), `producer`, `generation_context`, and the creating key name when known. **LIST only:** long string fields (e.g. `script`, `notes`, `hook`) are truncated to ~500 characters, and `metadata_truncated` / `generation_context_truncated` are `true` when any field was shortened. Full metadata and generation context are returned on create/PATCH responses and on `GET …/insights` (there is no separate GET-by-id).
+
+## Producer and generation context
+
+Every agent (GAVEHO, Claude, Cadenza Videos, Karidecor, and manual posts) **must send** `producer` and `generation_context` when calling `POST /api/agent/social/posts`. That is how views and retention can be compared by producer, hook, voice, pacing, and visual style.
+
+`producer` is a lowercase slug: letters, digits, `.`, `_`, `-`; max 64 characters; must start with a letter or digit. Examples: `gaveho`, `claude-reels`, `cadenza-videos`, `karidecor`, `manual`. Invalid values return `422`. The producer is **not** inferred from the API key name (GAVEHO and Claude currently share a key). Each created post is also stamped with the creating key (legacy env key → no key id).
+
+`generation_context` is a plain JSON object, ≤ **100 KB** serialized UTF-8, nesting depth ≤ 8. Alias: top-level `prompts`. Extra keys are allowed. Documented optional fields:
+
+| field | type | notes |
+| --- | --- | --- |
+| `script` | string | full script / voiceover |
+| `script_prompt` | string | prompt used to write the script |
+| `image_prompts` | string[] | image / scene prompts |
+| `visual_style` | string | e.g. `clay-3d`, `talking-head` |
+| `voice` | string or `{ provider, voice_id, voice_name, model, speed }` | TTS voice |
+| `music_style` | string | bed / mood |
+| `sfx` | string or string[] | sound design |
+| `model` | string | generation model |
+| `hook_text` | string | opening hook |
+| `cta_text` | string | call to action |
+| `duration_sec` | number ≥ 0 | length in seconds |
+| `scene_count` | number ≥ 0 | scene count |
+| `words_per_sec` | number ≥ 0 | pacing |
+| `subtitle_style` | string | caption / subtitle look |
+| `notes` | string | internal notes |
+
+**Fallbacks (backwards compatible):** if top-level `producer` is omitted, `metadata.producer` is used when it is a non-empty string (normalized to a slug: lowercase, spaces → `-`). If top-level `generation_context` is omitted, `prompts` is used; otherwise `metadata.generation_context` or `metadata.prompts` when those are objects. If `prompts` is an array of strings, it is stored as `{ "image_prompts": [ … ] }`.
+
+`PATCH /api/agent/social/posts/{id}` can backfill `producer` and `generation_context` on **any** status (same validation). `producer: null` or `generation_context: null` clears that field. The creating key is never changed via PATCH.
+
+`GET /api/agent/social/posts/{id}/insights` returns `producer`, the creating key id and name, and the full `generation_context` (not truncated).
+
+```bash
+curl -s -X POST "$GAVEHO/api/agent/social/posts" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{
+    "account":"gaveho_ai",
+    "caption":"…",
+    "type":"reel",
+    "media_path":"agent/…/clip.mp4",
+    "mode":"draft",
+    "producer":"claude-reels",
+    "generation_context":{
+      "script":"Imagina esto…",
+      "script_prompt":"Write a 25s Spanish reel hook about…",
+      "image_prompts":["clay 3d city at dusk","close-up of the host"],
+      "visual_style":"clay-3d",
+      "voice":{"provider":"elevenlabs","voice_id":"daniel","voice_name":"Daniel","model":"eleven_multilingual_v2","speed":1.0},
+      "music_style":"pulse-low",
+      "model":"studio-v1",
+      "hook_text":"Imagina esto",
+      "cta_text":"Sígueme para la parte 2",
+      "duration_sec":28,
+      "scene_count":6,
+      "words_per_sec":2.4,
+      "subtitle_style":"bold-center"
+    }
+  }'
+```
 
 ## Post metadata
 
@@ -312,9 +374,11 @@ curl -s -X POST "$GAVEHO/api/agent/social/posts" \
 | `status` | `draft` \| `scheduled` | Pause (`draft`) or schedule a draft. Only on `draft` / `scheduled`. |
 | `metadata` | object or `null` | Allowed on **any** status (including `published` / `publishing` / `failed`) so you can backfill. See semantics below. |
 | `metadata_replace` | boolean | Only with `metadata`. When `true`, replace the whole object instead of merging. |
+| `producer` | string or `null` | Backfill or clear the producer slug. Any status. |
+| `generation_context` | object or `null` | Backfill or clear generation/prompt context (alias `prompts`). Any status. |
 
 **Editable fields** (`caption`, `scheduled_at`, `status`) only work on `draft` or `scheduled`. On
-`publishing` / `published` / `failed`, sending those fields returns `409`. A **metadata-only** PATCH
+`publishing` / `published` / `failed`, sending those fields returns `409`. A **metadata / producer / generation_context-only** PATCH
 on those statuses succeeds (and is independent of publisher claim races).
 
 **Metadata semantics:**
@@ -366,14 +430,19 @@ curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
 curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
   -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
   -d '{"metadata":null}'
+
+# Backfill producer + generation context on a published post
+curl -s -X PATCH "$GAVEHO/api/agent/social/posts/{id}" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"producer":"claude-reels","generation_context":{"hook_text":"Imagina esto","duration_sec":28}}'
 ```
 
 Responses:
 
-- `200`: `{ id, account_id, status, caption, scheduled_at, media_urls, media_type, metadata, ... }`. The updated post.
+- `200`: `{ id, account_id, status, caption, scheduled_at, media_urls, media_type, metadata, producer, generation_context, ... }`. The updated post.
 - `409`: Editable fields on a non-editable status, or post picked up by the scheduler during an editable PATCH.
-- `422`: Validation error (e.g. caption too long, scheduled_at in the past, bad metadata).
-- `503`: Metadata write requested but storage is not available yet.
+- `422`: Validation error (e.g. caption too long, scheduled_at in the past, bad metadata / producer / generation_context).
+- `503`: Metadata or producer-context write requested but storage is not available yet.
 - `403`: The API key is not allowed to access that post.
 - `404`: Post not found.
 
@@ -402,7 +471,7 @@ Responses:
 `GET /api/agent/social/posts/{id}/insights`
 
 Fetch Instagram insights for a published post via the Instagram Graph API.
-The JSON also includes `metadata` (`null` when none).
+The JSON also includes `metadata` (`null` when none), `producer`, the creating key id and name, and the full `generation_context`.
 
 **Requirements:**
 - Post must be `published`
@@ -434,6 +503,14 @@ Response `200`:
 {
   "media_id": "17895695668004550",
   "media_type": "reel",
+  "producer": "claude-reels",
+  "agent_key_name": "GAVEHO Agent",
+  "generation_context": {
+    "hook_text": "Imagina esto",
+    "cta_text": "Sígueme para la parte 2",
+    "visual_style": "clay-3d",
+    "duration_sec": 28
+  },
   "metadata": {
     "producer": "gaveho-bot",
     "style": "clay-3d",
@@ -455,7 +532,7 @@ Response `200`:
 }
 ```
 
-`metadata` is the full stored object (`null` when none) — not truncated like the list endpoint.
+`metadata` and `generation_context` are the full stored objects (`null` when none) — not truncated like the list endpoint.
 
 Error responses:
 

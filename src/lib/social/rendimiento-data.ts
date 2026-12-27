@@ -15,6 +15,13 @@ import {
 } from './insights-sync'
 import { normalizeMetadataForDisplay, truncateMetadataForList } from './post-metadata'
 import {
+  asGenerationContext,
+  effectiveProducer,
+  truncateGenerationContextForList,
+} from './producer-context'
+import { lookupAgentKeyNames } from './posts'
+import {
+  aggregateByProducer,
   buildFeedRendimientoAggregates,
   buildStoryRendimientoStats,
   isRendimientoPostId,
@@ -301,6 +308,8 @@ export async function loadContentLogsForPermalinks(
   return logs
 }
 
+const RENDIMIENTO_POST_COLS_PRODUCER =
+  'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,published_media_id,story_metrics_finalized_at,status,metadata,producer,agent_key_id,generation_context'
 const RENDIMIENTO_POST_COLS_FULL =
   'id,account_id,platform,media_type,media_urls,cover_url,thumbnail_url,caption,published_at,published_permalink,published_media_id,story_metrics_finalized_at,status,metadata'
 const RENDIMIENTO_POST_COLS_THUMB =
@@ -328,12 +337,18 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       .select('id,username,label,platform,is_active')
       .eq('is_active', true)
       .order('username'),
-    postsQuery(RENDIMIENTO_POST_COLS_FULL),
+    postsQuery(RENDIMIENTO_POST_COLS_PRODUCER),
   ])
 
   let posts = postsPrimary.data
   let postsErr = postsPrimary.error
-  // Additive column race: retry without metadata / thumbnail_url so the dashboard does not go blank.
+  // Additive column race: retry without producer / metadata / thumbnail_url so the dashboard does not go blank.
+  if (postsErr && isUndefinedColumnError(postsErr)) {
+    console.warn('[rendimiento] producer context columns missing; loading posts without them')
+    const retry = await postsQuery(RENDIMIENTO_POST_COLS_FULL)
+    posts = retry.data
+    postsErr = retry.error
+  }
   if (postsErr && isUndefinedColumnError(postsErr)) {
     const msg = (postsErr.message ?? '').toLowerCase()
     if (msg.includes('metadata')) {
@@ -368,12 +383,16 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     story_metrics_finalized_at?: string | null
     status: string
     metadata?: Record<string, unknown> | null
+    producer?: string | null
+    agent_key_id?: string | null
+    generation_context?: Record<string, unknown> | null
   }
   const accountList = accounts ?? []
   const postList = (posts ?? []) as unknown as RendimientoPostRow[]
   // Bound to loaded posts only — never an unbounded content_log scan (PostgREST max_rows).
   const contentLogs = await loadContentLogsForPermalinks(postList.map((p) => p.published_permalink))
   const accountById = new Map(accountList.map((a) => [a.id, a]))
+  const keyNames = await lookupAgentKeyNames(postList.map((p) => p.agent_key_id ?? null))
 
   const postIds = postList.map((p) => p.id)
   const latestByPost = new Map<string, InsightSnapshot>()
@@ -441,13 +460,16 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
       summary: merged.summary,
       notes: merged.notes,
       blog_url: merged.blog_url,
-      producer: merged.producer,
+      producer: effectiveProducer(p.producer, rawMeta) ?? merged.producer,
       style: merged.style,
       series: merged.series,
       duration_sec: merged.duration_sec,
       tags: merged.tags,
       // Truncated for list payload; full metadata via insights-history expand.
       metadata: truncateMetadataForList(rawMeta).metadata,
+      agent_key_id: p.agent_key_id ?? null,
+      agent_key_name: p.agent_key_id ? (keyNames.get(p.agent_key_id) ?? null) : null,
+      generation_context: truncateGenerationContextForList(asGenerationContext(p.generation_context)).generation_context,
       latest,
       // History lazy-loaded via GET /api/admin/social/insights-history
       history: [],
@@ -473,6 +495,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
   }
 
   const { byCategory, byAccount, byWorking, top5 } = buildFeedRendimientoAggregates(rendimientoPosts)
+  const byProducer = aggregateByProducer(rendimientoPosts)
   const stories = buildStoryRendimientoStats(rendimientoPosts)
 
   const categories = [
@@ -500,6 +523,7 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
     byCategory,
     byAccount,
     byWorking,
+    byProducer,
     top5,
     stories,
     accounts: accountList.map((a) => ({
@@ -521,17 +545,57 @@ export async function loadRendimientoData(): Promise<RendimientoPayload> {
 export async function loadPostMetadata(
   postId: string,
 ): Promise<Record<string, unknown> | null> {
-  if (!isRendimientoPostId(postId)) return null
-  const db = supabaseAdmin()
-  const { data, error } = await db
-    .from('gaveho_social_posts')
-    .select('metadata')
-    .eq('id', postId)
-    .maybeSingle<{ metadata: Record<string, unknown> | null }>()
-  if (error) {
-    if (isUndefinedColumnError(error)) return null
-    console.error('[rendimiento] post metadata:', error.message)
-    return null
+  const ctx = await loadPostProductionContext(postId)
+  return ctx.metadata
+}
+
+export type PostProductionContext = {
+  metadata: Record<string, unknown> | null
+  producer: string | null
+  agent_key_id: string | null
+  agent_key_name: string | null
+  generation_context: Record<string, unknown> | null
+}
+
+/** Full producer + generation_context for Rendimiento expand (plain objects, never HTML). */
+export async function loadPostProductionContext(postId: string): Promise<PostProductionContext> {
+  const empty: PostProductionContext = {
+    metadata: null,
+    producer: null,
+    agent_key_id: null,
+    agent_key_name: null,
+    generation_context: null,
   }
-  return normalizeMetadataForDisplay(data?.metadata ?? null)
+  if (!isRendimientoPostId(postId)) return empty
+  const db = supabaseAdmin()
+  const query = (cols: string) =>
+    db.from('gaveho_social_posts').select(cols).eq('id', postId).maybeSingle()
+
+  let { data, error } = await query('metadata,producer,agent_key_id,generation_context')
+  if (error && isUndefinedColumnError(error)) {
+    const retry = await query('metadata')
+    data = retry.data
+    error = retry.error
+  }
+  if (error) {
+    if (isUndefinedColumnError(error)) return empty
+    console.error('[rendimiento] post production context:', error.message)
+    return empty
+  }
+  const row = (data ?? null) as {
+    metadata?: Record<string, unknown> | null
+    producer?: string | null
+    agent_key_id?: string | null
+    generation_context?: Record<string, unknown> | null
+  } | null
+  const metadata = normalizeMetadataForDisplay(row?.metadata ?? null)
+  const agentKeyId = row?.agent_key_id ?? null
+  const names = await lookupAgentKeyNames([agentKeyId])
+  return {
+    metadata,
+    producer: effectiveProducer(row?.producer, metadata),
+    agent_key_id: agentKeyId,
+    agent_key_name: agentKeyId ? (names.get(agentKeyId) ?? null) : null,
+    generation_context: asGenerationContext(row?.generation_context),
+  }
 }

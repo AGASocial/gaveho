@@ -3,6 +3,7 @@ import { noStoreHeaders } from '@/lib/admin/auth'
 import { requireAgentApi } from '@/lib/social/agent-auth'
 import { agentPostAccessError, isValidAgentPostId } from '@/lib/social/agent-post-edit'
 import { getInstagramInsights, mapInsightsError } from '@/lib/social/instagram-insights'
+import { lookupAgentKeyName } from '@/lib/social/posts'
 import { isUndefinedColumnError } from '@/lib/supabase-errors'
 import { supabaseAdmin } from '@/lib/supabase'
 
@@ -18,15 +19,25 @@ type PostRow = {
   media_type: string
   published_media_id: string | null
   metadata?: Record<string, unknown> | null
+  producer?: string | null
+  agent_key_id?: string | null
+  generation_context?: Record<string, unknown> | null
 }
 
 async function getPost(postId: string): Promise<{ ok: true; post: PostRow | null } | { ok: false }> {
   try {
     let { data, error } = await supabaseAdmin()
       .from('gaveho_social_posts')
-      .select('id,account_id,status,platform,media_type,published_media_id,metadata')
+      .select('id,account_id,status,platform,media_type,published_media_id,metadata,producer,agent_key_id,generation_context')
       .eq('id', postId)
       .maybeSingle<PostRow>()
+    if (error && isUndefinedColumnError(error)) {
+      ;({ data, error } = await supabaseAdmin()
+        .from('gaveho_social_posts')
+        .select('id,account_id,status,platform,media_type,published_media_id,metadata')
+        .eq('id', postId)
+        .maybeSingle<PostRow>())
+    }
     if (error && isUndefinedColumnError(error)) {
       ;({ data, error } = await supabaseAdmin()
         .from('gaveho_social_posts')
@@ -73,10 +84,24 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   }
 
   const metadata = 'metadata' in post ? (post.metadata ?? null) : null
+  const producer = post.producer ?? null
+  const agentKeyId = post.agent_key_id ?? null
+  const generationContext = post.generation_context ?? null
+  const agentKeyName = await lookupAgentKeyName(agentKeyId)
 
   try {
     const insights = await getInstagramInsights(post.account_id, post.published_media_id, post.media_type)
-    return NextResponse.json({ ...insights, metadata }, { headers: noStoreHeaders })
+    return NextResponse.json(
+      {
+        ...insights,
+        metadata,
+        producer,
+        agent_key_id: agentKeyId,
+        agent_key_name: agentKeyName,
+        generation_context: generationContext,
+      },
+      { headers: noStoreHeaders },
+    )
   } catch (error) {
     const mapped = mapInsightsError(error)
     return err(mapped.status, mapped.error)
