@@ -34,6 +34,38 @@ curl -sS "$GAVEHO/admin/agent.md" -H "Authorization: Bearer $GAVEHO_KEY" -o agen
 
 Base path for JSON APIs: `/api/agent/…`. All agent calls use the same Bearer key.
 
+## Live creative playbook (single source of truth)
+
+Every content agent — **GAVEHO**, **Claude Reels**, **Cadenza Videos**, and **Karidecor** — must fetch the live playbook for the target account **before writing any script or generating any video**. Inject that prompt into creative generation. When it conflicts with older static style notes on creative choices (hooks, topics, pacing, captions), the live playbook wins.
+
+Account scoping still applies: a key that is not allowed to use that account gets `403`. Missing playbook → `404`. Fetch it again before each video; do not cache a stale copy.
+
+```bash
+# JSON (default)
+curl -sS "$GAVEHO/api/agent/social/playbook?account=gaveho_ai" \
+  -H "Authorization: Bearer $GAVEHO_KEY"
+
+# Markdown body only (headers: X-Playbook-Version, X-Playbook-Updated-At)
+curl -sS "$GAVEHO/api/agent/social/playbook?account=gaveho_ai&format=markdown" \
+  -H "Authorization: Bearer $GAVEHO_KEY"
+```
+
+`account` is a username (`gaveho_ai`, `@` optional) or account id. JSON includes `version`, `updated_at`, `updated_by`, `change_summary`, `prompt_markdown`, and `source_stats`.
+
+After publishing, keep sending `producer` and `generation_context` on `POST /api/agent/social/posts` so the next stats cycle can improve the playbook.
+
+To publish a new playbook version (increments `version` and stores history):
+
+```bash
+curl -sS -X PUT "$GAVEHO/api/agent/social/playbook?account=gaveho_ai" \
+  -H "Authorization: Bearer $GAVEHO_KEY" -H 'content-type: application/json' \
+  -d '{"prompt_markdown":"# Playbook…","change_summary":"Updated after weekly stats"}'
+```
+
+`prompt_markdown` is required (non-empty, ≤ 50 KB UTF-8). Optional: `change_summary` (≤ 500 chars), `updated_by` (slug, ≤ 64; reserved values `admin` and `seed` are rejected), `source_stats` (JSON object, ≤ 32 KB). `account` may be in the query or the body.
+
+Omitting `source_stats` keeps the previously stored object. Sending `"source_stats": null` clears it. Sending a JSON object replaces it.
+
 ## What each scope allows
 
 | Capability | How it is granted | Allows |

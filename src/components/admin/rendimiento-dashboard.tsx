@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge'
 import { Loader2, RefreshCw, ExternalLink, ChevronDown, ChevronRight, ImageOff } from 'lucide-react'
 import { isHttpsUrl, isSafeHttpUrl } from '@/lib/blog/sanitize'
 import { selectRendimientoThumb } from '@/lib/social/post-thumbnails'
+import { RendimientoPlaybook } from '@/components/admin/rendimiento-playbook'
 import {
   aggregateByProducer,
   aggregateStoryWorkingGroups,
@@ -607,6 +608,8 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
         </Button>
         {message && <p className="text-sm text-muted-foreground flex-1 min-w-[12rem]">{message}</p>}
       </div>
+
+      <RendimientoPlaybook accounts={data.accounts} accountFilter={accountFilter} />
 
       {data.banners.length > 0 && (
         <div className="space-y-2">
