@@ -28,6 +28,10 @@ function baseInput(overrides: Partial<CreatePostInput> = {}): CreatePostInput {
     youtube: null,
     alsoAccountIds: [ALSO],
     metadata: META,
+    agentKeyId: '33333333-3333-4333-8333-333333333333',
+    producer: 'claude-reels',
+    generationContext: { hook_text: 'hola', image_prompts: ['a'] },
+    producerContextRequested: true,
     ...overrides,
   }
 }
@@ -52,6 +56,9 @@ test('createSocialPosts copies metadata onto every also_accounts insert (mocked 
         status: 'draft',
         scheduled_at: null,
         metadata: input.metadata ?? null,
+        producer: input.producer ?? null,
+        agent_key_id: input.agentKeyId ?? null,
+        generation_context: input.generationContext ?? null,
       } as Awaited<ReturnType<CreateSocialPostFn>>['post'],
       result: null,
     }
@@ -70,6 +77,12 @@ test('createSocialPosts copies metadata onto every also_accounts insert (mocked 
   assert.equal(calls.length, 2)
   assert.deepEqual(calls[0].metadata, META)
   assert.deepEqual(calls[1].metadata, META)
+  assert.equal(calls[0].producer, 'claude-reels')
+  assert.equal(calls[1].producer, 'claude-reels')
+  assert.equal(calls[0].agentKeyId, '33333333-3333-4333-8333-333333333333')
+  assert.equal(calls[1].agentKeyId, '33333333-3333-4333-8333-333333333333')
+  assert.deepEqual(calls[0].generationContext, { hook_text: 'hola', image_prompts: ['a'] })
+  assert.deepEqual(calls[1].generationContext, { hook_text: 'hola', image_prompts: ['a'] })
   assert.equal(calls[0].accountId, PRIMARY)
   assert.equal(calls[1].accountId, ALSO)
   assert.deepEqual(calls[0].alsoAccountIds, [])

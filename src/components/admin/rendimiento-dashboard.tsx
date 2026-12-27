@@ -9,6 +9,7 @@ import { Loader2, RefreshCw, ExternalLink, ChevronDown, ChevronRight, ImageOff }
 import { isHttpsUrl, isSafeHttpUrl } from '@/lib/blog/sanitize'
 import { selectRendimientoThumb } from '@/lib/social/post-thumbnails'
 import {
+  aggregateByProducer,
   aggregateStoryWorkingGroups,
   aggregateWorkingGroups,
   chicagoDateKey,
@@ -16,6 +17,7 @@ import {
   displayMediaType,
   formatChicago,
   formatWatchSeconds,
+  isFeedRendimientoPost,
   isStoryRendimientoPost,
   storyCaptureState,
   storyStatusLabel,
@@ -245,6 +247,93 @@ function prettyMetaValue(v: unknown, max = 400): string {
   }
 }
 
+function voiceLabel(voice: unknown): string | null {
+  if (typeof voice === 'string' && voice.trim()) return voice
+  if (voice && typeof voice === 'object' && !Array.isArray(voice)) {
+    const v = voice as Record<string, unknown>
+    const parts = [v.provider, v.voice_name, v.voice_id, v.model, v.speed]
+      .filter((x) => x != null && String(x).trim())
+      .map((x) => String(x))
+    return parts.length ? parts.join(' · ') : prettyMetaValue(voice, 200)
+  }
+  return null
+}
+
+function ProductionDetailPanel({
+  producer,
+  agentKeyName,
+  generationContext,
+  metadata,
+}: {
+  producer: string | null | undefined
+  agentKeyName: string | null | undefined
+  generationContext: Record<string, unknown> | null | undefined
+  metadata: Record<string, unknown> | null | undefined
+}) {
+  const ctx = generationContext && typeof generationContext === 'object' ? generationContext : null
+  const imagePrompts = Array.isArray(ctx?.image_prompts)
+    ? ctx!.image_prompts.filter((p): p is string => typeof p === 'string')
+    : []
+  const row = (label: string, value: ReactNode) => (
+    <div className="grid grid-cols-[7.5rem_1fr] gap-2 text-xs py-0.5">
+      <span className="text-muted-foreground">{label}</span>
+      <div className="min-w-0 break-words whitespace-pre-wrap">{value}</div>
+    </div>
+  )
+  const hasProduction =
+    Boolean(producer) ||
+    Boolean(agentKeyName) ||
+    Boolean(ctx && Object.keys(ctx).length > 0)
+
+  return (
+    <div className="space-y-2 max-w-2xl">
+      <p className="text-xs font-medium">Ver prompts / producción</p>
+      <div className="flex flex-wrap gap-1 items-center">
+        <MetaBadge>{producer?.trim() ? producer : 'sin etiqueta'}</MetaBadge>
+        {agentKeyName && <span className="text-xs text-muted-foreground">{agentKeyName}</span>}
+      </div>
+      {!hasProduction && !metadata && (
+        <p className="text-xs text-muted-foreground">Sin datos de producción.</p>
+      )}
+      {ctx && (
+        <div className="space-y-1">
+          {typeof ctx.hook_text === 'string' && row('Hook', ctx.hook_text)}
+          {typeof ctx.cta_text === 'string' && row('CTA', ctx.cta_text)}
+          {voiceLabel(ctx.voice) && row('Voz', voiceLabel(ctx.voice))}
+          {(ctx.duration_sec != null || ctx.scene_count != null || ctx.words_per_sec != null) &&
+            row(
+              'Ritmo',
+              [
+                typeof ctx.duration_sec === 'number' ? `${ctx.duration_sec}s` : null,
+                typeof ctx.scene_count === 'number' ? `${ctx.scene_count} escenas` : null,
+                typeof ctx.words_per_sec === 'number' ? `${ctx.words_per_sec} pal/s` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || '—',
+            )}
+          {typeof ctx.visual_style === 'string' && row('Estilo visual', ctx.visual_style)}
+          {typeof ctx.subtitle_style === 'string' && row('Subtítulos', ctx.subtitle_style)}
+          {typeof ctx.model === 'string' && row('Modelo', ctx.model)}
+          {typeof ctx.music_style === 'string' && row('Música', ctx.music_style)}
+          {typeof ctx.script === 'string' && row('Script', ctx.script)}
+          {typeof ctx.script_prompt === 'string' && row('Prompt script', ctx.script_prompt)}
+          {imagePrompts.length > 0 &&
+            row(
+              'Prompts imagen',
+              <ul className="list-disc list-inside space-y-0.5">
+                {imagePrompts.map((p, i) => (
+                  <li key={i}>{p}</li>
+                ))}
+              </ul>,
+            )}
+          {typeof ctx.notes === 'string' && row('Notas', ctx.notes)}
+        </div>
+      )}
+      <MetadataDetailPanel metadata={metadata} />
+    </div>
+  )
+}
+
 function MetadataDetailPanel({
   metadata,
 }: {
@@ -330,6 +419,16 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   const [expanded, setExpanded] = useState<string | null>(null)
   const [historyByPost, setHistoryByPost] = useState<Record<string, InsightSnapshot[]>>({})
   const [fullMetaByPost, setFullMetaByPost] = useState<Record<string, Record<string, unknown> | null>>({})
+  const [productionByPost, setProductionByPost] = useState<
+    Record<
+      string,
+      {
+        producer: string | null
+        agent_key_name: string | null
+        generation_context: Record<string, unknown> | null
+      }
+    >
+  >({})
   const [historyLoading, setHistoryLoading] = useState<string | null>(null)
   const [historyError, setHistoryError] = useState<string | null>(null)
   /** Generation + AbortController so a fast A→B expand does not clear B's loading or set A's error. */
@@ -347,7 +446,7 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
     }
     setExpanded(postId)
     setHistoryError(null)
-    if (historyByPost[postId] && postId in fullMetaByPost) return
+    if (historyByPost[postId] && postId in fullMetaByPost && postId in productionByPost) return
 
     historyAbortRef.current?.abort()
     const ac = new AbortController()
@@ -362,12 +461,23 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
       const body = (await res.json().catch(() => ({}))) as {
         history?: InsightSnapshot[]
         metadata?: Record<string, unknown> | null
+        producer?: string | null
+        agent_key_name?: string | null
+        generation_context?: Record<string, unknown> | null
         error?: string
       }
       if (gen !== historyFetchGen.current) return
       if (!res.ok) throw new Error(body.error ?? 'Error al cargar historial')
       setHistoryByPost((prev) => ({ ...prev, [postId]: body.history ?? [] }))
       setFullMetaByPost((prev) => ({ ...prev, [postId]: body.metadata ?? null }))
+      setProductionByPost((prev) => ({
+        ...prev,
+        [postId]: {
+          producer: body.producer ?? null,
+          agent_key_name: body.agent_key_name ?? null,
+          generation_context: body.generation_context ?? null,
+        },
+      }))
     } catch (e) {
       if (gen !== historyFetchGen.current) return
       if (e instanceof DOMException && e.name === 'AbortError') return
@@ -469,6 +579,10 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
   ])
 
   const workingRows = useMemo(() => aggregateWorkingGroups(filtered, workingBy), [workingBy, filtered])
+  const producerRows = useMemo(
+    () => aggregateByProducer(filtered.filter(isFeedRendimientoPost)),
+    [filtered],
+  )
   const storyWorkingRows = useMemo(
     () => aggregateStoryWorkingGroups(filtered.filter(isStoryRendimientoPost), storyWorkingBy),
     [storyWorkingBy, filtered],
@@ -568,6 +682,55 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
               </li>
             ))}
           </ol>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm font-medium">Por productor · Reels y posts</CardTitle>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Comparación por productor (Stories no entran). Respeta los filtros de cuenta y fecha.
+            Retención = tiempo medio de visualización.
+          </p>
+        </CardHeader>
+        <CardContent className="text-xs">
+          {producerRows.length === 0 && <p className="text-muted-foreground">Sin datos aún.</p>}
+          {producerRows.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="text-left text-muted-foreground">
+                  <tr>
+                    <th className="pr-3 py-1">Productor</th>
+                    <th className="pr-3 py-1">Posts</th>
+                    <th className="pr-3 py-1">Mediana de vistas</th>
+                    <th className="pr-3 py-1">Promedio de vistas</th>
+                    <th className="pr-3 py-1">Retención promedio</th>
+                    <th className="pr-3 py-1">Likes</th>
+                    <th className="pr-3 py-1">Guardados</th>
+                    <th className="pr-3 py-1">Compartidos</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {producerRows.map((r) => (
+                    <tr key={r.producer} className="border-t border-border/40">
+                      <td className="pr-3 py-1 font-medium">{r.producer}</td>
+                      <td className="pr-3 py-1">{r.count}</td>
+                      <td className="pr-3 py-1">
+                        <MetricCell value={r.median_views != null ? Math.round(r.median_views) : null} />
+                      </td>
+                      <td className="pr-3 py-1">
+                        <MetricCell value={r.avg_views != null ? Math.round(r.avg_views) : null} />
+                      </td>
+                      <td className="pr-3 py-1 whitespace-nowrap">{formatWatchSeconds(r.avg_watch_time_ms)}</td>
+                      <td className="pr-3 py-1"><MetricCell value={r.total_likes} /></td>
+                      <td className="pr-3 py-1"><MetricCell value={r.total_saved} /></td>
+                      <td className="pr-3 py-1"><MetricCell value={r.total_shares} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -1146,7 +1309,12 @@ export function RendimientoDashboard({ data }: { data: RendimientoPayload }) {
                               </tbody>
                             </table>
                           </div>
-                          <MetadataDetailPanel
+                          <ProductionDetailPanel
+                            producer={productionByPost[p.id]?.producer ?? p.producer}
+                            agentKeyName={productionByPost[p.id]?.agent_key_name ?? p.agent_key_name}
+                            generationContext={
+                              productionByPost[p.id]?.generation_context ?? p.generation_context
+                            }
                             metadata={
                               fullMetaByPost[p.id] !== undefined
                                 ? fullMetaByPost[p.id]

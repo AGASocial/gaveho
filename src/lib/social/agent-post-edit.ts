@@ -1,11 +1,24 @@
 import { scopeAllows, type AgentScope } from './agent-keys'
 import { validateMetadata } from './post-metadata'
+import {
+  parsePatchGenerationContext,
+  parsePatchProducer,
+  type PatchGenerationContextOp,
+  type PatchProducerOp,
+} from './producer-context'
 import { MAX_CAPTION } from './validation'
 
 export const AGENT_POST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const PATCH_EDITABLE_FIELDS = new Set(['caption', 'scheduled_at', 'status'])
-const PATCH_ALLOWED_FIELDS = new Set([...PATCH_EDITABLE_FIELDS, 'metadata', 'metadata_replace'])
+const PATCH_ALLOWED_FIELDS = new Set([
+  ...PATCH_EDITABLE_FIELDS,
+  'metadata',
+  'metadata_replace',
+  'producer',
+  'generation_context',
+  'prompts',
+])
 
 export type EditablePost = {
   status: string
@@ -26,7 +39,14 @@ export type MetadataPatchOp =
   | { kind: 'replace'; value: Record<string, unknown> }
 
 export type ParsedAgentPatch =
-  | { ok: true; updates: PatchUpdates; metadata: MetadataPatchOp | null; hasEditableFields: boolean }
+  | {
+      ok: true
+      updates: PatchUpdates
+      metadata: MetadataPatchOp | null
+      producer: PatchProducerOp
+      generationContext: PatchGenerationContextOp
+      hasEditableFields: boolean
+    }
   | { ok: false; status: number; error: string }
 
 export function isValidAgentPostId(id: string): boolean {
@@ -161,7 +181,17 @@ export function parseAgentPatchBody(
     }
   }
 
-  if (!hasEditableFields && !metadata) {
+  const producerParsed = parsePatchProducer(raw)
+  if (!producerParsed.ok) return { ok: false, status: 422, error: producerParsed.error }
+  const generationParsed = parsePatchGenerationContext(raw)
+  if (!generationParsed.ok) return { ok: false, status: 422, error: generationParsed.error }
+
+  if (
+    !hasEditableFields &&
+    !metadata &&
+    producerParsed.op.kind === 'absent' &&
+    generationParsed.op.kind === 'absent'
+  ) {
     return { ok: false, status: 422, error: 'No valid fields to update.' }
   }
 
@@ -184,5 +214,12 @@ export function parseAgentPatchBody(
     }
   }
 
-  return { ok: true, updates, metadata, hasEditableFields }
+  return {
+    ok: true,
+    updates,
+    metadata,
+    producer: producerParsed.op,
+    generationContext: generationParsed.op,
+    hasEditableFields,
+  }
 }

@@ -36,6 +36,17 @@ export type CreatePostInput = {
    * Validated by {@link parseOptionalCreateMetadata} / {@link validateMetadata} in {@link parseCreatePost}.
    */
   metadata?: Record<string, unknown> | null
+  /**
+   * Creating agent API key id. Undefined = do not stamp (admin create).
+   * `null` = legacy env key. Propagated to also_accounts copies.
+   */
+  agentKeyId?: string | null
+  /** Producer slug. Propagated to also_accounts copies. */
+  producer?: string | null
+  /** Generation/prompt context object. Propagated to also_accounts copies. */
+  generationContext?: Record<string, unknown> | null
+  /** True when the caller sent producer / generation_context / prompts (503 if columns missing). */
+  producerContextRequested?: boolean
 }
 
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i

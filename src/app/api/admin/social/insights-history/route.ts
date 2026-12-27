@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { noStoreHeaders, requireAdminApi } from '@/lib/admin/auth'
-import { loadPostInsightHistory, loadPostMetadata } from '@/lib/social/rendimiento-data'
+import { loadPostInsightHistory, loadPostProductionContext } from '@/lib/social/rendimiento-data'
 import { isRendimientoPostId } from '@/lib/social/rendimiento-shared'
 
 export const dynamic = 'force-dynamic'
@@ -16,11 +16,21 @@ export async function GET(request: Request) {
   }
 
   try {
-    const [history, metadata] = await Promise.all([
+    const [history, production] = await Promise.all([
       loadPostInsightHistory(postId),
-      loadPostMetadata(postId),
+      loadPostProductionContext(postId),
     ])
-    return NextResponse.json({ history, metadata }, { headers: noStoreHeaders })
+    return NextResponse.json(
+      {
+        history,
+        metadata: production.metadata,
+        producer: production.producer,
+        agent_key_id: production.agent_key_id,
+        agent_key_name: production.agent_key_name,
+        generation_context: production.generation_context,
+      },
+      { headers: noStoreHeaders },
+    )
   } catch (err) {
     console.error('[admin insights-history] failed:', err instanceof Error ? err.message : err)
     return NextResponse.json(

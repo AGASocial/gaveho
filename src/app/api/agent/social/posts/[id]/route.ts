@@ -10,7 +10,9 @@ import {
 } from '@/lib/social/agent-post-edit'
 import {
   clearSocialPostMetadata,
+  lookupAgentKeyName,
   patchSocialPostMetadata,
+  patchSocialPostProducerContext,
   PostError,
 } from '@/lib/social/posts'
 import { isUndefinedColumnError } from '@/lib/supabase-errors'
@@ -30,8 +32,13 @@ type PostRow = {
   cover_url: string | null
   scheduled_at: string | null
   metadata?: Record<string, unknown> | null
+  producer?: string | null
+  agent_key_id?: string | null
+  generation_context?: Record<string, unknown> | null
 }
 
+const SELECT_WITH_PRODUCER =
+  'id,account_id,status,caption,media_urls,media_type,cover_url,scheduled_at,metadata,producer,agent_key_id,generation_context'
 const SELECT_WITH_META =
   'id,account_id,status,caption,media_urls,media_type,cover_url,scheduled_at,metadata'
 const SELECT_NO_META = 'id,account_id,status,caption,media_urls,media_type,cover_url,scheduled_at'
@@ -40,9 +47,16 @@ async function getPost(postId: string): Promise<{ ok: true; post: PostRow | null
   try {
     let { data, error } = await supabaseAdmin()
       .from('gaveho_social_posts')
-      .select(SELECT_WITH_META)
+      .select(SELECT_WITH_PRODUCER)
       .eq('id', postId)
       .maybeSingle<PostRow>()
+    if (error && isUndefinedColumnError(error)) {
+      ;({ data, error } = await supabaseAdmin()
+        .from('gaveho_social_posts')
+        .select(SELECT_WITH_META)
+        .eq('id', postId)
+        .maybeSingle<PostRow>())
+    }
     if (error && isUndefinedColumnError(error)) {
       ;({ data, error } = await supabaseAdmin()
         .from('gaveho_social_posts')
@@ -61,7 +75,7 @@ async function getPost(postId: string): Promise<{ ok: true; post: PostRow | null
   }
 }
 
-function postResponse(row: PostRow) {
+function postResponse(row: PostRow, agentKeyName: string | null = null) {
   return {
     id: row.id,
     account_id: row.account_id,
@@ -72,14 +86,18 @@ function postResponse(row: PostRow) {
     media_type: row.media_type,
     ...(row.media_type === 'reel' ? { cover_url: row.cover_url } : {}),
     metadata: row.metadata ?? null,
+    producer: row.producer ?? null,
+    agent_key_id: row.agent_key_id ?? null,
+    agent_key_name: agentKeyName,
+    generation_context: row.generation_context ?? null,
   }
 }
 
 // PATCH /api/agent/social/posts/{id}
 // Editable fields (caption/scheduled_at/status): draft|scheduled only.
-// metadata: any status (incl. published/publishing/failed). Metadata-only patches
-// do not require draft/scheduled and are independent of publisher claim races.
-// Combined patches: editable update first, then metadata (409 claim race → metadata not applied).
+// metadata / producer / generation_context: any status (incl. published/publishing/failed).
+// Context-only patches do not require draft/scheduled and are independent of publisher claim races.
+// Combined patches: editable update first, then metadata/producer (409 claim race → context not applied).
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
   const scope = await requireAgentApi(request)
   if (scope instanceof NextResponse) return scope
@@ -98,16 +116,18 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
   const parsed = parseAgentPatchBody(body, post)
   if (!parsed.ok) return err(parsed.status, parsed.error)
 
-  // Non-editable statuses: only metadata may be patched.
+  // Non-editable statuses: only metadata / producer / generation_context may be patched.
   if (parsed.hasEditableFields && !canMutateAgentPostStatus(post.status)) {
-    return err(409, `Cannot edit a post that is ${post.status}. Only draft or scheduled posts can be edited (metadata may still be updated).`)
+    return err(409, `Cannot edit a post that is ${post.status}. Only draft or scheduled posts can be edited (metadata, producer, and generation_context may still be updated).`)
   }
 
   let metadataResult: Record<string, unknown> | null =
     'metadata' in post ? (post.metadata ?? null) : null
+  let producerResult: string | null = post.producer ?? null
+  let generationResult: Record<string, unknown> | null = post.generation_context ?? null
   let editableRow: PostRow | null = null
 
-  // Editable fields first: if the claim race 409s, metadata must not have been applied yet.
+  // Editable fields first: if the claim race 409s, metadata/producer must not have been applied yet.
   if (parsed.hasEditableFields) {
     const { data: updated, error } = await supabaseAdmin()
       .from('gaveho_social_posts')
@@ -140,30 +160,44 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         )
       }
     }
+    if (parsed.producer.kind !== 'absent' || parsed.generationContext.kind !== 'absent') {
+      const patched = await patchSocialPostProducerContext(postId, {
+        ...(parsed.producer.kind !== 'absent'
+          ? { producer: parsed.producer.kind === 'clear' ? null : parsed.producer.value }
+          : {}),
+        ...(parsed.generationContext.kind !== 'absent'
+          ? {
+              generation_context:
+                parsed.generationContext.kind === 'clear' ? null : parsed.generationContext.value,
+            }
+          : {}),
+      })
+      producerResult = patched.producer
+      generationResult = patched.generation_context
+    }
   } catch (e) {
     if (e instanceof PostError) return err(e.status, e.message)
     console.error('[agent-social] PATCH metadata error:', e)
     return err(500, 'Could not update metadata.')
   }
 
-  if (!parsed.hasEditableFields) {
-    // Reload after metadata-only patch so response fields stay current.
-    const reloaded = await getPost(postId)
-    if (!reloaded.ok || !reloaded.post) {
-      return NextResponse.json(
-        { ...postResponse(post), metadata: metadataResult },
-        { headers: noStoreHeaders },
-      )
-    }
-    return NextResponse.json(
-      { ...postResponse(reloaded.post), metadata: metadataResult },
-      { headers: noStoreHeaders },
-    )
-  }
-
-  const row = editableRow!
+  const reloaded = await getPost(postId)
+  const row = reloaded.ok && reloaded.post ? reloaded.post : (editableRow ?? post)
+  const agentKeyName = await lookupAgentKeyName(row.agent_key_id ?? post.agent_key_id ?? null)
   return NextResponse.json(
-    { ...postResponse({ ...row, metadata: metadataResult }), metadata: metadataResult },
+    {
+      ...postResponse(
+        {
+          ...row,
+          metadata: metadataResult,
+          producer: producerResult,
+          generation_context: generationResult,
+          agent_key_id: row.agent_key_id ?? post.agent_key_id ?? null,
+        },
+        agentKeyName,
+      ),
+      metadata: metadataResult,
+    },
     { headers: noStoreHeaders },
   )
 }

@@ -5,7 +5,16 @@ import { requireAgentApi, scopeAllows } from '@/lib/social/agent-auth'
 import { checkAgentMediaPath, conflictingMediaSources, isOwnAgentUploadUrl, mediaPathOf, mediaUrlOf, type MediaPathCheck } from '@/lib/social/agent-uploads'
 import { type ImageInput, ingestImage, ingestUploadedImage, ingestUploadedVideo, ingestVideo, removeAgentOriginals, type VideoInput } from '@/lib/social/media'
 import { parseOptionalCreateMetadata, truncateMetadataForList } from '@/lib/social/post-metadata'
-import { type AccountOutcome, createSocialPosts, listSocialPosts, multiStatus, outcomeStatus, PostError } from '@/lib/social/posts'
+import { resolveCreateProducerContext, truncateGenerationContextForList } from '@/lib/social/producer-context'
+import {
+  type AccountOutcome,
+  createSocialPosts,
+  listSocialPosts,
+  lookupAgentKeyNames,
+  multiStatus,
+  outcomeStatus,
+  PostError,
+} from '@/lib/social/posts'
 import { socialMediaPrefix } from '@/lib/social/store'
 import { tiktokAgentFields, type TikTokOptions } from '@/lib/social/tiktok'
 import { YOUTUBE_UPLOAD_BUDGET_MS, youtubeAgentFields, type YouTubeOptions } from '@/lib/social/youtube'
@@ -36,6 +45,7 @@ export async function GET(request: Request) {
   const limit = Math.min(Math.max(Number(params.get('limit')) || 20, 1), 100)
   try {
     const rows = (await listSocialPosts({ status, accountId, accountIds: scope.accountIds ?? undefined, limit })) ?? []
+    const keyNames = await lookupAgentKeyNames(rows.map((row) => (typeof row.agent_key_id === 'string' ? row.agent_key_id : null)))
     // TikTok/YouTube: expose agent-facing fields instead of raw options / upload session state.
     // LIST truncates heavy string fields (~500 chars); full metadata on insights / create / PATCH.
     const posts = rows.map((row) => {
@@ -48,10 +58,18 @@ export async function GET(request: Request) {
       delete r.youtube_bytes_uploaded
       const rawMeta = 'metadata' in r ? r.metadata : undefined
       const { metadata, metadata_truncated } = truncateMetadataForList(rawMeta ?? null)
+      const rawContext = 'generation_context' in r ? r.generation_context : undefined
+      const { generation_context, generation_context_truncated } = truncateGenerationContextForList(rawContext ?? null)
+      const agentKeyId = typeof r.agent_key_id === 'string' ? r.agent_key_id : null
       const base = {
         ...r,
         metadata,
         metadata_truncated,
+        producer: typeof r.producer === 'string' ? r.producer : null,
+        agent_key_id: agentKeyId,
+        agent_key_name: agentKeyId ? (keyNames.get(agentKeyId) ?? null) : null,
+        generation_context,
+        generation_context_truncated,
       }
       if (r.platform === 'tiktok') {
         return { ...base, ...tiktokAgentFields(tiktok_options ?? null, String(r.status)) }
@@ -74,6 +92,8 @@ export async function GET(request: Request) {
 //        cover? | cover_url? | cover_media_path?, thumb_offset?, share_to_feed?  (type 'reel'),
 //        also_accounts?: [username | id]   — same video also posted to these accounts (e.g. TikTok / YouTube),
 //        metadata?: object  — optional agent/producer JSON (propagated to also_accounts copies),
+//        producer?: string  — producer slug (propagated to also_accounts copies),
+//        generation_context?: object  — creative/prompt context (alias: prompts),
 //        tiktok?: { mode: 'draft' (default; upload to the TikTok inbox) | 'direct', privacy_level, disable_comment, disable_duet,
 //                   disable_stitch, is_aigc, brand_content_toggle, brand_organic_toggle }  (post_info fields only apply to 'direct'),
 //        youtube?: { title, description?, tags?, privacyStatus?, playlistId?, categoryId?, madeForKids?, thumbnailUrl? } }
@@ -164,6 +184,8 @@ export async function POST(request: Request) {
   }
   const metaParsed = parseOptionalCreateMetadata(body)
   if (!metaParsed.ok) return err(422, metaParsed.error)
+  const producerParsed = resolveCreateProducerContext(body, metaParsed.metadata)
+  if (!producerParsed.ok) return err(422, producerParsed.error)
 
   const modeRaw = body.mode ?? 'draft'
   const mode = modeRaw === 'publish_now' ? 'now' : modeRaw
@@ -243,10 +265,20 @@ export async function POST(request: Request) {
   try {
     // Extra accounts are queued for the cron (never published inline), so one request publishes inline at most once.
     // YouTube uploads are resumable; give inline attempt a solid budget, cron finishes the rest.
-    const created = await createSocialPosts(parsed.value, null, {
-      reelWaitMs: 60_000,
-      youtubeBudgetMs: YOUTUBE_UPLOAD_BUDGET_MS,
-    })
+    const created = await createSocialPosts(
+      {
+        ...parsed.value,
+        agentKeyId: scope.keyId,
+        producer: producerParsed.value.producer,
+        generationContext: producerParsed.value.generationContext,
+        producerContextRequested: producerParsed.value.requested,
+      },
+      null,
+      {
+        reelWaitMs: 60_000,
+        youtubeBudgetMs: YOUTUBE_UPLOAD_BUDGET_MS,
+      },
+    )
     await removeAgentOriginals(originals)
     const name = (id: string) => {
       const a = [account, ...alsoAccounts].find((x) => x.id === id)
@@ -268,6 +300,12 @@ export async function POST(request: Request) {
         scheduled_at: post.scheduled_at,
         media_urls: post.media_urls,
         metadata: 'metadata' in post ? ((post as { metadata?: unknown }).metadata ?? null) : metaParsed.metadata ?? null,
+        producer: 'producer' in post ? ((post as { producer?: string | null }).producer ?? null) : producerParsed.value.producer,
+        agent_key_id: 'agent_key_id' in post ? ((post as { agent_key_id?: string | null }).agent_key_id ?? null) : scope.keyId,
+        generation_context:
+          'generation_context' in post
+            ? ((post as { generation_context?: unknown }).generation_context ?? null)
+            : producerParsed.value.generationContext,
         ...(reel ? { cover_url: post.cover_url, thumb_offset: post.thumb_offset, share_to_feed: post.share_to_feed } : {}),
         ...(result?.status === 'published' ? { permalink: result.permalink, media_id: result.mediaId || null } : {}),
         ...(result?.status === 'publishing' ? { container_id: result.containerId, message: result.message } : {}),
